@@ -102,10 +102,17 @@
         .troubleshooting li {
             margin-bottom: 8px;
         }
+        .upload-section {
+            background-color: #f9f9f9;
+            border: 1px solid #ddd;
+            border-radius: 4px;
+            padding: 15px;
+            margin: 20px 0;
+        }
     </style>
 </head>
 <body>
-    <h2>文件传输</h2>
+    <h2>局域网文件传输</h2>
     
     <div class="download-section">
         <h3>从电脑下载文件</h3>
@@ -113,32 +120,31 @@
         <div id="shared-files-list"></div>
     </div>
     
-    <div class="info">
-        <p>请选择要上传到电脑的文件</p>
-    </div>
-    
-    <form id="uploadForm" action="/upload" method="post" enctype="multipart/form-data">
-        <div class="file-input-container">
-            <label for="fileInput">选择文件:</label>
-            <input type="file" name="files" id="fileInput" accept="*/*" multiple required>
-            <p><small>提示: 按住Ctrl键(或在移动设备上依次点击)可选择多个文件</small></p>
+    <div class="upload-section">
+        <h3>发送文件到电脑</h3>        
+        <form id="uploadForm" action="/upload" method="post" enctype="multipart/form-data">
+            <div class="file-input-container">
+                <label for="fileInput">选择文件:</label>
+                <input type="file" name="files" id="fileInput" accept="*/*" multiple required>
+                <p><small>提示: 按住Ctrl键(或在移动设备上依次点击)可选择多个文件</small></p>
+            </div>
+            <input type="submit" id="uploadButton" value="上传到电脑">
+        </form>
+        
+        <div id="progressContainer" class="progress">
+            <div class="progress-bar">
+                <div id="progressFill" class="progress-fill"></div>
+            </div>
+            <div id="progressText" class="progress-text">准备上传...</div>
         </div>
-        <input type="submit" id="uploadButton" value="上传到电脑">
-    </form>
-    
-    <div id="progressContainer" class="progress">
-        <div class="progress-bar">
-            <div id="progressFill" class="progress-fill"></div>
+        
+        <div id="errorContainer" class="error" style="display: none;">
+            <p id="errorMessage">发生错误</p>
         </div>
-        <div id="progressText" class="progress-text">准备上传...</div>
+        
+        <hr>
+        <p><small>上传的文件将保存在已选择的指定目录中。</small></p>
     </div>
-    
-    <div id="errorContainer" class="error" style="display: none;">
-        <p id="errorMessage">发生错误</p>
-    </div>
-    
-    <hr>
-    <p>将文件上传到电脑。上传的文件将保存在电脑的指定目录中。</p>
     
     <script>
         // 页面加载完成后显示连接地址
