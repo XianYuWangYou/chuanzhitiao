@@ -1,0 +1,50 @@
+<!DOCTYPE html>
+<html>
+<head>
+    <title>上传成功</title>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <style>
+        body {
+            font-family: Arial, sans-serif;
+            max-width: 600px;
+            margin: 0 auto;
+            padding: 20px;
+        }
+        .success {
+            background-color: #dff0d8;
+            border-left: 6px solid #4CAF50;
+            padding: 10px;
+            margin: 20px 0;
+        }
+        ul {
+            margin: 10px 0;
+            padding-left: 20px;
+        }
+        a {
+            color: #4CAF50;
+            text-decoration: none;
+        }
+        a:hover {
+            text-decoration: underline;
+        }
+    </style>
+</head>
+<body>
+    <h2>上传成功</h2>
+    <div class="success">
+        <p>成功上传 <span id="file-count">0</span> 个文件到电脑:</p>
+        <ul id="file-list"></ul>
+    </div>
+    <p>文件保存位置: <span id="save-directory"></span></p>
+    <a href="/">返回上传页面</a>
+    
+    <script>
+        // 页面加载时从URL参数中获取信息并显示
+        window.addEventListener('load', function() {
+            // 这里实际应用中会由服务器端填充数据
+            console.log('页面加载完成');
+        });
+    </script>
+</body>
+</html>
