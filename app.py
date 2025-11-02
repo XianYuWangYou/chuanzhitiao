@@ -92,19 +92,32 @@ def index():
     import time
     device_last_seen[client_ip] = time.time()
     
+    # 获取本机IP和端口
+    local_ip = None
+    port = None
+    if app_instance:
+        local_ip = app_instance._get_local_ip()
+        port = app_instance.server.port
+    
     # 获取共享的文件列表
     shared_files_html = ""
     if shared_files:
-        shared_files_html = "<h3>可下载的文件:</h3><ul>"
-        hostname = socket.gethostname()
-        local_ip = socket.gethostbyname(hostname)
-        # 获取Flask应用实际运行的端口
-        port = request.environ.get('SERVER_PORT', 5000)
+        file_list_items = []
         for file_id, file_path in shared_files.items():
             filename = os.path.basename(file_path)
-            download_link = f"http://{local_ip}:{port}/download/{file_id}"
-            shared_files_html += f'<li><a href="{download_link}" download="{filename}">{filename}</a></li>'
-        shared_files_html += "</ul>"
+            if local_ip and port:
+                download_link = f"http://{local_ip}:{port}/download/{file_id}"
+            else:
+                # 如果无法获取IP和端口，则使用相对链接
+                download_link = f"/download/{file_id}"
+            file_list_items.append(f'<li><a href="{download_link}" download="{filename}">{filename}</a></li>')
+        
+        if file_list_items:
+            shared_files_html = "<h3>可下载的文件:</h3><ul>" + "".join(file_list_items) + "</ul>"
+        else:
+            shared_files_html = "<p>当前没有可下载的文件，请先在电脑端选择文件发送</p>"
+    else:
+        shared_files_html = "<p>当前没有可下载的文件，请先在电脑端选择文件发送</p>"
     
     # 生成HTML页面
     html = f"""
@@ -191,7 +204,7 @@ def index():
         
         <div class="download-section">
             <h3>从电脑下载文件</h3>
-            {shared_files_html or "<p>当前没有可下载的文件</p>"}
+            {shared_files_html}
         </div>
         
         <div class="info">
@@ -678,23 +691,17 @@ class FileTransferApp(QMainWindow):
         
     def update_qr_code(self):
         """更新QR码和连接信息"""
-        print("开始生成QR码...")
-        
         # 获取本机IP
         local_ip = self._get_local_ip()
-        print(f"获取到本地IP: {local_ip}")
         
         # 使用服务器实际分配的端口
         port = self.server.port
-        print(f"服务器端口: {port}")
         
         # 生成HTTP连接URL
         connection_url = f"http://{local_ip}:{port}"
-        print(f"生成的连接URL: {connection_url}")
         
         # 生成QR码
         qr_img = QRCodeGenerator.generate_qr_code(connection_url)
-        print("QR码生成完成")
         
         # 正确地将PIL图像转换为QPixmap
         qr_img = qr_img.convert("RGB")
@@ -716,8 +723,6 @@ class FileTransferApp(QMainWindow):
         self.connection_status_label.setText("等待连接...")
         self.connection_status_label.setStyleSheet("color: blue")
         
-        print("QR码显示完成")
-        
     def _get_local_ip(self):
         """获取本机局域网IP地址"""
         local_ip = None
@@ -727,11 +732,9 @@ class FileTransferApp(QMainWindow):
             import netifaces
             # 获取无线网络接口的IP地址
             interfaces = netifaces.interfaces()
-            print(f"系统网络接口: {interfaces}")
             
             # 优先查找无线网络接口
             wireless_interfaces = [iface for iface in interfaces if iface.startswith(('wlan', 'wlp', 'wifi', 'wl'))]
-            print(f"无线网络接口: {wireless_interfaces}")
             
             for iface in wireless_interfaces:
                 if netifaces.AF_INET in netifaces.ifaddresses(iface):
@@ -742,7 +745,6 @@ class FileTransferApp(QMainWindow):
                         if (ip.startswith("192.168.") or ip.startswith("10.") or 
                             (ip.startswith("172.") and 16 <= int(ip.split(".")[1]) <= 31)):
                             local_ip = ip
-                            print(f"从无线接口 {iface} 获取IP: {local_ip}")
                             break
                 if local_ip:
                     break
@@ -763,14 +765,13 @@ class FileTransferApp(QMainWindow):
                                 (ip.startswith("192.168.") or ip.startswith("10.") or 
                                 (ip.startswith("172.") and 16 <= int(ip.split(".")[1]) <= 31))):
                                 local_ip = ip
-                                print(f"从接口 {iface} 获取IP: {local_ip}")
                                 break
                     if local_ip:
                         break
         except ImportError:
-            print("未安装netifaces模块")
-        except Exception as e:
-            print(f"通过netifaces获取IP失败: {e}")
+            pass
+        except Exception:
+            pass
         
         # 尝试通过连接外部地址获取IP
         if not local_ip:
@@ -779,9 +780,8 @@ class FileTransferApp(QMainWindow):
                 s.connect(("8.8.8.8", 80))
                 local_ip = s.getsockname()[0]
                 s.close()
-                print(f"通过连接外部地址获取IP: {local_ip}")
-            except Exception as e:
-                print(f"通过外部连接获取IP失败: {e}")
+            except Exception:
+                pass
         
         # 如果上述方法失败，尝试其他方法获取IP
         if not local_ip:
@@ -795,15 +795,13 @@ class FileTransferApp(QMainWindow):
                         (ip.startswith("192.168.") or ip.startswith("10.") or 
                         (ip.startswith("172.") and 16 <= int(ip.split(".")[1]) <= 31))):
                         local_ip = ip
-                        print(f"通过hostname获取IP: {local_ip}")
                         break
-            except Exception as e:
-                print(f"通过hostname获取IP失败: {e}")
+            except Exception:
+                pass
         
         # 如果所有方法都失败，使用localhost
         if not local_ip:
             local_ip = "127.0.0.1"
-            print("使用默认IP: 127.0.0.1")
             
         return local_ip
             
@@ -869,7 +867,8 @@ class FileTransferApp(QMainWindow):
         if text_content:
             file_paths = text_content.split('\n')
             # 过滤掉空行
-            file_paths = [path for path in file_paths if path.strip()]
+            file_paths = [path.strip() for path in file_paths if path.strip()]
+            print(f"从sent_files_text获取到文件路径: {file_paths}")  # 调试信息
         
         if not file_paths:
             # 如果没有已选择的文件，则打开文件选择对话框
@@ -881,6 +880,7 @@ class FileTransferApp(QMainWindow):
                 self.sent_files_text.append(file_path)
         
         if file_paths:
+            print(f"准备发送 {len(file_paths)} 个文件: {file_paths}")  # 调试信息
             # 显示进度条
             self.send_progress_bar.setVisible(True)
             self.send_progress_bar.setRange(0, len(file_paths))
@@ -901,38 +901,53 @@ class FileTransferApp(QMainWindow):
             # 生成文件下载链接并通知手机端
             download_links = []
             
-            for file_path in file_paths:
+            print(f"开始处理 {len(file_paths)} 个文件: {file_paths}")  # 调试信息
+            
+            for i, file_path in enumerate(file_paths):
                 if not os.path.exists(file_path):
                     print(f"文件不存在: {file_path}")
                     continue
                 
                 # 生成唯一的文件ID
-                import uuid
                 file_id = str(uuid.uuid4())
                 
                 # 将文件添加到共享文件列表
-                FileTransferHandler.shared_files[file_id] = file_path
+                global shared_files
+                shared_files[file_id] = file_path
                 
                 # 生成下载链接
                 local_ip = self._get_local_ip()
                 port = self.server.port
-                download_link = f"http://{local_ip}:{port}/download/{file_id}"
+                download_link = f"/download/{file_id}"
                 download_links.append((file_path, download_link))
                 
-                print(f"文件 {file_path} 可通过 {download_link} 下载")
+                # 更新进度条
+                self.update_send_progress(i + 1)
+                
+                print(f"文件 {file_path} 可通过 {local_ip}:{port}{download_link} 下载")
             
             # 在主线程中更新UI
             self.update_sent_files_list(download_links)
+            
+            # 显示简单提示消息
+            from PyQt5.QtCore import QMetaObject, Qt
+            from PyQt5.QtCore import Q_ARG
+            QMetaObject.invokeMethod(
+                self,
+                "show_simple_message",
+                Qt.QueuedConnection
+            )
             
         except Exception as e:
             print(f"发送文件时出错: {e}")
         finally:
             # 在主线程中更新UI
             self.finish_send()
-            
+    
     def update_sent_files_list(self, download_links):
         # 在主线程中更新发送文件列表和UI
         from PyQt5.QtCore import QMetaObject, Qt
+        from PyQt5.QtCore import Q_ARG
         for file_path, download_link in download_links:
             filename = os.path.basename(file_path)
             # 更新发送文件列表，添加下载链接
@@ -940,8 +955,8 @@ class FileTransferApp(QMainWindow):
                 self, 
                 "append_sent_file_entry", 
                 Qt.QueuedConnection, 
-                Qt.Q_ARG(str, filename),
-                Qt.Q_ARG(str, download_link)
+                Q_ARG(str, filename),
+                Q_ARG(str, download_link)
             )
     
     def append_sent_file_entry(self, filename, download_link):
@@ -952,21 +967,27 @@ class FileTransferApp(QMainWindow):
     def update_send_progress(self, value):
         # 在主线程中更新进度条
         from PyQt5.QtCore import QMetaObject, Qt
+        from PyQt5.QtCore import Q_ARG
         QMetaObject.invokeMethod(self.send_progress_bar, "setValue", Qt.QueuedConnection, 
-                                Qt.Q_ARG(int, value))
+                                Q_ARG(int, value))
                                 
     def finish_send(self):
         # 在主线程中恢复UI状态
         from PyQt5.QtCore import QMetaObject, Qt
+        from PyQt5.QtCore import Q_ARG
         QMetaObject.invokeMethod(self.select_file_button, "setEnabled", Qt.QueuedConnection, 
-                                Qt.Q_ARG(bool, True))
+                                Q_ARG(bool, True))
         QMetaObject.invokeMethod(self.send_button, "setEnabled", Qt.QueuedConnection, 
-                                Qt.Q_ARG(bool, True))
+                                Q_ARG(bool, True))
         QMetaObject.invokeMethod(self.send_button, "setText", Qt.QueuedConnection, 
-                                Qt.Q_ARG(str, "发送到手机"))
+                                Q_ARG(str, "发送到手机"))
         QMetaObject.invokeMethod(self.send_progress_bar, "setVisible", Qt.QueuedConnection, 
-                                Qt.Q_ARG(bool, False))
+                                Q_ARG(bool, False))
         
+    def show_simple_message(self):
+        """显示简单提示消息"""
+        self.statusBar().showMessage("文件已准备就绪，请在手机网页上刷新页面查看可下载文件", 5000)
+    
     def on_file_received(self, file_path):
         filename = os.path.basename(file_path)
         self.received_files_text.append(f"✓ 已接收: {filename}")
