@@ -948,54 +948,15 @@ class FileTransferApp(QMainWindow):
     def _get_local_ip(self):
         local_ip = None
         
+        # 直接使用备用方法获取IP地址，移除netifaces库的依赖
         try:
-            import netifaces
-            interfaces = netifaces.interfaces()
-            
-            wireless_interfaces = [iface for iface in interfaces if iface.startswith(('wlan', 'wlp', 'wifi', 'wl'))]
-            
-            for iface in wireless_interfaces:
-                if netifaces.AF_INET in netifaces.ifaddresses(iface):
-                    addrs = netifaces.ifaddresses(iface)[netifaces.AF_INET]
-                    for addr in addrs:
-                        ip = addr['addr']
-                        if (ip.startswith("192.168.") or ip.startswith("10.") or 
-                            (ip.startswith("172.") and 16 <= int(ip.split(".")[1]) <= 31)):
-                            local_ip = ip
-                            break
-                if local_ip:
-                    break
-            
-            if not local_ip:
-                for iface in interfaces:
-                    if iface.startswith('lo'):
-                        continue
-                    
-                    if netifaces.AF_INET in netifaces.ifaddresses(iface):
-                        addrs = netifaces.ifaddresses(iface)[netifaces.AF_INET]
-                        for addr in addrs:
-                            ip = addr['addr']
-                            if (not ip.startswith("127.") and not ip.startswith("169.254.") and
-                                (ip.startswith("192.168.") or ip.startswith("10.") or 
-                                (ip.startswith("172.") and 16 <= int(ip.split(".")[1]) <= 31))):
-                                local_ip = ip
-                                break
-                    if local_ip:
-                        break
-        except ImportError:
-            pass
+            s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            s.connect(("8.8.8.8", 80))
+            local_ip = s.getsockname()[0]
+            s.close()
         except Exception:
             pass
-        
-        if not local_ip:
-            try:
-                s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-                s.connect(("8.8.8.8", 80))
-                local_ip = s.getsockname()[0]
-                s.close()
-            except Exception:
-                pass
-        
+    
         if not local_ip:
             try:
                 hostname = socket.gethostname()
@@ -1008,7 +969,7 @@ class FileTransferApp(QMainWindow):
                         break
             except Exception:
                 pass
-        
+    
         if not local_ip:
             local_ip = "127.0.0.1"
             
