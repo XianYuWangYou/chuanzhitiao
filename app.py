@@ -8,7 +8,7 @@ from PyQt5.QtWidgets import (QApplication, QMainWindow, QWidget, QVBoxLayout, QH
                              QPushButton, QLabel, QFileDialog, QTextEdit, QLineEdit, 
                              QGroupBox, QFormLayout, QMessageBox, QProgressBar)
 from PyQt5.QtCore import Qt, QTimer, pyqtSignal
-from PyQt5.QtGui import QPixmap
+from PyQt5.QtGui import QPixmap, QDragEnterEvent, QDropEvent
 import io
 import tempfile
 import shutil
@@ -598,6 +598,68 @@ class QRCodeGenerator:
         img = qr.make_image(fill_color="black", back_color="white")
         return img
 
+# 添加支持拖放的文本框类
+class DropTextEdit(QTextEdit):
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setAcceptDrops(True)
+        self.setReadOnly(True)
+        self.normal_style = """
+            font-size: 12px;
+            selection-background-color: #4285f4;
+            selection-color: white;
+            background-color: #f8f9fa;
+        """
+        self.drag_enter_style = """
+            font-size: 12px;
+            selection-background-color: #4285f4;
+            selection-color: white;
+            background-color: #e3f2fd;
+            border: 2px dashed #2196F3;
+        """
+        self.setStyleSheet(self.normal_style)
+        
+    def dragEnterEvent(self, event: QDragEnterEvent):
+        if event.mimeData().hasUrls():
+            self.setStyleSheet(self.drag_enter_style)
+            event.acceptProposedAction()
+        else:
+            super().dragEnterEvent(event)
+            
+    def dragLeaveEvent(self, event):
+        self.setStyleSheet(self.normal_style)
+        super().dragLeaveEvent(event)
+            
+    def dragMoveEvent(self, event: QDragEnterEvent):
+        if event.mimeData().hasUrls():
+            event.acceptProposedAction()
+        else:
+            super().dragMoveEvent(event)
+            
+    def dropEvent(self, event: QDropEvent):
+        self.setStyleSheet(self.normal_style)
+        if event.mimeData().hasUrls():
+            urls = event.mimeData().urls()
+            file_paths = []
+            for url in urls:
+                if url.isLocalFile():
+                    file_paths.append(url.toLocalFile())
+            
+            if file_paths:
+                # 清除当前内容并添加新文件
+                self.clear()
+                for file_path in file_paths:
+                    self.append(file_path)
+                
+                # 触发文件发送操作
+                main_window = self.window()
+                if hasattr(main_window, 'send_file_from_drop'):
+                    main_window.send_file_from_drop(file_paths)
+                
+                event.acceptProposedAction()
+        else:
+            super().dropEvent(event)
+
 class FileTransferApp(QMainWindow):
     file_received_signal = pyqtSignal(str)
     connection_established_signal = pyqtSignal()
@@ -718,12 +780,9 @@ class FileTransferApp(QMainWindow):
         qr_layout.setSpacing(5)
         
         left_qr_layout = QVBoxLayout()
-        left_qr_layout.setSpacing(2)  # 从5减小到2，缩小一半
+        left_qr_layout.setSpacing(2)
         self.qr_label = QLabel()
         self.qr_label.setAlignment(Qt.AlignCenter)
-        # 移除固定尺寸设置，让布局管理器自动调整尺寸
-        # self.qr_label.setMinimumSize(200, 200)
-        # self.qr_label.resize(200, 200)
         self.qr_label.setStyleSheet("background-color: white; border-radius: 8px;")
         left_qr_layout.addWidget(self.qr_label)
         
@@ -814,8 +873,7 @@ class FileTransferApp(QMainWindow):
         send_label_layout.addStretch()  # 添加弹性空间将控件推到左侧
         send_layout.addLayout(send_label_layout)
         
-        self.sent_files_text = QTextEdit()
-        self.sent_files_text.setReadOnly(True)
+        self.sent_files_text = DropTextEdit()
         # 设置文本框支持高亮显示
         self.sent_files_text.setStyleSheet("""
             font-size: 12px;
@@ -823,6 +881,7 @@ class FileTransferApp(QMainWindow):
             selection-color: white;
             background-color: #f8f9fa;
         """)
+        self.sent_files_text.setPlaceholderText("拖拽文件到这里或点击上方\"选择文件\"按钮来选择要发送的文件")
         send_layout.addWidget(self.sent_files_text)
         
         self.send_progress_bar = QProgressBar()
@@ -1018,6 +1077,19 @@ class FileTransferApp(QMainWindow):
             for file_path in file_paths:
                 self.sent_files_text.append(file_path)
         
+        if file_paths:
+            self.send_progress_bar.setVisible(True)
+            self.send_progress_bar.setRange(0, len(file_paths))
+            self.send_progress_bar.setValue(0)
+            
+            self.select_file_button.setEnabled(False)
+            
+            send_thread = threading.Thread(target=self.send_files_thread, args=(file_paths,))
+            send_thread.daemon = True
+            send_thread.start()
+            
+    def send_file_from_drop(self, file_paths):
+        """处理从拖放操作添加的文件"""
         if file_paths:
             self.send_progress_bar.setVisible(True)
             self.send_progress_bar.setRange(0, len(file_paths))
