@@ -317,66 +317,162 @@ class FileTransferApp(QMainWindow):
         self.setup_signals()
         
     def init_ui(self):
-        self.setWindowTitle("文件传输工具")
-        self.setGeometry(100, 100, 700, 500)
+        self.setWindowTitle("局域网文件传输工具 By:xianyuwangyou@52pojie.com")
+        self.setGeometry(100, 100, 600, 600)
+        self.setFixedWidth(600)  # 设置固定宽度，禁止调整窗口宽度，但允许调整高度
+        
+        # 设置扁平化现代风格
+        self.setStyleSheet("""
+            QMainWindow {
+                background-color: #f0f0f0;
+            }
+            QGroupBox {
+                font-size: 14px;
+                font-weight: bold;
+                color: #333;
+                border: none;
+                border-radius: 8px;
+                margin-top: 1ex;
+                background-color: white;
+                padding-top: 15px;
+            }
+            QGroupBox::title {
+                subcontrol-origin: margin;
+                left: 10px;
+                padding: 0 5px 0 5px;
+            }
+            QLabel {
+                color: #555;
+                font-size: 12px;
+            }
+            QPushButton {
+                background-color: #4285f4;
+                border: none;
+                color: white;
+                padding: 8px 16px;
+                border-radius: 4px;
+                font-size: 12px;
+                min-height: 20px;
+            }
+            QPushButton:hover {
+                background-color: #3367d6;
+            }
+            QPushButton:pressed {
+                background-color: #2a56c6;
+            }
+            QPushButton:disabled {
+                background-color: #cccccc;
+            }
+            QLineEdit {
+                padding: 8px;
+                border: 1px solid #ddd;
+                border-radius: 4px;
+                font-size: 12px;
+                background-color: white;
+            }
+            QTextEdit {
+                border: 1px solid #ddd;
+                border-radius: 4px;
+                background-color: white;
+                font-size: 11px;
+            }
+            QProgressBar {
+                border: 1px solid #ddd;
+                border-radius: 4px;
+                text-align: center;
+                background-color: #f0f0f0;
+                height: 20px;
+            }
+            QProgressBar::chunk {
+                background-color: #4285f4;
+                border-radius: 3px;
+            }
+        """)
         
         central_widget = QWidget()
         self.setCentralWidget(central_widget)
         main_layout = QVBoxLayout(central_widget)
+        main_layout.setSpacing(5)
+        main_layout.setContentsMargins(10, 10, 10, 10)
         
         qr_group = QGroupBox("连接信息")
         qr_layout = QHBoxLayout(qr_group)
+        qr_layout.setSpacing(5)
         
         left_qr_layout = QVBoxLayout()
+        left_qr_layout.setSpacing(5)
         self.qr_label = QLabel()
         self.qr_label.setAlignment(Qt.AlignCenter)
         self.qr_label.setMinimumSize(200, 200)
         self.qr_label.resize(200, 200)
+        self.qr_label.setStyleSheet("background-color: white; border-radius: 8px;")
         left_qr_layout.addWidget(self.qr_label)
         
         self.status_label = QLabel("正在生成QR码...")
         self.status_label.setAlignment(Qt.AlignCenter)
+        self.status_label.setWordWrap(True)
+        self.status_label.setStyleSheet("font-size: 12px; color: #666; background-color: white; padding: 8px; border-radius: 6px;")
         left_qr_layout.addWidget(self.status_label)
         left_qr_layout.addStretch()
         
         right_qr_layout = QVBoxLayout()
-        right_qr_layout.addWidget(QLabel("服务情况:"))
+        right_qr_layout.setSpacing(8)
+        service_label = QLabel("服务情况:")
+        service_label.setStyleSheet("font-weight: bold; color: #333;")
+        right_qr_layout.addWidget(service_label)
         self.service_status_label = QLabel("服务未启动")
-        self.service_status_label.setStyleSheet("color: red")
+        self.service_status_label.setStyleSheet("color: red; font-size: 12px; padding: 5px; background-color: #f9f9f9; border-radius: 4px;")
         right_qr_layout.addWidget(self.service_status_label)
         
-        right_qr_layout.addWidget(QLabel("连接情况:"))
+        connection_label = QLabel("连接情况:")
+        connection_label.setStyleSheet("font-weight: bold; color: #333;")
+        right_qr_layout.addWidget(connection_label)
         self.connection_status_label = QLabel("未连接")
-        self.connection_status_label.setStyleSheet("color: red")
+        self.connection_status_label.setStyleSheet("color: red; font-size: 12px; padding: 5px; background-color: #f9f9f9; border-radius: 4px;")
         right_qr_layout.addWidget(self.connection_status_label)
         
-        right_qr_layout.addWidget(QLabel("连接设备列表:"))
+        devices_label = QLabel("连接设备列表:")
+        devices_label.setStyleSheet("font-weight: bold; color: #333;")
+        right_qr_layout.addWidget(devices_label)
         self.connected_devices_text = QTextEdit()
         self.connected_devices_text.setReadOnly(True)
         self.connected_devices_text.setMaximumHeight(100)
+        self.connected_devices_text.setStyleSheet("font-size: 11px;")
         right_qr_layout.addWidget(self.connected_devices_text)
         right_qr_layout.addStretch()
         
         qr_layout.addLayout(left_qr_layout)
         qr_layout.addLayout(right_qr_layout)
         
+        # 创建文件传输区域，保持左右分栏布局
         transfer_group = QGroupBox("文件传输")
         transfer_layout = QHBoxLayout(transfer_group)
+        transfer_layout.setSpacing(5)
         
-        left_layout = QVBoxLayout()
-        left_layout.addWidget(QLabel("从手机接收:"))
+        # 左侧区域 - 从手机接收文件
+        receive_group = QGroupBox("从手机接收文件")
+        receive_layout = QVBoxLayout(receive_group)
+        receive_layout.setSpacing(5)
+        
+        receive_label = QLabel("从手机接收:")
+        receive_label.setStyleSheet("font-weight: bold; color: #333;")
+        receive_layout.addWidget(receive_label)
         self.received_files_text = QTextEdit()
         self.received_files_text.setReadOnly(True)
-        left_layout.addWidget(self.received_files_text)
+        self.received_files_text.setStyleSheet("font-size: 11px;")
+        receive_layout.addWidget(self.received_files_text)
         
         dir_group = QGroupBox("保存设置")
         dir_layout = QFormLayout(dir_group)
+        dir_layout.setSpacing(5)
+        dir_layout.setLabelAlignment(Qt.AlignLeft)
         
         self.dir_line_edit = QLineEdit()
         self.dir_line_edit.setText(self.save_directory)
         dir_layout.addRow("保存目录:", self.dir_line_edit)
         
         button_layout = QHBoxLayout()
+        button_layout.setSpacing(5)
         self.browse_button = QPushButton("选择目录")
         self.browse_button.clicked.connect(self.browse_directory)
         self.open_dir_button = QPushButton("打开目录")
@@ -386,22 +482,27 @@ class FileTransferApp(QMainWindow):
         button_layout.addStretch()
         
         dir_layout.addRow("", button_layout)
-        left_layout.addWidget(dir_group)
+        receive_layout.addWidget(dir_group)
         
-        left_widget = QWidget()
-        left_widget.setLayout(left_layout)
+        # 右侧区域 - 发送文件到手机
+        send_group = QGroupBox("发送文件到手机")
+        send_layout = QVBoxLayout(send_group)
+        send_layout.setSpacing(5)
         
-        right_layout = QVBoxLayout()
-        right_layout.addWidget(QLabel("发送到手机的文件:"))
+        send_label = QLabel("发送到手机的文件:")
+        send_label.setStyleSheet("font-weight: bold; color: #333;")
+        send_layout.addWidget(send_label)
         self.sent_files_text = QTextEdit()
         self.sent_files_text.setReadOnly(True)
-        right_layout.addWidget(self.sent_files_text)
+        self.sent_files_text.setStyleSheet("font-size: 11px;")
+        send_layout.addWidget(self.sent_files_text)
         
         self.send_progress_bar = QProgressBar()
         self.send_progress_bar.setVisible(False)
-        right_layout.addWidget(self.send_progress_bar)
+        send_layout.addWidget(self.send_progress_bar)
         
         send_buttons_layout = QHBoxLayout()
+        send_buttons_layout.setSpacing(5)
         self.select_file_button = QPushButton("选择文件")
         self.select_file_button.clicked.connect(self.select_files)
         self.send_button = QPushButton("发送到手机")
@@ -411,13 +512,11 @@ class FileTransferApp(QMainWindow):
         send_buttons_layout.addWidget(self.send_button)
         send_buttons_layout.addStretch()
         
-        right_layout.addLayout(send_buttons_layout)
+        send_layout.addLayout(send_buttons_layout)
         
-        right_widget = QWidget()
-        right_widget.setLayout(right_layout)
-        
-        transfer_layout.addWidget(left_widget)
-        transfer_layout.addWidget(right_widget)
+        # 将左右两个功能区域添加到文件传输布局中
+        transfer_layout.addWidget(receive_group)
+        transfer_layout.addWidget(send_group)
         
         self.progress_bar = QProgressBar()
         self.progress_bar.setVisible(False)
