@@ -1270,9 +1270,6 @@ class FileTransferApp(QMainWindow):
         # 显示提示信息，让用户知道需要刷新网页，并且不自动消失
         QTimer.singleShot(100, lambda: self.show_ready_message())
     
-    def highlight_sent_files(self):
-        """为发送文件列表中的每行内容添加高亮展示效果"""
-        pass
     
     def show_ready_message(self):
         """显示文件已准备好的高亮提示信息"""

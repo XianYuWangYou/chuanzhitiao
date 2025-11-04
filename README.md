@@ -11,6 +11,14 @@
 - 直观的图形用户界面
 - 支持多文件选择传输
 
+## 预览图
+
+### 主界面
+![主界面](pic/screen1.PNG)
+
+### 手机端界面
+![手机端界面](pic/screen2.jpg)
+
 ## 安装依赖
 
 ```bash
@@ -41,6 +49,10 @@ python app.py
 - Linux: `/home/{用户名}/.file_transfer/config.dat`
 
 配置文件使用AES加密保护用户隐私，密钥存储在同目录的 `.key` 文件中。
+
+## 许可证
+
+本项目采用 GNU General Public License v3.0 开源许可证。详情请参见 [LICENSE](LICENSE) 文件。
 
 ## 注意事项
 
