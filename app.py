@@ -6,7 +6,7 @@ import json
 import qrcode
 from PyQt5.QtWidgets import (QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, 
                              QPushButton, QLabel, QFileDialog, QTextEdit, QLineEdit, 
-                             QGroupBox, QFormLayout, QMessageBox, QProgressBar)
+                             QGroupBox, QFormLayout, QMessageBox, QProgressBar, QCheckBox)
 from PyQt5.QtCore import Qt, QTimer, pyqtSignal
 from PyQt5.QtGui import QPixmap, QDragEnterEvent, QDropEvent
 import io
@@ -438,6 +438,20 @@ class ConfigManager:
     def set_save_directory(self, directory):
         self.config['save_directory'] = directory
         self._save_config()
+        
+    def get_fixed_port_enabled(self):
+        return self.config.get('fixed_port_enabled', False)
+    
+    def set_fixed_port_enabled(self, enabled):
+        self.config['fixed_port_enabled'] = enabled
+        self._save_config()
+        
+    def get_fixed_port(self):
+        return self.config.get('fixed_port', 12345)
+    
+    def set_fixed_port(self, port):
+        self.config['fixed_port'] = port
+        self._save_config()
 
 @flask_app.route('/')
 def index():
@@ -604,9 +618,9 @@ def disconnect():
     return jsonify({"status": "disconnected"})
 
 class FileTransferServer:
-    def __init__(self):
+    def __init__(self, fixed_port=None):
         self.host = '0.0.0.0'
-        self.port = 0
+        self.port = fixed_port if fixed_port is not None else 0
         self.server_thread = None
         self.running = False
         self.flask_server = None
@@ -748,7 +762,7 @@ class FileTransferApp(QMainWindow):
         
     def init_ui(self):
         self.setWindowTitle("局域网文件传输工具 By:xianyuwangyou@52pojie.com")
-        self.setGeometry(100, 100, 600, 600)  # 设置窗口默认高度为600
+        self.setGeometry(100, 100, 600, 650)  # 设置窗口默认高度为600
         self.setFixedWidth(600)  # 设置固定宽度，禁止调整窗口宽度，但允许调整高度
         
         # 设置扁平化现代风格
@@ -817,6 +831,10 @@ class FileTransferApp(QMainWindow):
                 background-color: #4285f4;
                 border-radius: 3px;
             }
+            QCheckBox {
+                font-size: 12px;
+                color: #333;
+            }
         """)
         
         central_widget = QWidget()
@@ -826,7 +844,7 @@ class FileTransferApp(QMainWindow):
         main_layout.setContentsMargins(10, 10, 10, 10)
         
         qr_group = QGroupBox("连接信息")
-        qr_group.setFixedHeight(260)
+        qr_group.setFixedHeight(280)
         qr_layout = QHBoxLayout(qr_group)
         qr_layout.setSpacing(5)
         
@@ -842,6 +860,23 @@ class FileTransferApp(QMainWindow):
         self.status_label.setWordWrap(True)
         self.status_label.setStyleSheet("font-size: 12px; color: #666; background-color: white; padding: 8px; border-radius: 6px;")
         left_qr_layout.addWidget(self.status_label)
+        
+        # 添加固定端口设置
+        port_layout = QHBoxLayout()
+        self.fixed_port_checkbox = QCheckBox("使用固定端口")
+        self.fixed_port_checkbox.setChecked(self.config_manager.get_fixed_port_enabled())
+        self.fixed_port_checkbox.stateChanged.connect(self.on_fixed_port_changed)
+        self.fixed_port_line_edit = QLineEdit()
+        self.fixed_port_line_edit.setFixedWidth(80)
+        self.fixed_port_line_edit.setText(str(self.config_manager.get_fixed_port()))
+        self.fixed_port_line_edit.setEnabled(self.config_manager.get_fixed_port_enabled())
+        self.fixed_port_line_edit.editingFinished.connect(self.on_fixed_port_edited)  # 添加这行
+        port_layout.addWidget(self.fixed_port_checkbox)
+        port_layout.addWidget(QLabel("端口号:"))
+        port_layout.addWidget(self.fixed_port_line_edit)
+        port_layout.addStretch()
+        left_qr_layout.addLayout(port_layout)
+        
         left_qr_layout.addStretch()
         
         right_qr_layout = QVBoxLayout()
@@ -1048,7 +1083,63 @@ class FileTransferApp(QMainWindow):
         else:
             QMessageBox.warning(self, "错误", "目录不存在")
             
+    def on_fixed_port_changed(self, state):
+        """当固定端口复选框状态改变时调用"""
+        is_checked = state == Qt.Checked
+        self.fixed_port_line_edit.setEnabled(is_checked)
+        self.config_manager.set_fixed_port_enabled(is_checked)
+        
+        # 如果启用固定端口，保存当前端口号
+        if is_checked:
+            try:
+                port = int(self.fixed_port_line_edit.text())
+                self.config_manager.set_fixed_port(port)
+            except ValueError:
+                pass  # 保持原有端口号
+        
+        # 重启服务器以应用更改
+        self.restart_server()
+        
+    def on_fixed_port_edited(self):
+        """当固定端口输入框编辑完成时调用"""
+        if self.fixed_port_checkbox.isChecked():
+            try:
+                port = int(self.fixed_port_line_edit.text())
+                if 1 <= port <= 65535:
+                    self.config_manager.set_fixed_port(port)
+                    # 重启服务器以应用更改
+                    self.restart_server()
+                else:
+                    QMessageBox.warning(self, "无效端口", "端口号必须在1-65535之间")
+                    self.fixed_port_line_edit.setText(str(self.config_manager.get_fixed_port()))
+            except ValueError:
+                QMessageBox.warning(self, "无效端口", "请输入有效的端口号")
+                self.fixed_port_line_edit.setText(str(self.config_manager.get_fixed_port()))
+        
+    def restart_server(self):
+        """重启服务器以应用端口设置"""
+        # 停止当前服务器
+        self.server.stop_server()
+        
+        # 启动新服务器
+        self.start_server_thread()
+        
     def start_server_thread(self):
+        # 检查是否启用固定端口
+        fixed_port = None
+        if self.config_manager.get_fixed_port_enabled():
+            try:
+                fixed_port = int(self.fixed_port_line_edit.text())
+                self.config_manager.set_fixed_port(fixed_port)
+            except ValueError:
+                # 如果端口号无效，使用默认端口12345
+                fixed_port = 12345
+                self.fixed_port_line_edit.setText(str(fixed_port))
+                self.config_manager.set_fixed_port(fixed_port)
+        
+        # 重新创建服务器实例
+        self.server = FileTransferServer(fixed_port)
+        
         self.server_thread = threading.Thread(target=self.run_server)
         self.server_thread.daemon = True
         self.server_thread.start()
@@ -1056,6 +1147,21 @@ class FileTransferApp(QMainWindow):
     def run_server(self):
         global app_instance
         app_instance = self
+        
+        # 设置服务器端口
+        if self.config_manager.get_fixed_port_enabled():
+            try:
+                port = int(self.fixed_port_line_edit.text())
+                if 1024 <= port <= 65535:
+                    self.server.port = port
+                    self.config_manager.set_fixed_port(port)
+                else:
+                    self.server.port = 0  # 使用随机端口
+            except ValueError:
+                self.server.port = 0  # 使用随机端口
+        else:
+            self.server.port = 0  # 使用随机端口
+            
         if self.server.start_server():
             QTimer.singleShot(0, self.update_qr_code)
             
