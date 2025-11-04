@@ -139,6 +139,7 @@ MAIN_HTML_TEMPLATE = '''<!DOCTYPE html>
         <h3>从电脑下载文件</h3>
         <!-- 可下载文件列表将在这里插入 -->
         <div id="shared-files-list"></div>
+        <input type="submit" id="downloadAllButton" value="全部下载">
     </div>
     
     <div class="upload-section">
@@ -212,6 +213,19 @@ MAIN_HTML_TEMPLATE = '''<!DOCTYPE html>
         if (!window.FormData) {
             alert('您的浏览器不支持必要的功能，请升级或更换浏览器');
         }
+        
+        // 全部下载功能
+        document.getElementById('downloadAllButton').addEventListener('click', function() {
+            // 检查是否有可下载的文件
+            const downloadLinks = document.querySelectorAll('#shared-files-content ul li');
+            if (downloadLinks.length === 0) {
+                alert('没有可下载的文件');
+                return;
+            }
+            
+            // 直接跳转到打包下载端点
+            window.location.href = '/download_all';
+        });
         
         document.getElementById('uploadForm').addEventListener('submit', function(e) {
             e.preventDefault();
@@ -527,6 +541,43 @@ def upload_file():
     except Exception as e:
         return f"文件上传失败: {str(e)}", 500
 
+@flask_app.route('/download_all')
+def download_all():
+    try:
+        import zipfile
+        import tempfile
+        
+        if not temp_share_folder or not os.path.exists(temp_share_folder):
+            return "没有可下载的文件", 404
+            
+        files = os.listdir(temp_share_folder)
+        if not files:
+            return "没有可下载的文件", 404
+            
+        # 创建临时ZIP文件
+        zip_fd, zip_path = tempfile.mkstemp(suffix='.zip')
+        os.close(zip_fd)
+        
+        # 将所有文件打包成ZIP
+        with zipfile.ZipFile(zip_path, 'w', zipfile.ZIP_DEFLATED) as zipf:
+            for filename in files:
+                file_path = os.path.join(temp_share_folder, filename)
+                if os.path.isfile(file_path):
+                    # 在ZIP文件中保持文件名，不包含路径
+                    zipf.write(file_path, filename)
+        
+        # 获取ZIP文件名（基于当前时间）
+        import datetime
+        zip_filename = f"files_{datetime.datetime.now().strftime('%Y%m%d_%H%M%S')}.zip"
+        
+        return send_file(zip_path, as_attachment=True, download_name=zip_filename, mimetype='application/zip')
+    except Exception as e:
+        return f"打包下载失败: {str(e)}", 500
+    finally:
+        # 注意：由于send_file需要文件保持存在，我们不能在这里删除ZIP文件
+        # 在实际应用中，你可能需要实现一个清理机制来定期删除临时ZIP文件
+        pass
+
 @flask_app.route('/download/<filename>')
 def download_file(filename):
     try:
@@ -697,7 +748,7 @@ class FileTransferApp(QMainWindow):
         
     def init_ui(self):
         self.setWindowTitle("局域网文件传输工具 By:xianyuwangyou@52pojie.com")
-        self.setGeometry(100, 100, 600, 500)  # 调整窗口高度从600到500
+        self.setGeometry(100, 100, 600, 600)  # 设置窗口默认高度为600
         self.setFixedWidth(600)  # 设置固定宽度，禁止调整窗口宽度，但允许调整高度
         
         # 设置扁平化现代风格
