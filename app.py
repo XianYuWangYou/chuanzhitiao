@@ -383,7 +383,7 @@ SUCCESS_HTML_TEMPLATE = '''<!DOCTYPE html>
 </html>'''
 
 flask_app = Flask(__name__)
-flask_app.config['MAX_CONTENT_LENGTH'] = 100 * 1024 * 1024
+flask_app.config['MAX_CONTENT_LENGTH'] = 1024 * 1024 * 1024 * 10
 
 app_instance = None
 device_last_seen = {}
