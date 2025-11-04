@@ -1177,8 +1177,6 @@ class FileTransferApp(QMainWindow):
                 self.sent_files_text.append(file_path)
             # 用户选择文件后自动执行发送操作
             self.send_file()
-            # 为新添加的文件列表应用高亮效果
-            self.highlight_sent_files()
                 
     def send_file(self):
         file_paths = []
@@ -1261,9 +1259,6 @@ class FileTransferApp(QMainWindow):
             for file_path in file_paths:
                 if file_path.strip():
                     self.sent_files_text.append(f"✓ {file_path.strip()}")
-            
-            # 为每行添加高亮效果
-            self.highlight_sent_files()
         
         QTimer.singleShot(0, lambda: self.select_file_button.setEnabled(True))
         QTimer.singleShot(0, lambda: self.send_progress_bar.setVisible(False))
