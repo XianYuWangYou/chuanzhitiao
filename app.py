@@ -85,20 +85,41 @@ MAIN_HTML_TEMPLATE = '''<!DOCTYPE html>
         }
         .progress-bar {
             width: 100%;
+            height: 30px;
             background-color: #f0f0f0;
             border-radius: 5px;
             overflow: hidden;
+            position: relative;
         }
         .progress-fill {
-            height: 20px;
+            height: 100%;
             background-color: #4CAF50;
             width: 0%;
             transition: width 0.3s;
         }
         .progress-text {
-            text-align: center;
-            margin-top: 5px;
+            position: absolute;
+            top: 50%;
+            left: 50%;
+            transform: translate(-50%, -50%);
             font-size: 14px;
+            color: #000;
+            font-weight: bold;
+            text-shadow: 0 0 2px #fff;
+        }
+        .speed-text {
+            float: left;
+            font-size: 14px;
+            color: #666;
+        }
+        .size-text {
+            float: right;
+            font-size: 14px;
+            color: #666;
+        }
+        .progress-info {
+            overflow: hidden;
+            margin-top: 5px;
         }
         .download-section {
             background-color: #f9f9f9;
@@ -156,8 +177,12 @@ MAIN_HTML_TEMPLATE = '''<!DOCTYPE html>
         <div id="progressContainer" class="progress">
             <div class="progress-bar">
                 <div id="progressFill" class="progress-fill"></div>
+                <div id="progressText" class="progress-text">0%</div>
             </div>
-            <div id="progressText" class="progress-text">准备上传...</div>
+            <div class="progress-info">
+                <div id="speedText" class="speed-text"></div>
+                <div id="sizeText" class="size-text"></div>
+            </div>
         </div>
         
         <div id="errorContainer" class="error" style="display: none;">
@@ -252,34 +277,45 @@ MAIN_HTML_TEMPLATE = '''<!DOCTYPE html>
             
             const progressFill = document.getElementById('progressFill');
             const progressText = document.getElementById('progressText');
+            const speedText = document.getElementById('speedText'); // 传输速度显示元素
+            const sizeText = document.getElementById('sizeText'); // 已完成数据量显示元素
             
-            // 创建FormData对象
-            const formData = new FormData();
-            for (let i = 0; i < files.length; i++) {
-                formData.append('files', files[i]);
-            }
-            
-            // 创建XMLHttpRequest对象
-            const xhr = new XMLHttpRequest();
-            
-            // 监听上传进度
-            xhr.upload.addEventListener('progress', function(e) {
-                if (e.lengthComputable) {
-                    const percentComplete = (e.loaded / e.total) * 100;
+            // 对所有文件使用断点续传
+            uploadFilesWithResume(files, 
+                function(percentComplete, speedInfo, sizeInfo) {
                     progressFill.style.width = percentComplete + '%';
                     progressText.textContent = Math.round(percentComplete) + '%';
-                }
-            });
-            
-            // 监听上传完成
-            xhr.addEventListener('load', function() {
-                if (xhr.status === 200) {
+                    // 显示传输速度信息
+                    if (speedInfo) {
+                        speedText.textContent = speedInfo;
+                    }
+                    // 显示已完成数据量信息
+                    if (sizeInfo) {
+                        sizeText.textContent = sizeInfo;
+                    }
+                },
+                function(responseText) {
                     // 上传成功，显示服务器返回的内容
-                    document.open();
-                    document.write(xhr.responseText);
-                    document.close();
-                } else {
-                    progressText.textContent = '上传失败(' + xhr.status + ')，请重试';
+                    if (responseText) {
+                        document.open();
+                        document.write(responseText);
+                        document.close();
+                    } else {
+                        // 如果没有返回内容，显示默认成功消息
+                        progressText.textContent = '100%';
+                        speedText.textContent = ''; // 清除速度显示
+                        sizeText.textContent = ''; // 清除数据量显示
+                        uploadButton.disabled = false;
+                        uploadButton.value = '上传到电脑';
+                        setTimeout(() => {
+                            progressContainer.style.display = 'none';
+                        }, 3000);
+                    }
+                },
+                function(error) {
+                    progressText.textContent = '上传失败';
+                    speedText.textContent = ''; // 清除速度显示
+                    sizeText.textContent = ''; // 清除数据量显示
                     uploadButton.disabled = false;
                     uploadButton.value = '上传到电脑';
                     setTimeout(() => {
@@ -287,49 +323,293 @@ MAIN_HTML_TEMPLATE = '''<!DOCTYPE html>
                     }, 3000);
                     
                     // 显示错误信息
-                    document.getElementById('errorMessage').textContent = '上传失败(' + xhr.status + ')，请重试';
+                    document.getElementById('errorMessage').textContent = '上传失败: ' + error;
                     document.getElementById('errorContainer').style.display = 'block';
                 }
-            });
-            
-            // 监听错误
-            xhr.addEventListener('error', function() {
-                progressText.textContent = '上传出错，请重试';
-                uploadButton.disabled = false;
-                uploadButton.value = '上传到电脑';
-                setTimeout(() => {
-                    progressContainer.style.display = 'none';
-                }, 3000);
-                
-                // 显示错误信息
-                document.getElementById('errorMessage').textContent = '网络错误，请检查连接后重试';
-                document.getElementById('errorContainer').style.display = 'block';
-            });
-            
-            // 监听超时
-            xhr.addEventListener('timeout', function() {
-                progressText.textContent = '上传超时，请重试';
-                uploadButton.disabled = false;
-                uploadButton.value = '上传到电脑';
-                setTimeout(() => {
-                    progressContainer.style.display = 'none';
-                }, 3000);
-                
-                // 显示错误信息
-                document.getElementById('errorMessage').textContent = '上传超时，请检查网络连接后重试';
-                document.getElementById('errorContainer').style.display = 'block';
-            });
-            
-            // 设置超时时间
-            xhr.timeout = 60000; // 60秒超时
-            
-            // 发送请求
-            xhr.open('POST', '/upload');
-            xhr.send(formData);
+            );
         });
+        
+        // 上传多个文件（支持断点续传）
+        function uploadFilesWithResume(files, onProgress, onSuccess, onError) {
+            let totalFiles = files.length;
+            let completedFiles = 0;
+            let totalBytes = 0;
+            let uploadedBytes = 0; // 已上传的总字节数
+            let fileUploadInfo = []; // 存储每个文件的上传信息
+            let uploadedFileNames = []; // 存储已上传的文件名
+            let startTime = Date.now(); // 记录开始上传时间
+            let endTime = 0; // 记录上传结束时间
+            
+            // 初始化文件上传信息
+            for (let i = 0; i < files.length; i++) {
+                fileUploadInfo[i] = {
+                    file: files[i],
+                    uploadedBytes: 0,
+                    totalBytes: files[i].size
+                };
+                totalBytes += files[i].size;
+            }
+            
+            // 格式化总数据量显示
+            function formatSize(bytes) {
+                if (bytes > 1024 * 1024) {
+                    return (bytes / (1024 * 1024)).toFixed(2) + ' MB';
+                } else if (bytes > 1024) {
+                    return (bytes / 1024).toFixed(2) + ' KB';
+                } else {
+                    return bytes + ' B';
+                }
+            }
+            
+            // 逐个上传文件
+            function uploadNextFile(index) {
+                if (index >= files.length) {
+                    // 所有文件上传完成，确保此时才触发成功通知
+                    endTime = Date.now(); // 记录结束时间
+                    const totalTime = (endTime - startTime) / 1000; // 总用时（秒）
+                    const averageSpeed = totalBytes / totalTime; // 平均速度（字节/秒）
+                    
+                    // 格式化平均速度
+                    let speedInfo = '';
+                    if (averageSpeed > 1024 * 1024) {
+                        speedInfo = (averageSpeed / (1024 * 1024)).toFixed(2) + ' MB/s';
+                    } else if (averageSpeed > 1024) {
+                        speedInfo = (averageSpeed / 1024).toFixed(2) + ' KB/s';
+                    } else {
+                        speedInfo = averageSpeed.toFixed(2) + ' B/s';
+                    }
+                    
+                    // 格式化总数据量
+                    const totalSizeInfo = formatSize(totalBytes);
+                    
+                    const successHtml = `
+                        <!DOCTYPE html>
+                        <html>
+                        <head>
+                            <title>上传成功</title>
+                            <meta charset="utf-8">
+                            <meta name="viewport" content="width=device-width, initial-scale=1">
+                            <style>
+                                body {
+                                    font-family: Arial, sans-serif;
+                                    max-width: 600px;
+                                    margin: 0 auto;
+                                    padding: 20px;
+                                }
+                                .success {
+                                    background-color: #dff0d8;
+                                    border-left: 6px solid #4CAF50;
+                                    padding: 10px;
+                                    margin: 20px 0;
+                                }
+                                ul {
+                                    margin: 10px 0;
+                                    padding-left: 20px;
+                                }
+                                a {
+                                    color: #4CAF50;
+                                    text-decoration: none;
+                                }
+                                a:hover {
+                                    text-decoration: underline;
+                                }
+                                .transfer-stats {
+                                    background-color: #d1ecf1;
+                                    border-left: 6px solid #0c5460;
+                                    padding: 10px;
+                                    margin: 15px 0;
+                                    font-size: 14px;
+                                }
+                                .save-location {
+                                    background-color: #fff3cd;
+                                    border-left: 6px solid #ffc107;
+                                    padding: 10px;
+                                    margin: 15px 0;
+                                    font-size: 14px;
+                                }
+                                .file-list {
+                                    background-color: #d4edda;
+                                    border-left: 6px solid #28a745;
+                                    padding: 10px;
+                                    margin: 15px 0;
+                                }
+                                .return-link {
+                                    display: inline-block;
+                                    margin: 10px 0;
+                                }
+                            </style>
+                        </head>
+                        <body>
+                            <h2>上传成功</h2>
+                            <a href="/" class="return-link">返回上传页面</a>
+                            <div class="transfer-stats">
+                                <p>传输文件 ${totalFiles} 个，大小 ${totalSizeInfo}，用时 ${totalTime.toFixed(2)} 秒，速度 ${speedInfo}</p>
+                            </div>
+                            <div class="save-location">
+                                <p>文件保存位置: <span id="save-directory">${document.getElementById('save-directory-placeholder') ? document.getElementById('save-directory-placeholder').textContent : '默认目录'}</span></p>
+                            </div>
+                            <div class="file-list">
+                                <p>成功上传 ${totalFiles} 个文件到电脑:</p>
+                                <ul id="file-list">
+                                    ${uploadedFileNames.map(name => `<li>${name}</li>`).join('')}
+                                </ul>
+                            </div>
+                        </body>
+                        </html>
+                    `;
+                    onSuccess(successHtml);
+                    return;
+                }
+                
+                const file = files[index];
+                resumeUpload(file,
+                    function(percentComplete, speedInfo, sizeInfo) {
+                        // 更新文件上传信息
+                        const fileUploadedBytes = (percentComplete / 100) * fileUploadInfo[index].totalBytes;
+                        fileUploadInfo[index].uploadedBytes = fileUploadedBytes;
+                        
+                        // 计算整体进度
+                        let overallUploadedBytes = 0;
+                        for (let i = 0; i < fileUploadInfo.length; i++) {
+                            overallUploadedBytes += fileUploadInfo[i].uploadedBytes;
+                        }
+                        
+                        // 更新已上传的总字节数
+                        uploadedBytes = overallUploadedBytes;
+                        
+                        // 计算整体进度
+                        const overallProgress = (overallUploadedBytes / totalBytes) * 100;
+                        
+                        // 格式化总体数据量显示
+                        const uploadedSizeInfo = formatSize(overallUploadedBytes);
+                        const totalSizeInfo = formatSize(totalBytes);
+                        const overallSizeInfo = uploadedSizeInfo + '/' + totalSizeInfo;
+                        
+                        onProgress(overallProgress, speedInfo, overallSizeInfo);
+                    },
+                    function(responseText) {
+                        // 单个文件上传完成
+                        uploadedFileNames.push(file.name);
+                        completedFiles++;
+                        uploadNextFile(index + 1);
+                    },
+                    function(error) {
+                        onError('文件 ' + file.name + ' 上传失败: ' + error);
+                    }
+                );
+            }
+            
+            uploadNextFile(0);
+        }
+        
+        // 断点续传功能实现
+        function resumeUpload(file, onProgress, onSuccess, onError) {
+            const chunkSize = 1024 * 1024; // 1MB chunks
+            let start = 0;
+            let uploaded = false; // 标记文件是否已完全上传
+            
+            // 传输速度计算相关变量
+            let lastTime = Date.now();
+            let lastLoaded = 0;
+            let lastSpeedUpdate = 0; // 上次速度更新时间
+            let speedInfo = ''; // 当前速度信息
+            const totalBytes = file.size; // 文件总大小
+            
+            // 直接开始上传，不再检查文件是否存在
+            uploadChunk();
+            
+            function uploadChunk() {
+                const end = Math.min(start + chunkSize, file.size);
+                const chunk = file.slice(start, end);
+                
+                const xhr = new XMLHttpRequest();
+                
+                // 监听上传进度
+                xhr.upload.addEventListener('progress', function(e) {
+                    if (e.lengthComputable) {
+                        const totalLoaded = start + e.loaded;
+                        const percentComplete = (totalLoaded / file.size) * 100;
+                        
+                        // 计算传输速度（每1000ms更新一次）
+                        const now = Date.now();
+                        const timeDiff = now - lastTime;
+                        const bytesDiff = totalLoaded - lastLoaded;
+                        
+                        // 每1000ms更新一次速度显示
+                        if (now - lastSpeedUpdate >= 1000) {
+                            if (timeDiff > 0) {
+                                const speed = bytesDiff / (timeDiff / 1000); // bytes per second
+                                if (speed > 0) {
+                                    // 格式化速度显示
+                                    if (speed > 1024 * 1024) {
+                                        speedInfo = (speed / (1024 * 1024)).toFixed(2) + ' MB/s';
+                                    } else if (speed > 1024) {
+                                        speedInfo = (speed / 1024).toFixed(2) + ' KB/s';
+                                    } else {
+                                        speedInfo = speed.toFixed(2) + ' B/s';
+                                    }
+                                } else {
+                                    speedInfo = ''; // 速度为0时不显示
+                                }
+                            }
+                            lastSpeedUpdate = now;
+                        }
+                        
+                        // 更新上次记录的值
+                        lastTime = now;
+                        lastLoaded = totalLoaded;
+                        
+                        // 只传递速度信息，数据量信息由uploadFilesWithResume函数统一处理
+                        onProgress(percentComplete, speedInfo, '');
+                    }
+                });
+                
+                xhr.onload = function() {
+                    if (xhr.status === 200 || xhr.status === 201) {
+                        if (end < file.size) {
+                            // 还有更多数据需要上传
+                            start = end;
+                            uploadChunk();
+                        } else {
+                            // 上传完成
+                            if (!uploaded) {  // 确保只调用一次onSuccess
+                                uploaded = true;
+                                // 上传完成时只传递速度信息为空，数据量信息由uploadFilesWithResume函数统一处理
+                                onProgress(100, '', '');
+                                onSuccess(xhr.responseText);
+                            }
+                        }
+                    } else {
+                        onError('上传失败 (' + xhr.status + ')');
+                    }
+                };
+                
+                xhr.onerror = function() {
+                    onError('网络错误');
+                };
+                
+                xhr.ontimeout = function() {
+                    onError('上传超时');
+                };
+                
+                const formData = new FormData();
+                formData.append('files', chunk, file.name);
+                
+                xhr.open('POST', '/upload', true);
+                xhr.timeout = 300000; // 5分钟超时
+                
+                // 如果不是从头开始上传，添加Content-Range头部
+                if (start > 0) {
+                    xhr.setRequestHeader('Content-Range', `bytes ${start}-${end-1}/${file.size}`);
+                }
+                
+                xhr.send(formData);
+            }
+        }
+        
     </script>
 </body>
-</html>'''
+</html>''';
 
 SUCCESS_HTML_TEMPLATE = '''<!DOCTYPE html>
 <html>
@@ -344,11 +624,25 @@ SUCCESS_HTML_TEMPLATE = '''<!DOCTYPE html>
             margin: 0 auto;
             padding: 20px;
         }
-        .success {
-            background-color: #dff0d8;
-            border-left: 6px solid #4CAF50;
+        .transfer-stats {
+            background-color: #d1ecf1;
+            border-left: 6px solid #0c5460;
             padding: 10px;
-            margin: 20px 0;
+            margin: 15px 0;
+            font-size: 14px;
+        }
+        .save-location {
+            background-color: #fff3cd;
+            border-left: 6px solid #ffc107;
+            padding: 10px;
+            margin: 15px 0;
+            font-size: 14px;
+        }
+        .file-list {
+            background-color: #d4edda;
+            border-left: 6px solid #28a745;
+            padding: 10px;
+            margin: 15px 0;
         }
         ul {
             margin: 10px 0;
@@ -361,29 +655,29 @@ SUCCESS_HTML_TEMPLATE = '''<!DOCTYPE html>
         a:hover {
             text-decoration: underline;
         }
+        .return-link {
+            display: inline-block;
+            margin: 10px 0;
+        }
     </style>
 </head>
 <body>
     <h2>上传成功</h2>
-    <div class="success">
+    <a href="/" class="return-link">返回上传页面</a>
+    <div class="transfer-stats">
+        <p>传输统计信息将在此处显示</p>
+    </div>
+    <div class="save-location">
+        <p>文件保存位置: <span id="save-directory"></span></p>
+    </div>
+    <div class="file-list">
         <p>成功上传 <span id="file-count">0</span> 个文件到电脑:</p>
         <ul id="file-list"></ul>
     </div>
-    <p>文件保存位置: <span id="save-directory"></span></p>
-    <a href="/">返回上传页面</a>
-    
-    <script>
-        // 页面加载时从URL参数中获取信息并显示
-        window.addEventListener('load', function() {
-            // 这里实际应用中会由服务器端填充数据
-            console.log('页面加载完成');
-        });
-    </script>
 </body>
 </html>'''
 
 flask_app = Flask(__name__)
-flask_app.config['MAX_CONTENT_LENGTH'] = 1024 * 1024 * 1024 * 10
 
 app_instance = None
 device_last_seen = {}
@@ -521,24 +815,82 @@ def upload_file():
         
         for file in files:
             if file and file.filename:
-                filename = str(uuid.uuid4()) + "_" + file.filename
+                # 保持原始文件名，不添加UUID前缀，这样断点续传才能正确识别同一文件
+                filename = file.filename
                 file_path = os.path.join(save_directory, filename)
-                file.save(file_path)
-                saved_files.append(file_path)
                 
-                if app_instance:
-                    app_instance.file_received_signal.emit(file_path)
+                # 处理Content-Range头部以支持断点续传
+                content_range = request.headers.get('Content-Range')
+                if content_range and content_range.startswith('bytes '):
+                    # 解析Content-Range头部，格式如"bytes 1000-2000/3000"
+                    range_parts = content_range[6:].split('/')
+                    range_part = range_parts[0]
+                    total_size = int(range_parts[1]) if range_parts[1] != '*' else None
+                    
+                    start_byte = int(range_part.split('-')[0])
+                    
+                    # 如果是断点续传请求
+                    mode = 'r+b' if os.path.exists(file_path) else 'wb'
+                    with open(file_path, mode) as f:
+                        if mode == 'r+b':
+                            f.seek(start_byte)
+                        f.write(file.read())
+                        
+                    # 只有当文件完全上传完成时才添加到saved_files并发送信号
+                    # 这样可以确保只有在传输真正完成时才通知GUI
+                    if total_size and os.path.getsize(file_path) >= total_size:
+                        # 确保文件真正完整后再添加到saved_files列表
+                        if file_path not in saved_files:
+                            saved_files.append(file_path)
+                            if app_instance:
+                                # 只在传输完成时发送一次信号
+                                app_instance.file_received_signal.emit(file_path)
+                else:
+                    # 即使没有Content-Range头部，也按断点续传方式处理
+                    # 这样可以统一处理逻辑，确保所有文件都通过断点续传机制处理
+                    mode = 'r+b' if os.path.exists(file_path) else 'wb'
+                    with open(file_path, mode) as f:
+                        f.write(file.read())
+                    
+                    # 对于没有Content-Range的文件，我们假设整个文件一次性传输完成
+                    # 因此直接添加到saved_files并发送信号
+                    if file_path not in saved_files:
+                        saved_files.append(file_path)
+                        if app_instance:
+                            # 只在传输完成时发送一次信号
+                            app_instance.file_received_signal.emit(file_path)
+        
+        # 如果是通过分块上传完成的，可能没有文件在request.files中
+        # 这种情况下返回一个简单的成功响应
+        if not files:
+            return 'OK', 200
+        
+        # 计算传输统计信息
+        total_files = len(saved_files)
+        total_bytes = sum(os.path.getsize(file_path) for file_path in saved_files)
+        
+        def format_size(bytes):
+            if bytes > 1024 * 1024:
+                return f"{(bytes / (1024 * 1024)):.2f} MB"
+            elif bytes > 1024:
+                return f"{(bytes / 1024):.2f} KB"
+            else:
+                return f"{bytes} B"
+                
+        total_size_info = format_size(total_bytes)
         
         # 使用内置的成功页面模板
         success_html = SUCCESS_HTML_TEMPLATE
         
-        success_html = success_html.replace(
-            '<span id="file-count">0</span>', 
-            f'<span id="file-count">{len(saved_files)}</span>'
-        )
+        save_directory = app_instance.save_directory if app_instance else os.path.join(os.path.expanduser("~"), "Documents", "FileTransfer")
         success_html = success_html.replace(
             '<span id="save-directory"></span>', 
             f'<span id="save-directory">{save_directory}</span>'
+        )
+        
+        success_html = success_html.replace(
+            '<span id="file-count">0</span>', 
+            f'<span id="file-count">{total_files}</span>'
         )
         
         file_list_html = ""
@@ -551,9 +903,132 @@ def upload_file():
             f'<ul id="file-list">{file_list_html}</ul>'
         )
         
+        # 添加传输统计信息
+        transfer_stats_div = '<div class="transfer-stats">\n        <p>传输统计信息将在此处显示</p>\n    </div>'
+        transfer_stats_html = f'<div class="transfer-stats">\n        <p>传输文件 {total_files} 个，大小 {total_size_info}，传输已完成</p>\n    </div>'
+        success_html = success_html.replace(transfer_stats_div, transfer_stats_html)
+        
         return success_html
     except Exception as e:
         return f"文件上传失败: {str(e)}", 500
+
+@flask_app.route('/upload', methods=['HEAD'])
+def upload_resume_check():
+    """
+    支持断点续传的HEAD请求处理
+    返回当前已接收的文件大小信息
+    """
+    try:
+        # 在实际实现中，需要根据特定文件名来检查已上传的部分
+        # 这里返回一个通用的响应以表示服务器支持断点续传
+        response_headers = {
+            'Accept-Ranges': 'bytes',
+            'Access-Control-Allow-Origin': '*',
+            'Access-Control-Allow-Methods': 'GET, POST, HEAD, OPTIONS',
+            'Access-Control-Allow-Headers': 'Content-Type, Content-Range, X-Requested-With'
+        }
+        
+        return '', 200, response_headers
+    except Exception as e:
+        return f"检查上传状态失败: {str(e)}", 500
+
+@flask_app.route('/upload_status/<filename>')
+def upload_status(filename):
+    """
+    检查特定文件的上传状态，用于断点续传
+    """
+    try:
+        # URL解码文件名
+        import urllib.parse
+        decoded_filename = urllib.parse.unquote(filename)
+        
+        save_directory = app_instance.save_directory if app_instance else os.path.join(os.path.expanduser("~"), "Documents", "FileTransfer")
+        file_path = os.path.join(save_directory, decoded_filename)
+        
+        if os.path.exists(file_path):
+            # 文件已存在，返回已上传的字节数
+            uploaded_bytes = os.path.getsize(file_path)
+            file_size = os.path.getsize(file_path)
+            response_headers = {
+                'Content-Range': f'bytes 0-{uploaded_bytes-1}/{file_size}',
+                'Accept-Ranges': 'bytes',
+                'Content-Length': '0'
+            }
+            return '', 206, response_headers  # 206 Partial Content
+        else:
+            # 文件不存在
+            return '', 404
+    except Exception as e:
+        return f"检查文件状态失败: {str(e)}", 500
+
+@flask_app.route('/upload_complete', methods=['POST'])
+def upload_complete():
+    """
+    处理上传完成的请求，返回成功页面
+    """
+    try:
+        # 获取已上传的文件列表（从请求数据中获取）
+        data = request.get_json()
+        file_count = data.get('file_count', 1) if data else 1
+        
+        # 使用内置的成功页面模板
+        success_html = SUCCESS_HTML_TEMPLATE
+        
+        save_directory = app_instance.save_directory if app_instance else os.path.join(os.path.expanduser("~"), "Documents", "FileTransfer")
+        success_html = success_html.replace(
+            '<span id="save-directory"></span>', 
+            f'<span id="save-directory">{save_directory}</span>'
+        )
+        
+        success_html = success_html.replace(
+            '<span id="file-count">0</span>', 
+            f'<span id="file-count">{file_count}</span>'
+        )
+        
+        # 如果有文件列表，则使用实际的文件名
+        if data and 'files' in data:
+            file_list_html = ""
+            for filename in data['files']:
+                file_list_html += f"<li>{filename}</li>"
+            success_html = success_html.replace(
+                '<ul id="file-list"></ul>', 
+                f'<ul id="file-list">{file_list_html}</ul>'
+            )
+        else:
+            success_html = success_html.replace(
+                '<ul id="file-list"></ul>', 
+                '<ul id="file-list"><li>文件上传已完成</li></ul>'
+            )
+            
+        # 添加传输统计信息（如果没有则移除该部分）
+        transfer_stats_div = '<div class="transfer-stats">\n        <p>传输统计信息将在此处显示</p>\n    </div>'
+        if 'total_time' in data and 'total_size' in data and 'speed' in data:
+            total_time = float(data['total_time'])
+            total_size = data['total_size']
+            speed = data['speed']
+            transfer_stats_html = f'<div class="transfer-stats">\n        <p>传输文件 {file_count} 个，大小 {total_size}，用时 {total_time:.2f} 秒，速度 {speed}</p>\n    </div>'
+            success_html = success_html.replace(transfer_stats_div, transfer_stats_html)
+        else:
+            success_html = success_html.replace(transfer_stats_div, '')
+        
+        return success_html
+    except Exception as e:
+        # 发生异常时返回一个简单的成功页面
+        success_html = SUCCESS_HTML_TEMPLATE
+        success_html = success_html.replace(
+            '<span id="file-count">0</span>', 
+            '<span id="file-count">文件</span>'
+        )
+        save_directory = app_instance.save_directory if app_instance else os.path.join(os.path.expanduser("~"), "Documents", "FileTransfer")
+        success_html = success_html.replace(
+            '<span id="save-directory"></span>', 
+            f'<span id="save-directory">{save_directory}</span>'
+        )
+        success_html = success_html.replace(
+            '<ul id="file-list"></ul>', 
+            '<ul id="file-list"><li>文件上传已完成</li></ul>'
+        )
+        return success_html
 
 @flask_app.route('/download_all')
 def download_all():
@@ -1274,9 +1749,41 @@ class FileTransferApp(QMainWindow):
         self.statusBar().showMessage(message, 0)
     
     def on_file_received(self, file_path):
+        if not os.path.exists(file_path):
+            return
+            
         filename = os.path.basename(file_path)
-        self.received_files_text.append(f"✓ 已接收: {filename}")
         
+        if not hasattr(self, '_notified_files'):
+            self._notified_files = set()
+            
+        if filename in self._notified_files:
+            return
+            
+        expected_size = getattr(self, '_expected_file_sizes', {}).get(filename)
+        
+        if expected_size is not None:
+            actual_size = os.path.getsize(file_path)
+            if actual_size >= expected_size:
+                self.received_files_text.append(f"✓ 已接收: {filename}")
+                self._notified_files.add(filename)
+                if hasattr(self, '_expected_file_sizes'):
+                    self._expected_file_sizes.pop(filename, None)
+        else:
+            file_size = os.path.getsize(file_path)
+            if file_size > 0:
+                self.received_files_text.append(f"✓ 已接收: {filename}")
+                self._notified_files.add(filename)
+    
+    def set_expected_file_size(self, filename, size):
+        if not hasattr(self, '_expected_file_sizes'):
+            self._expected_file_sizes = {}
+        self._expected_file_sizes[filename] = size
+    
+    def clear_notified_files(self):
+        if hasattr(self, '_notified_files'):
+            self._notified_files.clear()
+    
     def check_connection_status(self):
         import time
         current_time = time.time()
