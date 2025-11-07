@@ -32,6 +32,41 @@ MAIN_HTML_TEMPLATE = '''<!DOCTYPE html>
             margin: 0 auto;
             padding: 20px;
         }
+        /* 标签页样式 */
+        .tab {
+            overflow: hidden;
+            border: 1px solid #ccc;
+            background-color: #f1f1f1;
+            border-radius: 4px 4px 0 0;
+        }
+        .tab button {
+            background-color: inherit;
+            float: left;
+            border: none;
+            outline: none;
+            cursor: pointer;
+            padding: 14px 16px;
+            transition: 0.3s;
+            font-size: 16px;
+        }
+        .tab button:hover {
+            background-color: #ddd;
+        }
+        .tab button.active {
+            background-color: #ccc;
+        }
+        .tabcontent {
+            display: none;
+            padding: 6px 12px;
+            border: 1px solid #ccc;
+            border-top: none;
+            border-radius: 0 0 4px 4px;
+            animation: fadeEffect 0.5s;
+        }
+        @keyframes fadeEffect {
+            from {opacity: 0;}
+            to {opacity: 1;}
+        }
         .file-input-container {
             margin: 20px 0;
         }
@@ -156,44 +191,74 @@ MAIN_HTML_TEMPLATE = '''<!DOCTYPE html>
 <body>
     <h2>局域网文件传输</h2>
     
-    <div class="download-section">
-        <h3>从电脑下载文件</h3>
-        <!-- 可下载文件列表将在这里插入 -->
-        <div id="shared-files-list"></div>
-        <input type="submit" id="downloadAllButton" value="全部下载">
+    <!-- 标签页导航 -->
+    <div class="tab">
+        <button class="tablinks" onclick="openTab(event, 'Upload')" id="defaultOpen">上传文件</button>
+        <button class="tablinks" onclick="openTab(event, 'Download')">下载文件</button>
     </div>
     
-    <div class="upload-section">
-        <h3>发送文件到电脑</h3>        
-        <form id="uploadForm" action="/upload" method="post" enctype="multipart/form-data">
-            <div class="file-input-container">
-                <label for="fileInput">选择文件:</label>
-                <input type="file" name="files" id="fileInput" accept="*/*" multiple required>
-                <p><small>提示: 按住Ctrl键(或在移动设备上依次点击)可选择多个文件</small></p>
+    <!-- 上传文件标签页内容 -->
+    <div id="Upload" class="tabcontent">
+        <div class="upload-section">
+            <h3>发送文件到电脑</h3>        
+            <form id="uploadForm" action="/upload" method="post" enctype="multipart/form-data">
+                <div class="file-input-container">
+                    <label for="fileInput">选择文件:</label>
+                    <input type="file" name="files" id="fileInput" accept="*/*" multiple required>
+                    <p><small>提示: 按住Ctrl键(或在移动设备上依次点击)可选择多个文件</small></p>
+                </div>
+                <input type="submit" id="uploadButton" value="上传到电脑">
+            </form>
+            
+            <div id="progressContainer" class="progress">
+                <div class="progress-bar">
+                    <div id="progressFill" class="progress-fill"></div>
+                    <div id="progressText" class="progress-text">0%</div>
+                </div>
+                <div class="progress-info">
+                    <div id="speedText" class="speed-text"></div>
+                    <div id="sizeText" class="size-text"></div>
+                </div>
             </div>
-            <input type="submit" id="uploadButton" value="上传到电脑">
-        </form>
-        
-        <div id="progressContainer" class="progress">
-            <div class="progress-bar">
-                <div id="progressFill" class="progress-fill"></div>
-                <div id="progressText" class="progress-text">0%</div>
+            
+            <div id="errorContainer" class="error" style="display: none;">
+                <p id="errorMessage">发生错误</p>
             </div>
-            <div class="progress-info">
-                <div id="speedText" class="speed-text"></div>
-                <div id="sizeText" class="size-text"></div>
-            </div>
+            
+            <hr>
+            <p><small>上传的文件将保存在已选择的指定目录中。</small></p>
         </div>
-        
-        <div id="errorContainer" class="error" style="display: none;">
-            <p id="errorMessage">发生错误</p>
+    </div>
+    
+    <!-- 下载文件标签页内容 -->
+    <div id="Download" class="tabcontent">
+        <div class="download-section">
+            <h3>从电脑下载文件</h3>
+            <!-- 可下载文件列表将在这里插入 -->
+            <div id="shared-files-list"></div>
+            <input type="submit" id="downloadAllButton" value="全部下载">
         </div>
-        
-        <hr>
-        <p><small>上传的文件将保存在已选择的指定目录中。</small></p>
     </div>
     
     <script>
+        // 标签页切换功能
+        function openTab(evt, tabName) {
+            var i, tabcontent, tablinks;
+            tabcontent = document.getElementsByClassName("tabcontent");
+            for (i = 0; i < tabcontent.length; i++) {
+                tabcontent[i].style.display = "none";
+            }
+            tablinks = document.getElementsByClassName("tablinks");
+            for (i = 0; i < tablinks.length; i++) {
+                tablinks[i].className = tablinks[i].className.replace(" active", "");
+            }
+            document.getElementById(tabName).style.display = "block";
+            evt.currentTarget.className += " active";
+        }
+        
+        // 默认打开第一个标签页
+        document.getElementById("defaultOpen").click();
+        
         // 页面加载完成后显示连接地址
         window.addEventListener('load', function() {
             // 从URL中提取连接地址
@@ -912,124 +977,6 @@ def upload_file():
     except Exception as e:
         return f"文件上传失败: {str(e)}", 500
 
-@flask_app.route('/upload', methods=['HEAD'])
-def upload_resume_check():
-    """
-    支持断点续传的HEAD请求处理
-    返回当前已接收的文件大小信息
-    """
-    try:
-        # 在实际实现中，需要根据特定文件名来检查已上传的部分
-        # 这里返回一个通用的响应以表示服务器支持断点续传
-        response_headers = {
-            'Accept-Ranges': 'bytes',
-            'Access-Control-Allow-Origin': '*',
-            'Access-Control-Allow-Methods': 'GET, POST, HEAD, OPTIONS',
-            'Access-Control-Allow-Headers': 'Content-Type, Content-Range, X-Requested-With'
-        }
-        
-        return '', 200, response_headers
-    except Exception as e:
-        return f"检查上传状态失败: {str(e)}", 500
-
-@flask_app.route('/upload_status/<filename>')
-def upload_status(filename):
-    """
-    检查特定文件的上传状态，用于断点续传
-    """
-    try:
-        # URL解码文件名
-        import urllib.parse
-        decoded_filename = urllib.parse.unquote(filename)
-        
-        save_directory = app_instance.save_directory if app_instance else os.path.join(os.path.expanduser("~"), "Documents", "FileTransfer")
-        file_path = os.path.join(save_directory, decoded_filename)
-        
-        if os.path.exists(file_path):
-            # 文件已存在，返回已上传的字节数
-            uploaded_bytes = os.path.getsize(file_path)
-            file_size = os.path.getsize(file_path)
-            response_headers = {
-                'Content-Range': f'bytes 0-{uploaded_bytes-1}/{file_size}',
-                'Accept-Ranges': 'bytes',
-                'Content-Length': '0'
-            }
-            return '', 206, response_headers  # 206 Partial Content
-        else:
-            # 文件不存在
-            return '', 404
-    except Exception as e:
-        return f"检查文件状态失败: {str(e)}", 500
-
-@flask_app.route('/upload_complete', methods=['POST'])
-def upload_complete():
-    """
-    处理上传完成的请求，返回成功页面
-    """
-    try:
-        # 获取已上传的文件列表（从请求数据中获取）
-        data = request.get_json()
-        file_count = data.get('file_count', 1) if data else 1
-        
-        # 使用内置的成功页面模板
-        success_html = SUCCESS_HTML_TEMPLATE
-        
-        save_directory = app_instance.save_directory if app_instance else os.path.join(os.path.expanduser("~"), "Documents", "FileTransfer")
-        success_html = success_html.replace(
-            '<span id="save-directory"></span>', 
-            f'<span id="save-directory">{save_directory}</span>'
-        )
-        
-        success_html = success_html.replace(
-            '<span id="file-count">0</span>', 
-            f'<span id="file-count">{file_count}</span>'
-        )
-        
-        # 如果有文件列表，则使用实际的文件名
-        if data and 'files' in data:
-            file_list_html = ""
-            for filename in data['files']:
-                file_list_html += f"<li>{filename}</li>"
-            success_html = success_html.replace(
-                '<ul id="file-list"></ul>', 
-                f'<ul id="file-list">{file_list_html}</ul>'
-            )
-        else:
-            success_html = success_html.replace(
-                '<ul id="file-list"></ul>', 
-                '<ul id="file-list"><li>文件上传已完成</li></ul>'
-            )
-            
-        # 添加传输统计信息（如果没有则移除该部分）
-        transfer_stats_div = '<div class="transfer-stats">\n        <p>传输统计信息将在此处显示</p>\n    </div>'
-        if 'total_time' in data and 'total_size' in data and 'speed' in data:
-            total_time = float(data['total_time'])
-            total_size = data['total_size']
-            speed = data['speed']
-            transfer_stats_html = f'<div class="transfer-stats">\n        <p>传输文件 {file_count} 个，大小 {total_size}，用时 {total_time:.2f} 秒，速度 {speed}</p>\n    </div>'
-            success_html = success_html.replace(transfer_stats_div, transfer_stats_html)
-        else:
-            success_html = success_html.replace(transfer_stats_div, '')
-        
-        return success_html
-    except Exception as e:
-        # 发生异常时返回一个简单的成功页面
-        success_html = SUCCESS_HTML_TEMPLATE
-        success_html = success_html.replace(
-            '<span id="file-count">0</span>', 
-            '<span id="file-count">文件</span>'
-        )
-        save_directory = app_instance.save_directory if app_instance else os.path.join(os.path.expanduser("~"), "Documents", "FileTransfer")
-        success_html = success_html.replace(
-            '<span id="save-directory"></span>', 
-            f'<span id="save-directory">{save_directory}</span>'
-        )
-        success_html = success_html.replace(
-            '<ul id="file-list"></ul>', 
-            '<ul id="file-list"><li>文件上传已完成</li></ul>'
-        )
-        return success_html
-
 @flask_app.route('/download_all')
 def download_all():
     try:
@@ -1237,8 +1184,8 @@ class FileTransferApp(QMainWindow):
         
     def init_ui(self):
         self.setWindowTitle("局域网文件传输工具 By:xianyuwangyou@52pojie.com")
-        self.setGeometry(100, 100, 600, 650)  # 设置窗口默认高度为600
-        self.setFixedWidth(600)  # 设置固定宽度，禁止调整窗口宽度，但允许调整高度
+        self.setGeometry(100, 100, 600, 650)
+        self.setFixedWidth(600)
         
         # 设置扁平化现代风格
         self.setStyleSheet("""
@@ -1315,16 +1262,16 @@ class FileTransferApp(QMainWindow):
         central_widget = QWidget()
         self.setCentralWidget(central_widget)
         main_layout = QVBoxLayout(central_widget)
-        main_layout.setSpacing(5)
-        main_layout.setContentsMargins(10, 10, 10, 10)
+        main_layout.setSpacing(1)
+        main_layout.setContentsMargins(10, 3, 10, 10)
         
         qr_group = QGroupBox("连接信息")
-        qr_group.setFixedHeight(280)
+        qr_group.setFixedHeight(270)
         qr_layout = QHBoxLayout(qr_group)
-        qr_layout.setSpacing(5)
+        qr_layout.setSpacing(1)
         
         left_qr_layout = QVBoxLayout()
-        left_qr_layout.setSpacing(2)
+        left_qr_layout.setSpacing(1)
         self.qr_label = QLabel()
         self.qr_label.setAlignment(Qt.AlignCenter)
         self.qr_label.setStyleSheet("background-color: white; border-radius: 8px;")
@@ -1334,10 +1281,13 @@ class FileTransferApp(QMainWindow):
         self.status_label.setAlignment(Qt.AlignCenter)
         self.status_label.setWordWrap(True)
         self.status_label.setStyleSheet("font-size: 12px; color: #666; background-color: white; padding: 8px; border-radius: 6px;")
+        self.status_label.setTextFormat(Qt.RichText)
+        self.status_label.setOpenExternalLinks(False)
         left_qr_layout.addWidget(self.status_label)
         
         # 添加固定端口设置
         port_layout = QHBoxLayout()
+        port_layout.addStretch()
         self.fixed_port_checkbox = QCheckBox("使用固定端口")
         self.fixed_port_checkbox.setChecked(self.config_manager.get_fixed_port_enabled())
         self.fixed_port_checkbox.stateChanged.connect(self.on_fixed_port_changed)
@@ -1345,7 +1295,7 @@ class FileTransferApp(QMainWindow):
         self.fixed_port_line_edit.setFixedWidth(80)
         self.fixed_port_line_edit.setText(str(self.config_manager.get_fixed_port()))
         self.fixed_port_line_edit.setEnabled(self.config_manager.get_fixed_port_enabled())
-        self.fixed_port_line_edit.editingFinished.connect(self.on_fixed_port_edited)  # 添加这行
+        self.fixed_port_line_edit.editingFinished.connect(self.on_fixed_port_edited)
         port_layout.addWidget(self.fixed_port_checkbox)
         port_layout.addWidget(QLabel("端口号:"))
         port_layout.addWidget(self.fixed_port_line_edit)
@@ -1355,7 +1305,7 @@ class FileTransferApp(QMainWindow):
         left_qr_layout.addStretch()
         
         right_qr_layout = QVBoxLayout()
-        right_qr_layout.setSpacing(4)  # 从8减小到4，缩小一半
+        right_qr_layout.setSpacing(4)
         service_label = QLabel("服务情况:")
         service_label.setStyleSheet("font-weight: bold; color: #333;")
         right_qr_layout.addWidget(service_label)
@@ -1375,7 +1325,7 @@ class FileTransferApp(QMainWindow):
         right_qr_layout.addWidget(devices_label)
         self.connected_devices_text = QTextEdit()
         self.connected_devices_text.setReadOnly(True)
-        self.connected_devices_text.setMaximumHeight(100)
+        self.connected_devices_text.setMaximumHeight(300)
         self.connected_devices_text.setStyleSheet("font-size: 11px;")
         right_qr_layout.addWidget(self.connected_devices_text)
         right_qr_layout.addStretch()
@@ -1383,15 +1333,14 @@ class FileTransferApp(QMainWindow):
         qr_layout.addLayout(left_qr_layout)
         qr_layout.addLayout(right_qr_layout)
         
-        # 创建文件传输区域，保持左右分栏布局
+        # 文件传输区域
         transfer_group = QGroupBox("文件传输")
         transfer_layout = QHBoxLayout(transfer_group)
         transfer_layout.setSpacing(5)
         
-        # 左侧区域 - 从手机接收文件
-        receive_group = QGroupBox("接收文件")
-        receive_layout = QVBoxLayout(receive_group)
-        receive_layout.setSpacing(5)
+        # 左侧接收文件
+        receive_layout = QVBoxLayout()
+        receive_layout.setSpacing(1)
         
         self.received_files_text = QTextEdit()
         self.received_files_text.setReadOnly(True)
@@ -1399,7 +1348,7 @@ class FileTransferApp(QMainWindow):
         
         # 创建保存目录设置的水平布局并放在文本框上方
         save_layout = QHBoxLayout()
-        save_layout.setSpacing(5)
+        save_layout.setSpacing(1)
         dir_label = QLabel("保存目录:")
         dir_label.setStyleSheet("font-weight: bold; color: #333;")
         self.dir_line_edit = QLineEdit()
@@ -1418,24 +1367,23 @@ class FileTransferApp(QMainWindow):
         receive_layout.addWidget(self.received_files_text)
         
         # 右侧区域 - 发送文件到手机
-        send_group = QGroupBox("发送文件")
-        send_layout = QVBoxLayout(send_group)
-        send_layout.setSpacing(5)
+        send_layout = QVBoxLayout()
+        send_layout.setSpacing(1)
         
         # 创建包含标签和按钮的水平布局
         send_label_layout = QHBoxLayout()
+        send_label_layout.setSpacing(4)
         send_label = QLabel("待发送的文件:")
         send_label.setStyleSheet("font-weight: bold; color: #333;")
         self.select_file_button = QPushButton("选择文件")
         self.select_file_button.clicked.connect(self.select_files)
-        self.select_file_button.setFixedWidth(80)  # 设置按钮固定宽度
+        self.select_file_button.setFixedWidth(80)
         send_label_layout.addWidget(send_label)
         send_label_layout.addWidget(self.select_file_button)
-        send_label_layout.addStretch()  # 添加弹性空间将控件推到左侧
+        send_label_layout.addStretch()
         send_layout.addLayout(send_label_layout)
         
         self.sent_files_text = DropTextEdit()
-        # 设置文本框支持高亮显示
         self.sent_files_text.setStyleSheet("""
             font-size: 12px;
             selection-background-color: #4285f4;
@@ -1462,12 +1410,16 @@ class FileTransferApp(QMainWindow):
             font-size: 12px;
         """)
         self.send_files_tip_label.setWordWrap(True)
-        self.send_files_tip_label.setVisible(False)  # 初始隐藏
+        self.send_files_tip_label.setVisible(False)
         send_layout.addWidget(self.send_files_tip_label)
                    
-        # 将左右两个功能区域添加到文件传输布局中
-        transfer_layout.addWidget(receive_group)
-        transfer_layout.addWidget(send_group)
+        # 将左右两个功能区域添加到主布局中
+        left_widget = QWidget()
+        left_widget.setLayout(receive_layout)
+        right_widget = QWidget()
+        right_widget.setLayout(send_layout)
+        transfer_layout.addWidget(left_widget)
+        transfer_layout.addWidget(right_widget)
         
         self.progress_bar = QProgressBar()
         self.progress_bar.setVisible(False)
@@ -1499,17 +1451,32 @@ class FileTransferApp(QMainWindow):
         pixmap.loadFromData(byte_array.getvalue())
         
         self.qr_label.setPixmap(pixmap.scaled(200, 200, Qt.KeepAspectRatio, Qt.SmoothTransformation))
-        self.status_label.setText(f"扫描QR码或在浏览器中访问: \n{connection_url}")
+        
+        # 设置带样式的URL文本
+        styled_url = f'<span style="color: blue; text-decoration: underline; font-weight: bold;">{connection_url}</span>'
+        self.status_label.setText(f"扫描QR码或使用浏览器访问:<br>{styled_url}")
+        self.status_label.setToolTip("点击复制URL到剪贴板")
+        self.status_label.setCursor(Qt.PointingHandCursor)
+        # 保存URL以便在点击时使用
+        self.connection_url = connection_url
+        # 连接鼠标点击事件
+        self.status_label.mousePressEvent = self.on_status_label_clicked
         
         self.service_status_label.setText("服务已启动")
         self.service_status_label.setStyleSheet("color: green")
         self.connection_status_label.setText("等待连接...")
         self.connection_status_label.setStyleSheet("color: blue")
         
+    def on_status_label_clicked(self, event):
+        """处理状态标签点击事件，复制URL到剪贴板"""
+        clipboard = QApplication.clipboard()
+        clipboard.setText(self.connection_url)
+        # 使用状态栏显示提示信息，而不是弹窗
+        self.statusBar().showMessage("已复制到剪贴板", 3000)  # 显示3秒
+        
     def _get_local_ip(self):
         local_ip = None
         
-        # 直接使用备用方法获取IP地址，移除netifaces库的依赖
         try:
             s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
             s.connect(("8.8.8.8", 80))
@@ -1775,14 +1742,6 @@ class FileTransferApp(QMainWindow):
                 self.received_files_text.append(f"✓ 已接收: {filename}")
                 self._notified_files.add(filename)
     
-    def set_expected_file_size(self, filename, size):
-        if not hasattr(self, '_expected_file_sizes'):
-            self._expected_file_sizes = {}
-        self._expected_file_sizes[filename] = size
-    
-    def clear_notified_files(self):
-        if hasattr(self, '_notified_files'):
-            self._notified_files.clear()
     
     def check_connection_status(self):
         import time
