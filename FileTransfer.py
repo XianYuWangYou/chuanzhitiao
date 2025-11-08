@@ -6,15 +6,17 @@ import json
 import qrcode
 from PyQt5.QtWidgets import (QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, 
                              QPushButton, QLabel, QFileDialog, QTextEdit, QLineEdit, 
-                             QGroupBox, QFormLayout, QMessageBox, QProgressBar, QCheckBox, QListWidgetItem)
+                             QGroupBox, QMessageBox, QProgressBar, QCheckBox)
 from PyQt5.QtCore import Qt, QTimer, pyqtSignal
 from PyQt5.QtGui import QPixmap, QDragEnterEvent, QDropEvent
 import io
 import tempfile
 import shutil
+import time
+import zipfile
+import datetime
 
 from flask import Flask, request, send_file, jsonify
-import uuid
 
 from cryptography.fernet import Fernet
 
@@ -1020,9 +1022,6 @@ def upload_file():
 @flask_app.route('/download_all')
 def download_all():
     try:
-        import zipfile
-        import tempfile
-        
         if not temp_share_folder or not os.path.exists(temp_share_folder):
             return "没有可下载的文件", 404
             
@@ -1043,7 +1042,6 @@ def download_all():
                     zipf.write(file_path, filename)
         
         # 获取ZIP文件名（基于当前时间）
-        import datetime
         zip_filename = f"files_{datetime.datetime.now().strftime('%Y%m%d_%H%M%S')}.zip"
         
         return send_file(zip_path, as_attachment=True, download_name=zip_filename, mimetype='application/zip')
@@ -1069,7 +1067,6 @@ def download_file(filename):
 @flask_app.route('/heartbeat', methods=['POST'])
 def heartbeat():
     client_ip = request.remote_addr
-    import time
     device_last_seen[client_ip] = time.time()
     return jsonify({"status": "ok"})
 
@@ -1845,7 +1842,6 @@ class FileTransferApp(QMainWindow):
     
     
     def check_connection_status(self):
-        import time
         current_time = time.time()
         
         devices_to_remove = []
