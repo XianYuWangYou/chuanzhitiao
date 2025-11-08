@@ -6,7 +6,7 @@ import json
 import qrcode
 from PyQt5.QtWidgets import (QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, 
                              QPushButton, QLabel, QFileDialog, QTextEdit, QLineEdit, 
-                             QGroupBox, QFormLayout, QMessageBox, QProgressBar, QCheckBox)
+                             QGroupBox, QFormLayout, QMessageBox, QProgressBar, QCheckBox, QListWidgetItem)
 from PyQt5.QtCore import Qt, QTimer, pyqtSignal
 from PyQt5.QtGui import QPixmap, QDragEnterEvent, QDropEvent
 import io
@@ -254,6 +254,11 @@ MAIN_HTML_TEMPLATE = '''<!DOCTYPE html>
             }
             document.getElementById(tabName).style.display = "block";
             evt.currentTarget.className += " active";
+            
+            // 当切换到下载标签页时，刷新文件列表
+            if (tabName === 'Download') {
+                refreshSharedFiles();
+            }
         }
         
         // 默认打开第一个标签页
@@ -297,6 +302,41 @@ MAIN_HTML_TEMPLATE = '''<!DOCTYPE html>
             }
             // 尝试发送断开连接信号（可能不会成功）
             navigator.sendBeacon('/disconnect', JSON.stringify({ status: 'disconnected' }));
+        });
+        
+        // 添加页面可见性检测和动态刷新功能
+        let downloadTabLoaded = false;
+        
+        // 当用户切换到下载标签页时，动态刷新文件列表
+        function refreshSharedFiles() {
+            // 只在下载标签页可见时刷新
+            if (document.getElementById('Download').style.display === 'block') {
+                fetch('/api/shared_files')
+                    .then(response => response.json())
+                    .then(data => {
+                        const sharedFilesContent = document.getElementById('shared-files-content');
+                        if (data.files && data.files.length > 0) {
+                            let fileItems = '';
+                            data.files.forEach(file => {
+                                fileItems += `<li><a href="${file.download_link}" download="${file.name}">${file.name}</a></li>`;
+                            });
+                            sharedFilesContent.innerHTML = '<ul>' + fileItems + '</ul>';
+                        } else {
+                            sharedFilesContent.innerHTML = '<p>当前没有可下载的文件，请先在电脑端选择文件发送</p>';
+                        }
+                    })
+                    .catch(error => {
+                        console.error('获取文件列表失败:', error);
+                    });
+            }
+        }
+        
+        // 监听页面可见性变化
+        document.addEventListener('visibilitychange', function() {
+            if (!document.hidden) {
+                // 页面变为可见时刷新文件列表
+                refreshSharedFiles();
+            }
         });
         
         // 检查浏览器是否支持必要的功能
@@ -1035,9 +1075,44 @@ def heartbeat():
 
 @flask_app.route('/disconnect', methods=['POST'])
 def disconnect():
-    client_ip = request.remote_addr
-    device_last_seen.pop(client_ip, None)
-    return jsonify({"status": "disconnected"})
+    try:
+        client_ip = request.remote_addr
+        if client_ip in device_last_seen:
+            del device_last_seen[client_ip]
+        return '', 200
+    except Exception as e:
+        print(f"处理断开连接时出错: {e}")
+        return '', 500
+
+@flask_app.route('/api/shared_files')
+def shared_files():
+    try:
+        files_data = []
+        local_ip = None
+        port = None
+        
+        if app_instance:
+            local_ip = app_instance._get_local_ip()
+            port = app_instance.server.port
+            
+        if temp_share_folder and os.path.exists(temp_share_folder):
+            files = os.listdir(temp_share_folder)
+            for filename in files:
+                file_path = os.path.join(temp_share_folder, filename)
+                if os.path.isfile(file_path):
+                    if local_ip and port:
+                        download_link = f"http://{local_ip}:{port}/download/{filename}"
+                    else:
+                        download_link = f"/download/{filename}"
+                    files_data.append({
+                        'name': filename,
+                        'download_link': download_link
+                    })
+        
+        return jsonify({'files': files_data})
+    except Exception as e:
+        print(f"获取共享文件列表时出错: {e}")
+        return jsonify({'files': []}), 500
 
 class FileTransferServer:
     def __init__(self, fixed_port=None):
@@ -1349,13 +1424,13 @@ class FileTransferApp(QMainWindow):
         # 创建保存目录设置的水平布局并放在文本框上方
         save_layout = QHBoxLayout()
         save_layout.setSpacing(1)
-        dir_label = QLabel("保存目录:")
+        dir_label = QLabel("保存到")
         dir_label.setStyleSheet("font-weight: bold; color: #333;")
         self.dir_line_edit = QLineEdit()
         self.dir_line_edit.setText(self.save_directory)
-        self.browse_button = QPushButton("选择目录")
+        self.browse_button = QPushButton("浏览")
         self.browse_button.clicked.connect(self.browse_directory)
-        self.open_dir_button = QPushButton("打开目录")
+        self.open_dir_button = QPushButton("打开")
         self.open_dir_button.clicked.connect(self.open_save_directory)
         
         save_layout.addWidget(dir_label)
@@ -1375,11 +1450,15 @@ class FileTransferApp(QMainWindow):
         send_label_layout.setSpacing(4)
         send_label = QLabel("待发送的文件:")
         send_label.setStyleSheet("font-weight: bold; color: #333;")
-        self.select_file_button = QPushButton("选择文件")
+        self.select_file_button = QPushButton("选择")
         self.select_file_button.clicked.connect(self.select_files)
         self.select_file_button.setFixedWidth(80)
+        self.remove_file_button = QPushButton("清空")
+        self.remove_file_button.clicked.connect(self.clear_sent_files)
+        self.remove_file_button.setFixedWidth(80)
         send_label_layout.addWidget(send_label)
         send_label_layout.addWidget(self.select_file_button)
+        send_label_layout.addWidget(self.remove_file_button)
         send_label_layout.addStretch()
         send_layout.addLayout(send_label_layout)
         
@@ -1393,9 +1472,10 @@ class FileTransferApp(QMainWindow):
         self.sent_files_text.setPlaceholderText("拖拽文件到这里或点击上方\"选择文件\"按钮来选择要发送的文件")
         send_layout.addWidget(self.sent_files_text)
         
-        self.send_progress_bar = QProgressBar()
-        self.send_progress_bar.setVisible(False)
-        send_layout.addWidget(self.send_progress_bar)
+        # 移除 send_progress_bar 进度条，因为不需要在UI上显示
+        # self.send_progress_bar = QProgressBar()
+        # self.send_progress_bar.setVisible(False)
+        # send_layout.addWidget(self.send_progress_bar)
         
         # 添加高亮显示的提示标签
         self.send_files_tip_label = QLabel()
@@ -1413,13 +1493,13 @@ class FileTransferApp(QMainWindow):
         self.send_files_tip_label.setVisible(False)
         send_layout.addWidget(self.send_files_tip_label)
                    
-        # 将左右两个功能区域添加到主布局中
+        # 将左右两个功能区域添加到主布局中，并确保宽度为1:1
         left_widget = QWidget()
         left_widget.setLayout(receive_layout)
         right_widget = QWidget()
         right_widget.setLayout(send_layout)
-        transfer_layout.addWidget(left_widget)
-        transfer_layout.addWidget(right_widget)
+        transfer_layout.addWidget(left_widget, 1)  # 添加拉伸因子1
+        transfer_layout.addWidget(right_widget, 1)  # 添加拉伸因子1
         
         self.progress_bar = QProgressBar()
         self.progress_bar.setVisible(False)
@@ -1614,11 +1694,39 @@ class FileTransferApp(QMainWindow):
     def select_files(self):
         file_paths, _ = QFileDialog.getOpenFileNames(self, "选择要发送的文件")
         if file_paths:
-            self.sent_files_text.clear()
+            # 保留现有文件并追加新文件，而不是清空后添加
+            current_text = self.sent_files_text.toPlainText()
             for file_path in file_paths:
-                self.sent_files_text.append(file_path)
+                # 检查文件是否已经存在于列表中，避免重复添加
+                if file_path not in current_text:
+                    self.sent_files_text.append(file_path)
             # 用户选择文件后自动执行发送操作
             self.send_file()
+            
+    def clear_sent_files(self):
+        """清空待发送文件列表"""
+        reply = QMessageBox.question(self, '确认清空', 
+                                   '确定要清空所有待发送的文件吗？',
+                                   QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
+        
+        if reply == QMessageBox.Yes:
+            self.sent_files_text.clear()
+            # 添加占位符项
+            self.sent_files_text.setPlaceholderText("拖拽文件到这里或点击上方\"选择文件\"按钮来选择要发送的文件")
+            # 隐藏文件准备就绪的通知
+            self.send_files_tip_label.setVisible(False)
+            
+            # 清空临时文件夹内容，确保网页端刷新时显示为空
+            global temp_share_folder
+            if temp_share_folder and os.path.exists(temp_share_folder):
+                try:
+                    # 清空文件夹中的所有文件
+                    for filename in os.listdir(temp_share_folder):
+                        file_path = os.path.join(temp_share_folder, filename)
+                        if os.path.isfile(file_path):
+                            os.remove(file_path)
+                except Exception as e:
+                    print(f"清空临时文件夹时出错: {e}")
                 
     def send_file(self):
         file_paths = []
@@ -1636,22 +1744,19 @@ class FileTransferApp(QMainWindow):
                 self.sent_files_text.append(file_path)
         
         if file_paths:
-            self.send_progress_bar.setVisible(True)
-            self.send_progress_bar.setRange(0, len(file_paths))
-            self.send_progress_bar.setValue(0)
-            
             self.select_file_button.setEnabled(False)
             
             send_thread = threading.Thread(target=self.send_files_thread, args=(file_paths,))
             send_thread.daemon = True
             send_thread.start()
-            
+    
     def send_file_from_drop(self, file_paths):
         """处理从拖放操作添加的文件"""
         if file_paths:
-            self.send_progress_bar.setVisible(True)
-            self.send_progress_bar.setRange(0, len(file_paths))
-            self.send_progress_bar.setValue(0)
+            # 移除对 send_progress_bar 的引用，因为已经移除了这个控件
+            # self.send_progress_bar.setVisible(True)
+            # self.send_progress_bar.setRange(0, len(file_paths))
+            # self.send_progress_bar.setValue(0)
             
             self.select_file_button.setEnabled(False)
             
@@ -1662,9 +1767,9 @@ class FileTransferApp(QMainWindow):
     def send_files_thread(self, file_paths):
         try:
             global temp_share_folder
-            if temp_share_folder and os.path.exists(temp_share_folder):
-                shutil.rmtree(temp_share_folder)
-            os.makedirs(temp_share_folder)
+            # 确保临时文件夹存在，但不再每次都删除已有内容
+            if not temp_share_folder or not os.path.exists(temp_share_folder):
+                temp_share_folder = tempfile.mkdtemp(prefix="filetransfer_")
             
             success_count = 0
             for file_path in file_paths:
@@ -1674,7 +1779,11 @@ class FileTransferApp(QMainWindow):
                 
                 filename = os.path.basename(file_path)
                 dest_path = os.path.join(temp_share_folder, filename)
-                shutil.copy2(file_path, dest_path)
+                
+                # 只有当文件不存在或源文件更新时才复制
+                if not os.path.exists(dest_path) or \
+                   os.path.getmtime(file_path) > os.path.getmtime(dest_path):
+                    shutil.copy2(file_path, dest_path)
                 success_count += 1
             
             if success_count > 0:
@@ -1693,17 +1802,9 @@ class FileTransferApp(QMainWindow):
             QTimer.singleShot(0, self.finish_send_with_checkmark)
                                 
     def finish_send_with_checkmark(self):
-        # 在文件列表前添加绿色对勾并提示用户刷新网页
-        text_content = self.sent_files_text.toPlainText()
-        if text_content:
-            file_paths = text_content.split('\n')
-            self.sent_files_text.clear()
-            for file_path in file_paths:
-                if file_path.strip():
-                    self.sent_files_text.append(f"✓ {file_path.strip()}")
-        
+        # 不再添加绿色对勾，保持原有文件名显示
+        # 直接启用按钮并显示提示信息
         QTimer.singleShot(0, lambda: self.select_file_button.setEnabled(True))
-        QTimer.singleShot(0, lambda: self.send_progress_bar.setVisible(False))
         # 显示提示信息，让用户知道需要刷新网页，并且不自动消失
         QTimer.singleShot(100, lambda: self.show_ready_message())
     
