@@ -15,9 +15,7 @@ import shutil
 import time
 import zipfile
 import datetime
-
 from flask import Flask, request, send_file, jsonify
-
 from cryptography.fernet import Fernet
 
 # HTML模板定义
@@ -1338,7 +1336,7 @@ class FileTransferApp(QMainWindow):
         main_layout.setContentsMargins(10, 3, 10, 10)
         
         qr_group = QGroupBox("连接信息")
-        qr_group.setFixedHeight(270)
+        qr_group.setFixedHeight(280)
         qr_layout = QHBoxLayout(qr_group)
         qr_layout.setSpacing(1)
         
