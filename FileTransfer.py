@@ -236,7 +236,10 @@ MAIN_HTML_TEMPLATE = '''<!DOCTYPE html>
             <h3>从电脑下载文件</h3>
             <!-- 可下载文件列表将在这里插入 -->
             <div id="shared-files-list"></div>
+            <hr>
             <input type="submit" id="downloadAllButton" value="全部下载">
+            <p><small>tips:点击按钮，全部文件将形成1个压缩包</small></p>
+
         </div>
     </div>
     
