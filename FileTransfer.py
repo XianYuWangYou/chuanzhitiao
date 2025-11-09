@@ -125,6 +125,7 @@ MAIN_HTML_TEMPLATE = '''<!DOCTYPE html>
             border-radius: 5px;
             overflow: hidden;
             position: relative;
+            margin-top: 5px;
         }
         .progress-fill {
             height: 100%;
@@ -141,6 +142,16 @@ MAIN_HTML_TEMPLATE = '''<!DOCTYPE html>
             color: #000;
             font-weight: bold;
             text-shadow: 0 0 2px #fff;
+            width: 100%;
+            text-align: center;
+        }
+        .progress-info-top {
+            overflow: hidden;
+            margin-bottom: 5px;
+        }
+        .progress-info {
+            overflow: hidden;
+            margin-top: 5px;
         }
         .speed-text {
             float: left;
@@ -235,11 +246,29 @@ MAIN_HTML_TEMPLATE = '''<!DOCTYPE html>
         <div class="download-section">
             <h3>从电脑下载文件</h3>
             <!-- 可下载文件列表将在这里插入 -->
-            <div id="shared-files-list"></div>
+            <div id="shared-files-content"></div>
+            
+            <!-- 下载进度提示 -->
+            <div id="downloadProgressContainer" class="progress" style="display: none;">
+                <div class="progress-info-top">
+                    <div id="downloadSizeText" style="float: left;"></div>
+                    <div id="downloadSpeedText" style="float: right;"></div>
+                    <div style="clear: both;"></div>
+                </div>
+                <div class="progress-bar">
+                    <div id="downloadProgressFill" class="progress-fill"></div>
+                    <div id="downloadProgressText" class="progress-text">
+                        <span id="downloadPercent">准备中...</span>
+                    </div>
+                </div>
+                <div class="progress-info-bottom" style="text-align: center; margin-top: 5px;">
+                    <div id="downloadStatusText">已成功请求资源，请等待下载准备</div>
+                </div>
+            </div>
+            
             <hr>
             <input type="submit" id="downloadAllButton" value="全部下载">
             <p><small>tips:点击按钮，全部文件将形成1个压缩包</small></p>
-
         </div>
     </div>
     
@@ -321,17 +350,191 @@ MAIN_HTML_TEMPLATE = '''<!DOCTYPE html>
                         if (data.files && data.files.length > 0) {
                             let fileItems = '';
                             data.files.forEach(file => {
-                                fileItems += `<li><a href="${file.download_link}" download="${file.name}">${file.name}</a></li>`;
+                                // 注意：这里使用的是已经编码过的URL，但显示的文件名应该是原始文件名
+                                fileItems += `<li><a href="${file.download_link}" download="${file.name}" class="download-link" data-filename="${file.name}" data-url="${file.download_link}">${file.name}</a></li>`;
                             });
                             sharedFilesContent.innerHTML = '<ul>' + fileItems + '</ul>';
+                            
+                            // 为每个下载链接添加点击事件监听器
+                            document.querySelectorAll('.download-link').forEach(link => {
+                                link.addEventListener('click', function(e) {
+                                    e.preventDefault();
+                                    // 显示下载进度提示并开始下载
+                                    downloadFileWithProgress(this.getAttribute('data-url'), this.getAttribute('data-filename'));
+                                });
+                            });
                         } else {
                             sharedFilesContent.innerHTML = '<p>当前没有可下载的文件，请先在电脑端选择文件发送</p>';
                         }
                     })
                     .catch(error => {
                         console.error('获取文件列表失败:', error);
+                        // 即使出错也显示提示信息
+                        const sharedFilesContent = document.getElementById('shared-files-content');
+                        sharedFilesContent.innerHTML = '<p>当前没有可下载的文件，请先在电脑端选择文件发送</p>';
                     });
             }
+        }
+        
+        // 显示下载进度提示
+        function showDownloadProgress(filename) {
+            // 隐藏文件列表
+            document.getElementById('shared-files-content').style.display = 'none';
+            
+            // 显示下载进度条
+            const progressContainer = document.getElementById('downloadProgressContainer');
+            progressContainer.style.display = 'block';
+            
+            // 设置进度条文本
+            const percentText = document.getElementById('downloadPercent');
+            const statusText = document.getElementById('downloadStatusText');
+            const sizeText = document.getElementById('downloadSizeText');
+            const speedText = document.getElementById('downloadSpeedText');
+            
+            percentText.textContent = '准备中...';
+            statusText.textContent = `已成功请求资源 "${filename}"，请等待下载准备`;
+            sizeText.textContent = '';
+            speedText.textContent = '';
+            
+            // 重置进度条
+            document.getElementById('downloadProgressFill').style.width = '0%';
+        }
+        
+        // 使用XMLHttpRequest下载文件并跟踪进度
+        function downloadFileWithProgress(url, filename) {
+            // 显示下载进度提示
+            showDownloadProgress(filename);
+            
+            // 创建XMLHttpRequest对象
+            const xhr = new XMLHttpRequest();
+            
+            // 设置响应类型为blob以处理文件下载
+            xhr.responseType = 'blob';
+            
+            // 初始化传输速度计算相关变量
+            let startTime = Date.now();
+            let lastLoaded = 0;
+            let lastTime = startTime;
+            let lastSpeedUpdate = startTime; // 上次速度更新时间
+            let speedText = '';
+            let sizeText = '';
+            
+            // 监听下载进度
+            xhr.addEventListener('progress', function(event) {
+                if (event.lengthComputable) {
+                    const loaded = event.loaded;
+                    const total = event.total;
+                    const percentComplete = (loaded / total) * 100;
+                    
+                    // 计算传输速度（每1000ms更新一次）
+                    const now = Date.now();
+                    const timeDiff = (now - lastTime) / 1000; // 转换为秒
+                    const bytesDiff = loaded - lastLoaded;
+                    
+                    // 每1000ms更新一次速度显示
+                    if (now - lastSpeedUpdate >= 1000) {
+                        if (timeDiff > 0) {
+                            const speed = bytesDiff / timeDiff; // bytes per second
+                            if (speed > 0) {
+                                // 格式化速度显示
+                                if (speed > 1024 * 1024) {
+                                    speedText = (speed / (1024 * 1024)).toFixed(2) + ' MB/s';
+                                } else if (speed > 1024) {
+                                    speedText = (speed / 1024).toFixed(2) + ' KB/s';
+                                } else {
+                                    speedText = speed.toFixed(2) + ' B/s';
+                                }
+                            } else {
+                                speedText = '';
+                            }
+                        }
+                        lastSpeedUpdate = now;
+                    }
+                    
+                    // 格式化数据量显示
+                    function formatSize(bytes) {
+                        if (bytes > 1024 * 1024) {
+                            return (bytes / (1024 * 1024)).toFixed(2) + ' MB';
+                        } else if (bytes > 1024) {
+                            return (bytes / 1024).toFixed(2) + ' KB';
+                        } else {
+                            return bytes + ' B';
+                        }
+                    }
+                    
+                    const loadedSize = formatSize(loaded);
+                    const totalSize = formatSize(total);
+                    sizeText = loadedSize + '/' + totalSize;
+                    
+                    // 更新进度条
+                    document.getElementById('downloadProgressFill').style.width = percentComplete + '%';
+                    document.getElementById('downloadPercent').textContent = Math.round(percentComplete) + '%';
+                    
+                    // 更新状态文本
+                    const statusText = document.getElementById('downloadStatusText');
+                    statusText.textContent = `正在下载 "${filename}"...`;
+                    
+                    // 更新数据量和速度显示
+                    document.getElementById('downloadSizeText').textContent = sizeText;
+                    document.getElementById('downloadSpeedText').textContent = speedText;
+                    
+                    // 更新上次记录的值
+                    lastLoaded = loaded;
+                    lastTime = now;
+                }
+            });
+            
+            // 监听下载完成事件
+            xhr.addEventListener('load', function() {
+                if (xhr.status === 200) {
+                    // 下载成功，创建下载链接并触发下载
+                    const blob = xhr.response;
+                    const downloadUrl = window.URL.createObjectURL(blob);
+                    const link = document.createElement('a');
+                    link.href = downloadUrl;
+                    link.download = filename;
+                    document.body.appendChild(link);
+                    link.click();
+                    document.body.removeChild(link);
+                    window.URL.revokeObjectURL(downloadUrl);
+                    
+                    // 更新状态文本
+                    document.getElementById('downloadPercent').textContent = '100%';
+                    document.getElementById('downloadStatusText').textContent = `文件 "${filename}" 下载完成`;
+                    document.getElementById('downloadSizeText').textContent = '';
+                    document.getElementById('downloadSpeedText').textContent = '';
+                    
+                    // 延迟恢复文件列表显示
+                    setTimeout(() => {
+                        document.getElementById('downloadProgressContainer').style.display = 'none';
+                        document.getElementById('shared-files-content').style.display = 'block';
+                    }, 1000);
+                } else {
+                    // 下载失败
+                    document.getElementById('downloadStatusText').textContent = `下载失败: ${xhr.status} ${xhr.statusText}`;
+                    document.getElementById('downloadSizeText').textContent = '';
+                    document.getElementById('downloadSpeedText').textContent = '';
+                    setTimeout(() => {
+                        document.getElementById('downloadProgressContainer').style.display = 'none';
+                        document.getElementById('shared-files-content').style.display = 'block';
+                    }, 2000);
+                }
+            });
+            
+            // 监听下载错误事件
+            xhr.addEventListener('error', function() {
+                document.getElementById('downloadStatusText').textContent = '下载过程中发生错误';
+                document.getElementById('downloadSizeText').textContent = '';
+                document.getElementById('downloadSpeedText').textContent = '';
+                setTimeout(() => {
+                    document.getElementById('downloadProgressContainer').style.display = 'none';
+                    document.getElementById('shared-files-content').style.display = 'block';
+                }, 2000);
+            });
+            
+            // 发送请求
+            xhr.open('GET', url);
+            xhr.send();
         }
         
         // 监听页面可见性变化
@@ -356,8 +559,13 @@ MAIN_HTML_TEMPLATE = '''<!DOCTYPE html>
                 return;
             }
             
-            // 直接跳转到打包下载端点
-            window.location.href = '/download_all';
+            // 显示下载进度提示
+            showDownloadProgress('全部文件.zip');
+            
+            // 延迟开始下载，让用户看到提示信息
+            setTimeout(() => {
+                downloadFileWithProgress('/download_all', '全部文件.zip');
+            }, 500);
         });
         
         document.getElementById('uploadForm').addEventListener('submit', function(e) {
@@ -789,6 +997,7 @@ flask_app = Flask(__name__)
 
 app_instance = None
 device_last_seen = {}
+pending_files = {}
 
 temp_share_folder = None
 
@@ -872,23 +1081,23 @@ def index():
         html_content = MAIN_HTML_TEMPLATE
             
         shared_files_list = ""
-        if temp_share_folder and os.path.exists(temp_share_folder):
-            files = os.listdir(temp_share_folder)
-            if files:
-                file_list_items = []
-                for filename in files:
-                    file_path = os.path.join(temp_share_folder, filename)
-                    if os.path.isfile(file_path):
-                        if local_ip and port:
-                            download_link = f"http://{local_ip}:{port}/download/{filename}"
-                        else:
-                            download_link = f"/download/{filename}"
-                        file_list_items.append(f'<li><a href="{download_link}" download="{filename}">{filename}</a></li>')
-                
-                if file_list_items:
-                    shared_files_list = "<ul>" + "".join(file_list_items) + "</ul>"
+        # 使用pending_files而不是temp_share_folder来显示文件列表
+        global pending_files
+        if pending_files:
+            file_list_items = []
+            # 对文件名进行URL编码
+            from urllib.parse import quote
+            for filename in pending_files.keys():
+                # URL编码文件名
+                encoded_filename = quote(filename.encode('utf-8'))
+                if local_ip and port:
+                    download_link = f"http://{local_ip}:{port}/download/{encoded_filename}"
                 else:
-                    shared_files_list = "<p>当前没有可下载的文件，请先在电脑端选择文件发送</p>"
+                    download_link = f"/download/{encoded_filename}"
+                file_list_items.append(f'<li><a href="{download_link}" download="{filename}">{filename}</a></li>')
+            
+            if file_list_items:
+                shared_files_list = "<ul>" + "".join(file_list_items) + "</ul>"
             else:
                 shared_files_list = "<p>当前没有可下载的文件，请先在电脑端选择文件发送</p>"
         else:
@@ -1023,11 +1232,8 @@ def upload_file():
 @flask_app.route('/download_all')
 def download_all():
     try:
-        if not temp_share_folder or not os.path.exists(temp_share_folder):
-            return "没有可下载的文件", 404
-            
-        files = os.listdir(temp_share_folder)
-        if not files:
+        global pending_files
+        if not pending_files:
             return "没有可下载的文件", 404
             
         # 创建临时ZIP文件
@@ -1035,35 +1241,113 @@ def download_all():
         os.close(zip_fd)
         
         # 将所有文件打包成ZIP
+        file_count = 0
         with zipfile.ZipFile(zip_path, 'w', zipfile.ZIP_DEFLATED) as zipf:
-            for filename in files:
-                file_path = os.path.join(temp_share_folder, filename)
-                if os.path.isfile(file_path):
+            for filename, file_path in pending_files.items():
+                if os.path.exists(file_path) and os.path.isfile(file_path):
                     # 在ZIP文件中保持文件名，不包含路径
                     zipf.write(file_path, filename)
+                    file_count += 1
         
+        # 检查是否有文件被添加到ZIP中
+        if file_count == 0:
+            # 清理临时文件
+            try:
+                os.remove(zip_path)
+            except:
+                pass
+            return "没有可下载的文件", 404
+            
         # 获取ZIP文件名（基于当前时间）
         zip_filename = f"files_{datetime.datetime.now().strftime('%Y%m%d_%H%M%S')}.zip"
         
-        return send_file(zip_path, as_attachment=True, download_name=zip_filename, mimetype='application/zip')
+        # 获取文件大小（在文件创建后）
+        file_size = os.path.getsize(zip_path)
+        
+        def generate():
+            with open(zip_path, 'rb') as f:
+                while True:
+                    chunk = f.read(8192)  # 8KB chunks
+                    if not chunk:
+                        break
+                    yield chunk
+            # 删除临时文件
+            try:
+                os.remove(zip_path)
+            except:
+                pass
+        
+        # 正确处理包含非ASCII字符的ZIP文件名
+        from urllib.parse import quote
+        encoded_filename = quote(zip_filename.encode('utf-8'))
+        disposition = f"attachment; filename*=UTF-8''{encoded_filename}"
+        
+        response = flask_app.response_class(
+            generate(),
+            mimetype='application/zip',
+            headers={
+                'Content-Disposition': disposition,
+                'Content-Length': str(file_size)
+            }
+        )
+        return response
     except Exception as e:
+        # 添加详细的错误日志
+        import traceback
+        error_details = traceback.format_exc()
+        print(f"打包下载失败: {str(e)}")
+        print(f"详细错误信息:\n{error_details}")
         return f"打包下载失败: {str(e)}", 500
-    finally:
-        # 注意：由于send_file需要文件保持存在，我们不能在这里删除ZIP文件
-        # 在实际应用中，你可能需要实现一个清理机制来定期删除临时ZIP文件
-        pass
 
 @flask_app.route('/download/<filename>')
 def download_file(filename):
     try:
-        if temp_share_folder and os.path.exists(temp_share_folder):
-            file_path = os.path.join(temp_share_folder, filename)
+        global pending_files
+        if filename in pending_files:
+            file_path = pending_files[filename]
+            # 添加详细的日志信息用于调试
+            print(f"尝试下载文件: {filename}")
+            print(f"文件路径: {file_path}")
+            print(f"文件是否存在: {os.path.exists(file_path)}")
+            print(f"是否为文件: {os.path.isfile(file_path)}")
+            
             if os.path.exists(file_path) and os.path.isfile(file_path):
-                return send_file(file_path, as_attachment=True, download_name=filename)
+                # 获取文件大小
+                file_size = os.path.getsize(file_path)
+                
+                def generate():
+                    with open(file_path, 'rb') as f:
+                        while True:
+                            chunk = f.read(8192)  # 8KB chunks
+                            if not chunk:
+                                break
+                            yield chunk
+                
+                # 正确处理包含非ASCII字符的文件名
+                from urllib.parse import quote
+                encoded_filename = quote(filename.encode('utf-8'))
+                disposition = f"attachment; filename*=UTF-8''{encoded_filename}"
+                
+                response = flask_app.response_class(
+                    generate(),
+                    mimetype='application/octet-stream',
+                    headers={
+                        'Content-Disposition': disposition,
+                        'Content-Length': str(file_size)
+                    }
+                )
+                return response
+            else:
+                return f"文件不存在或已被删除: {filename} (路径: {file_path})", 404
         
+        # 文件名不在pending_files中
+        print(f"请求的文件名 {filename} 不在 pending_files 中")
+        print(f"当前 pending_files 内容: {pending_files}")
         return "文件不存在", 404
     except Exception as e:
-        return f"文件下载失败: {str(e)}", 500
+        error_msg = f"文件下载失败: {str(e)}"
+        print(error_msg)
+        return error_msg, 500
 
 @flask_app.route('/heartbeat', methods=['POST'])
 def heartbeat():
@@ -1082,6 +1366,7 @@ def disconnect():
         print(f"处理断开连接时出错: {e}")
         return '', 500
 
+
 @flask_app.route('/api/shared_files')
 def shared_files():
     try:
@@ -1093,19 +1378,22 @@ def shared_files():
             local_ip = app_instance._get_local_ip()
             port = app_instance.server.port
             
-        if temp_share_folder and os.path.exists(temp_share_folder):
-            files = os.listdir(temp_share_folder)
-            for filename in files:
-                file_path = os.path.join(temp_share_folder, filename)
-                if os.path.isfile(file_path):
-                    if local_ip and port:
-                        download_link = f"http://{local_ip}:{port}/download/{filename}"
-                    else:
-                        download_link = f"/download/{filename}"
-                    files_data.append({
-                        'name': filename,
-                        'download_link': download_link
-                    })
+        # 使用pending_files而不是temp_share_folder来获取文件列表
+        global pending_files
+        if pending_files:
+            # 对文件名进行URL编码
+            from urllib.parse import quote
+            for filename in pending_files.keys():
+                # URL编码文件名
+                encoded_filename = quote(filename.encode('utf-8'))
+                if local_ip and port:
+                    download_link = f"http://{local_ip}:{port}/download/{encoded_filename}"
+                else:
+                    download_link = f"/download/{encoded_filename}"
+                files_data.append({
+                    'name': filename,
+                    'download_link': download_link
+                })
         
         return jsonify({'files': files_data})
     except Exception as e:
@@ -1256,7 +1544,7 @@ class FileTransferApp(QMainWindow):
         self.setup_signals()
         
     def init_ui(self):
-        self.setWindowTitle("局域网文件传输工具 By:xianyuwangyou@52pojie.com")
+        self.setWindowTitle("局域网文件传输工具 By:xianyuwangyou@52pojie.cn")
         self.setGeometry(100, 100, 600, 650)
         self.setFixedWidth(600)
         
@@ -1470,11 +1758,6 @@ class FileTransferApp(QMainWindow):
         self.sent_files_text.setPlaceholderText("拖拽文件到这里或点击上方\"选择文件\"按钮来选择要发送的文件")
         send_layout.addWidget(self.sent_files_text)
         
-        # 移除 send_progress_bar 进度条，因为不需要在UI上显示
-        # self.send_progress_bar = QProgressBar()
-        # self.send_progress_bar.setVisible(False)
-        # send_layout.addWidget(self.send_progress_bar)
-        
         # 添加高亮显示的提示标签
         self.send_files_tip_label = QLabel()
         self.send_files_tip_label.setText("文件已准备就绪，请刷新网页下载")
@@ -1496,8 +1779,8 @@ class FileTransferApp(QMainWindow):
         left_widget.setLayout(receive_layout)
         right_widget = QWidget()
         right_widget.setLayout(send_layout)
-        transfer_layout.addWidget(left_widget, 1)  # 添加拉伸因子1
-        transfer_layout.addWidget(right_widget, 1)  # 添加拉伸因子1
+        transfer_layout.addWidget(left_widget, 1)  
+        transfer_layout.addWidget(right_widget, 1)  
         
         self.progress_bar = QProgressBar()
         self.progress_bar.setVisible(False)
@@ -1714,18 +1997,31 @@ class FileTransferApp(QMainWindow):
             # 隐藏文件准备就绪的通知
             self.send_files_tip_label.setVisible(False)
             
-            # 清空临时文件夹内容，确保网页端刷新时显示为空
-            global temp_share_folder
-            if temp_share_folder and os.path.exists(temp_share_folder):
-                try:
-                    # 清空文件夹中的所有文件
-                    for filename in os.listdir(temp_share_folder):
-                        file_path = os.path.join(temp_share_folder, filename)
-                        if os.path.isfile(file_path):
-                            os.remove(file_path)
-                except Exception as e:
-                    print(f"清空临时文件夹时出错: {e}")
-                
+            # 清空pending_files字典，确保网页端刷新时显示为空
+            global pending_files
+            pending_files.clear()
+            
+            # 主动通知所有连接的客户端刷新文件列表
+            self.notify_clients_refresh()
+
+    def notify_clients_refresh(self):
+        """通知所有连接的客户端刷新文件列表"""
+        pass
+
+    def send_file_from_drop(self, file_paths):
+        """处理从拖放操作添加的文件"""
+        if file_paths:
+            # 移除对 send_progress_bar 的引用，因为已经移除了这个控件
+            # self.send_progress_bar.setVisible(True)
+            # self.send_progress_bar.setRange(0, len(file_paths))
+            # self.send_progress_bar.setValue(0)
+            
+            self.select_file_button.setEnabled(False)
+            
+            send_thread = threading.Thread(target=self.send_files_thread, args=(file_paths,))
+            send_thread.daemon = True
+            send_thread.start()
+
     def send_file(self):
         file_paths = []
         text_content = self.sent_files_text.toPlainText()
@@ -1748,27 +2044,13 @@ class FileTransferApp(QMainWindow):
             send_thread.daemon = True
             send_thread.start()
     
-    def send_file_from_drop(self, file_paths):
-        """处理从拖放操作添加的文件"""
-        if file_paths:
-            # 移除对 send_progress_bar 的引用，因为已经移除了这个控件
-            # self.send_progress_bar.setVisible(True)
-            # self.send_progress_bar.setRange(0, len(file_paths))
-            # self.send_progress_bar.setValue(0)
-            
-            self.select_file_button.setEnabled(False)
-            
-            send_thread = threading.Thread(target=self.send_files_thread, args=(file_paths,))
-            send_thread.daemon = True
-            send_thread.start()
-    
     def send_files_thread(self, file_paths):
         try:
-            global temp_share_folder
-            # 确保临时文件夹存在，但不再每次都删除已有内容
-            if not temp_share_folder or not os.path.exists(temp_share_folder):
-                temp_share_folder = tempfile.mkdtemp(prefix="filetransfer_")
+            global pending_files
+            # 清空之前的待发送文件列表
+            pending_files.clear()
             
+            # 将文件路径添加到待发送列表
             success_count = 0
             for file_path in file_paths:
                 if not os.path.exists(file_path):
@@ -1776,23 +2058,27 @@ class FileTransferApp(QMainWindow):
                     continue
                 
                 filename = os.path.basename(file_path)
-                dest_path = os.path.join(temp_share_folder, filename)
-                
-                # 只有当文件不存在或源文件更新时才复制
-                if not os.path.exists(dest_path) or \
-                   os.path.getmtime(file_path) > os.path.getmtime(dest_path):
-                    shutil.copy2(file_path, dest_path)
+                # 如果文件名已存在，添加序号避免冲突
+                counter = 1
+                original_filename = filename
+                while filename in pending_files:
+                    name, ext = os.path.splitext(original_filename)
+                    filename = f"{name}_{counter}{ext}"
+                    counter += 1
+                    
+                pending_files[filename] = file_path
                 success_count += 1
+                print(f"已添加文件到发送列表: {filename} -> {file_path}")
             
             if success_count > 0:
                 message = f"已成功发送 {success_count} 个文件"
                 if success_count < len(file_paths):
                     message += f"（共{len(file_paths)}个文件）"
-                    
-                QTimer.singleShot(0, lambda: self.show_simple_message(message))
             else:
-                QTimer.singleShot(0, lambda: self.show_simple_message("发送文件失败"))
+                message = "发送文件失败"
                 
+            QTimer.singleShot(0, lambda: self.show_simple_message(message))
+            
         except Exception as e:
             print(f"发送文件时出错: {e}")
             QTimer.singleShot(0, lambda: self.show_simple_message(f"发送失败: {str(e)}"))
@@ -1800,10 +2086,8 @@ class FileTransferApp(QMainWindow):
             QTimer.singleShot(0, self.finish_send_with_checkmark)
                                 
     def finish_send_with_checkmark(self):
-        # 不再添加绿色对勾，保持原有文件名显示
-        # 直接启用按钮并显示提示信息
+        # 启用按钮并提示
         QTimer.singleShot(0, lambda: self.select_file_button.setEnabled(True))
-        # 显示提示信息，让用户知道需要刷新网页，并且不自动消失
         QTimer.singleShot(100, lambda: self.show_ready_message())
     
     
