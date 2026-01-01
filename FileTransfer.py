@@ -1665,6 +1665,20 @@ class FileTransferApp(QMainWindow):
         main_layout.addWidget(qr_group)
         main_layout.addWidget(transfer_group)
         main_layout.addWidget(self.progress_bar)
+
+        free_notice_label = QLabel()
+        free_notice_label.setText('此软件永久免费，如果您是付费获得此软件，请立即申请退款并举报！')
+        free_notice_label.setAlignment(Qt.AlignCenter)
+        free_notice_label.setStyleSheet("""
+            font-size: 12px;
+            color: #d32f2f;
+            font-weight: bold;
+            background-color: #ffebee;
+            border: 1px solid #ffcdd2;
+            border-radius: 4px;
+            padding: 8px;
+        """)
+        main_layout.addWidget(free_notice_label)
         
         self.start_server_thread()
         
