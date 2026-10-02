@@ -5,6 +5,7 @@
 """
 
 import os
+import sys
 import socket
 import tempfile
 import zipfile
@@ -12,10 +13,14 @@ import asyncio
 import time
 import json
 import argparse
+import threading
 from pathlib import Path
 from urllib.parse import quote
 from datetime import datetime
 from contextlib import asynccontextmanager
+
+import tkinter as tk
+from tkinter import ttk, filedialog, messagebox
 
 import uvicorn
 from fastapi import FastAPI, UploadFile, File, HTTPException, Request, BackgroundTasks
@@ -28,14 +33,70 @@ import base64
 MAX_FILE_SIZE = 500 * 1024 * 1024  # 500MB
 
 # ============================================================
+# 日志管理
+# ============================================================
+
+class Logger:
+    """线程安全的日志管理器"""
+    
+    def __init__(self):
+        self.root = None
+        self.log_text = None
+        self.status_label = None
+        self.log_lines = []
+    
+    def set_ui(self, root, log_text, status_label):
+        """绑定UI组件"""
+        self.root = root
+        self.log_text = log_text
+        self.status_label = status_label
+    
+    def append(self, message, level="INFO"):
+        """追加日志（线程安全）"""
+        def _do():
+            timestamp = time.strftime("%H:%M:%S")
+            self.log_text.config(state=tk.NORMAL)
+            self.log_text.insert(tk.END, f"[{timestamp}] ", "TIME")
+            self.log_text.insert(tk.END, f"[{level}] ", level)
+            self.log_text.insert(tk.END, f"{message}\n", level)
+            self.log_text.see(tk.END)
+            self.log_text.config(state=tk.DISABLED)
+            
+            if self.status_label:
+                self.status_label.config(text=message[:60])
+            
+            self.log_lines.append((timestamp, level, message))
+        
+        if self.root is None:
+            print(f"[{level}] {message}")
+            return
+        
+        if threading.current_thread() is threading.main_thread():
+            _do()
+        else:
+            self.root.after(0, _do)
+
+logger = Logger()
+
+# ============================================================
 # 配置管理 - 简化版，不再使用加密
 # ============================================================
 
 class ConfigManager:
     """简化的配置管理器，使用明文JSON存储"""
     
-    def __init__(self, config_file: str = "config.json"):
-        self.config_file = Path(config_file)
+    def __init__(self, config_file: str = None):
+        if config_file is None:
+            # 使用可执行文件所在目录作为配置文件路径
+            if getattr(sys, 'frozen', False):
+                # 打包后的 EXE
+                base_dir = Path(sys.executable).parent
+            else:
+                # 开发环境
+                base_dir = Path(__file__).parent
+            self.config_file = base_dir / "config.json"
+        else:
+            self.config_file = Path(config_file)
         self.config = self._load_config()
     
     def _load_config(self) -> dict:
@@ -45,7 +106,7 @@ class ConfigManager:
                 with open(self.config_file, 'r', encoding='utf-8') as f:
                     return json.load(f)
             except Exception as e:
-                print(f"加载配置文件出错: {e}")
+                logger.append(f"加载配置文件出错: {e}", "ERROR")
         return self._default_config()
     
     def _default_config(self) -> dict:
@@ -62,7 +123,7 @@ class ConfigManager:
             with open(self.config_file, 'w', encoding='utf-8') as f:
                 json.dump(self.config, f, ensure_ascii=False, indent=2)
         except Exception as e:
-            print(f"保存配置文件出错: {e}")
+            logger.append(f"保存配置文件出错: {e}", "ERROR")
     
     @property
     def save_directory(self) -> str:
@@ -85,19 +146,15 @@ class ConfigManager:
     @property
     def fixed_port(self) -> int:
         port = self.config.get("fixed_port", 8000)
-        # 验证端口范围
         if not (1 <= port <= 65535):
-            print(f"警告: 端口 {port} 无效，使用默认端口 8000")
-            self.fixed_port = 8000
             return 8000
         return port
     
     @fixed_port.setter
     def fixed_port(self, value: int):
-        if not (1 <= value <= 65535):
-            raise ValueError(f"端口必须在 1-65535 范围内，当前值: {value}")
-        self.config["fixed_port"] = value
-        self.save()
+        if 1 <= value <= 65535:
+            self.config["fixed_port"] = value
+            self.save()
 
 # ============================================================
 # 全局状态管理
@@ -113,16 +170,16 @@ class AppState:
     
     @property
     def save_directory(self) -> str:
-        """动态获取保存目录，确保始终使用最新配置"""
+        """动态获取工作目录，确保始终使用最新配置"""
         return self.config.save_directory
     
     @save_directory.setter
     def save_directory(self, value: str):
-        """设置保存目录时同步更新配置"""
+        """设置工作目录时同步更新配置"""
         self.config.save_directory = value
     
     def _ensure_save_directory(self):
-        """确保保存目录存在，并检查权限"""
+        """确保工作目录存在，并检查权限"""
         save_dir = self.save_directory
         try:
             os.makedirs(save_dir, exist_ok=True)
@@ -130,19 +187,20 @@ class AppState:
             with open(test_file, 'w') as f:
                 f.write("test")
             os.remove(test_file)
+            logger.append(f"工作目录已就绪: {save_dir}", "INFO")
         except PermissionError:
-            print(f"警告: 保存目录 {save_dir} 没有写入权限，使用默认目录")
+            logger.append(f"工作目录 {save_dir} 没有写入权限，使用默认目录", "WARN")
             fallback_dir = str(Path.home() / "Downloads" / "FileTransfer")
             self.config.save_directory = fallback_dir
             os.makedirs(fallback_dir, exist_ok=True)
         except Exception as e:
-            print(f"警告: 创建保存目录失败: {e}，使用默认目录")
+            logger.append(f"创建工作目录失败: {e}，使用默认目录", "ERROR")
             fallback_dir = str(Path.home() / "FileTransfer")
             self.config.save_directory = fallback_dir
             os.makedirs(fallback_dir, exist_ok=True)
     
     def clear_files(self):
-        """清空保存目录中的所有文件"""
+        """清空工作目录中的所有文件"""
         save_dir = self.save_directory
         if os.path.exists(save_dir):
             for f in os.listdir(save_dir):
@@ -181,22 +239,19 @@ app_state = AppState()
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     """应用生命周期管理"""
-    # 启动时
-    print(f"文件传输服务启动")
-    print(f"保存目录: {app_state.save_directory}")
+    logger.append("文件传输服务启动", "SUCCESS")
+    logger.append(f"工作目录: {app_state.save_directory}", "INFO")
     
-    # 启动设备清理任务
     cleanup_task = asyncio.create_task(periodic_cleanup())
     
     yield
     
-    # 关闭时
     cleanup_task.cancel()
     try:
         await cleanup_task
     except asyncio.CancelledError:
         pass
-    print("文件传输服务关闭")
+    logger.append("文件传输服务关闭", "INFO")
 
 async def periodic_cleanup():
     """定期清理过期设备"""
@@ -593,7 +648,7 @@ async def upload_file(files: list[UploadFile] = File(...)):
         if not file.filename:
             continue
         
-        # 确保保存目录存在
+        # 确保工作目录存在
         os.makedirs(save_dir, exist_ok=True)
         
         # 处理文件名冲突
@@ -675,7 +730,7 @@ async def download_all(background_tasks: BackgroundTasks):
     save_dir = app_state.save_directory
     
     if not os.path.exists(save_dir):
-        raise HTTPException(status_code=404, detail="保存目录不存在")
+        raise HTTPException(status_code=404, detail="工作目录不存在")
     
     files_to_zip = [
         f for f in os.listdir(save_dir)
@@ -745,6 +800,18 @@ async def get_status(request: Request):
 # 工具函数
 # ============================================================
 
+def get_qr_image(url: str):
+    """生成二维码 PIL 图像"""
+    qr = qrcode.QRCode(
+        version=1,
+        error_correction=qrcode.constants.ERROR_CORRECT_L,
+        box_size=10,
+        border=2,
+    )
+    qr.add_data(url)
+    qr.make(fit=True)
+    return qr.make_image(fill_color="black", back_color="white").convert("RGB")
+
 def get_local_ip() -> str:
     """获取本机局域网IP"""
     try:
@@ -756,100 +823,333 @@ def get_local_ip() -> str:
     except Exception:
         return "127.0.0.1"
 
-def print_qr_code(url: str):
-    """在终端中打印可视化二维码"""
-    qr = qrcode.QRCode(
-        version=1,
-        error_correction=qrcode.constants.ERROR_CORRECT_L,
-        box_size=1,
-        border=2,
-    )
-    qr.add_data(url)
-    qr.make(fit=True)
-    
-    # 使用 Unicode 字符在终端中绘制二维码
-    # 黑色方块和白色方块
-    BLACK = "██"
-    WHITE = "  "
-    
-    matrix = qr.modules
-    size = len(matrix)
-    
-    # 打印二维码（每行终端字符对应二维码的两行，使用上下半块）
-    for y in range(0, size, 2):
-        line = ""
-        for x in range(size):
-            # 上半部分
-            top = matrix[y][x]
-            # 下半部分（如果存在）
-            if y + 1 < size:
-                bottom = matrix[y + 1][x]
-            else:
-                bottom = False
-            
-            if top and bottom:
-                line += BLACK
-            elif top and not bottom:
-                line += "▀▀"
-            elif not top and bottom:
-                line += "▄▄"
-            else:
-                line += WHITE
-        print(line)
+def find_available_port() -> int:
+    """查找一个可用的随机端口"""
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("0.0.0.0", 0))
+        return s.getsockname()[1]
 
 # ============================================================
-# 启动入口
+# Tkinter UI
 # ============================================================
+
+class ServerUI:
+    """服务端UI界面"""
+    
+    def __init__(self):
+        self.root = tk.Tk()
+        self.root.title("局域网文件传输工具 v2.0")
+        self.root.geometry("300x550")
+        # self.root.resizable(False, False)
+        
+        try:
+            root_dir = os.path.dirname(os.path.abspath(__file__))
+            icon_path = os.path.join(root_dir, 'logo.ico')
+            if os.path.exists(icon_path):
+                self.root.iconbitmap(icon_path)
+        except Exception:
+            pass
+        
+        self.server_thread = None
+        self.server_running = False
+        self.url = ""
+        self.current_port = 0
+        
+        self.main_frame = tk.Frame(self.root)
+        self.main_frame.pack(fill=tk.BOTH, expand=True, padx=5, pady=10)
+        
+        self.create_service_ui()
+        
+        self.create_status_bar()
+        
+        self.center_window()
+        
+        self.root.protocol("WM_DELETE_WINDOW", self.on_close)
+    
+    def _truncate_path(self, path: str, max_len: int = 18) -> str:
+        """截断路径显示，保持长度限制"""
+        if len(path) <= max_len:
+            return path
+        # 保留开头和结尾
+        head = path[:max_len // 2]
+        tail = path[-(max_len // 2):]
+        return f"{head}...{tail}"
+    
+    def create_service_ui(self):
+        """服务界面"""
+        # 访问地址 + 二维码区域
+        url_frame = tk.LabelFrame(self.main_frame, text="访问地址", padx=5, pady=5)
+        url_frame.pack(fill="x", padx=5, pady=5)
+        
+        # 二维码占位区域（固定高度）
+        self.qr_container = tk.Frame(url_frame, width=120, height=120, bg="#f0f0f0")
+        self.qr_container.pack(pady=2)
+        self.qr_container.pack_propagate(False)
+        
+        self.qr_label = tk.Label(self.qr_container, text="启动服务后显示二维码", fg="#999", bg="#f0f0f0")
+        self.qr_label.place(relx=0.5, rely=0.5, anchor="center")
+        
+        # 访问地址（点击复制）
+        self.url_label = tk.Label(url_frame, text="点击「启动服务」开始", font=("", 10), fg="#666", cursor="hand2")
+        self.url_label.pack(pady=2)
+        self.url_label.bind("<Button-1>", lambda e: self.copy_url())
+        
+        # 复制提示标签
+        self.copy_hint = tk.Label(url_frame, text="", fg="#4CAF50", font=("", 8))
+        self.copy_hint.pack()
+        
+        # 状态信息
+        status_frame = tk.LabelFrame(self.main_frame, text="状态信息", padx=5, pady=5)
+        status_frame.pack(fill="x", padx=5, pady=5)
+        
+        info_frame = tk.Frame(status_frame)
+        info_frame.pack(fill="x")
+        
+        tk.Label(info_frame, text="保存目录:", width=10, anchor="w").grid(row=0, column=0, sticky="w", pady=1)
+        self.dir_label = tk.Label(info_frame, text="", anchor="w")
+        self.dir_label.grid(row=0, column=1, sticky="w", pady=1)
+        tk.Button(info_frame, text="浏览", command=self.browse_directory, width=6).grid(row=0, column=2, sticky="w", pady=1, padx=2)
+        
+        # 初始化显示
+        self.dir_label.config(text=self._truncate_path(app_state.config.save_directory))
+        
+        # 端口设置：复选框 + 文本框
+        port_frame = tk.Frame(info_frame)
+        port_frame.grid(row=1, column=0, columnspan=3, sticky="w", pady=1)
+        
+        self.port_enabled_var = tk.BooleanVar(value=app_state.config.fixed_port_enabled)
+        tk.Checkbutton(port_frame, text="固定端口", variable=self.port_enabled_var, command=self._on_port_changed).pack(side="left")
+        
+        self.port_entry = tk.Entry(port_frame, width=8)
+        self.port_entry.pack(side="left", padx=2)
+        self.port_entry.insert(0, str(app_state.config.fixed_port))
+        self.port_entry.bind("<KeyRelease>", lambda e: self._on_port_changed())
+        self.port_entry.bind("<FocusOut>", lambda e: self._on_port_changed())
+        self._toggle_port_input()
+        
+        tk.Label(info_frame, text="状态:", width=10, anchor="w").grid(row=2, column=0, sticky="w", pady=1)
+        self.status_text = tk.Label(info_frame, text="未启动", fg="red", anchor="w")
+        self.status_text.grid(row=2, column=1, sticky="w", pady=1)
+        
+        # 日志区域（嵌入状态信息框架）
+        log_frame = tk.Frame(status_frame)
+        log_frame.pack(fill=tk.BOTH, expand=True, pady=(5, 0))
+        
+        tk.Label(log_frame, text="日志:", anchor="w").pack(anchor="w")
+        
+        log_scrollbar = tk.Scrollbar(log_frame)
+        log_scrollbar.pack(side=tk.RIGHT, fill=tk.Y)
+        
+        self.log_text = tk.Text(log_frame, height=8, yscrollcommand=log_scrollbar.set,
+                                state=tk.DISABLED, wrap="word",
+                                font=("Consolas", 8), bg="#1e1e1e", fg="#d4d4d4")
+        self.log_text.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        log_scrollbar.config(command=self.log_text.yview)
+        
+        self.log_text.tag_configure("INFO", foreground="#d4d4d4")
+        self.log_text.tag_configure("SUCCESS", foreground="#4ec9b0")
+        self.log_text.tag_configure("WARN", foreground="#dcdcaa")
+        self.log_text.tag_configure("ERROR", foreground="#f48771")
+        self.log_text.tag_configure("TIME", foreground="#6a9955")
+        
+        # 绑定到 logger
+        logger.set_ui(self.root, self.log_text, None)
+        
+        # 控制按钮
+        btn_frame = tk.Frame(self.main_frame)
+        btn_frame.pack(pady=8)
+        
+        self.start_button = tk.Button(btn_frame, text="启动服务", command=self.start_server, width=15, bg="#4CAF50", fg="white", font=("", 10, "bold"))
+        self.start_button.pack(side="left", padx=5)
+        
+        self.stop_button = tk.Button(btn_frame, text="停止服务", command=self.stop_server, width=15, bg="#f44336", fg="white", font=("", 10, "bold"), state=tk.DISABLED)
+        self.stop_button.pack(side="left", padx=5)
+    
+    def create_status_bar(self):
+        """状态栏"""
+        status_frame = tk.Frame(self.root, bd=1, relief=tk.SUNKEN)
+        status_frame.pack(side=tk.BOTTOM, fill=tk.X)
+        
+        self.status_label = tk.Label(status_frame, text="就绪", anchor="w", padx=5)
+        self.status_label.pack(side=tk.LEFT, fill=tk.X, expand=True)
+        
+        logger.status_label = self.status_label
+    
+    def center_window(self):
+        """窗口居中"""
+        self.root.update_idletasks()
+        w = self.root.winfo_width()
+        h = self.root.winfo_height()
+        x = (self.root.winfo_screenwidth() // 2) - (w // 2)
+        y = (self.root.winfo_screenheight() // 2) - (h // 2)
+        self.root.geometry(f"{w}x{h}+{x}+{y}")
+    
+    def _toggle_port_input(self):
+        """切换端口输入框状态"""
+        if self.port_enabled_var.get():
+            self.port_entry.config(state=tk.NORMAL)
+        else:
+            self.port_entry.config(state=tk.DISABLED)
+    
+    def _on_port_changed(self):
+        """端口设置变更时保存配置"""
+        self._toggle_port_input()
+        app_state.config.fixed_port_enabled = self.port_enabled_var.get()
+        try:
+            port = int(self.port_entry.get())
+            if 1 <= port <= 65535:
+                app_state.config.fixed_port = port
+        except ValueError:
+            pass
+    
+    def browse_directory(self):
+        """浏览选择目录"""
+        dir_path = filedialog.askdirectory(initialdir=app_state.config.save_directory)
+        if dir_path:
+            app_state.config.save_directory = dir_path
+            self.dir_label.config(text=self._truncate_path(dir_path))
+            logger.append(f"工作目录已更改为: {dir_path}", "INFO")
+    
+    def copy_url(self):
+        """复制URL到剪贴板"""
+        if not self.url:
+            return
+        self.root.clipboard_clear()
+        self.root.clipboard_append(self.url)
+        self.root.update()
+        self.copy_hint.config(text="已复制到剪贴板")
+        self.root.after(1500, lambda: self.copy_hint.config(text=""))
+        logger.append("地址已复制到剪贴板", "INFO")
+    
+    def start_server(self):
+        """启动服务"""
+        if self.server_running:
+            return
+        
+        if self.port_enabled_var.get():
+            try:
+                port = int(self.port_entry.get())
+                if not (1 <= port <= 65535):
+                    raise ValueError
+            except ValueError:
+                messagebox.showerror("错误", "端口必须在 1-65535 范围内")
+                return
+        else:
+            port = find_available_port()
+        
+        local_ip = get_local_ip()
+        self.url = f"http://{local_ip}:{port}"
+        self.current_port = port
+        
+        self.url_label.config(text=self.url, fg="#000")
+        self.dir_label.config(text=self._truncate_path(app_state.config.save_directory))
+        
+        # 仅在用户勾选固定端口时，更新文本框显示实际端口
+        if self.port_enabled_var.get():
+            self.port_entry.config(state=tk.NORMAL)
+            self.port_entry.delete(0, tk.END)
+            self.port_entry.insert(0, str(port))
+            self.port_entry.config(state=tk.DISABLED)
+        
+        logger.append(f"正在启动服务: {self.url}", "INFO")
+        
+        self.server_thread = threading.Thread(target=self._run_server, args=(port,), daemon=True)
+        self.server_thread.start()
+        
+        self.start_button.config(state=tk.DISABLED)
+        self.stop_button.config(state=tk.NORMAL)
+        self.status_text.config(text="运行中", fg="green")
+        self.server_running = True
+        
+        self._show_qr_code(self.url)
+    
+    def _run_server(self, port):
+        """在后台线程运行服务"""
+        try:
+            uvicorn.run(
+                app,
+                host="0.0.0.0",
+                port=port,
+                log_level="warning",
+                log_config=None
+            )
+        except Exception as e:
+            logger.append(f"服务异常: {e}", "ERROR")
+            self.root.after(0, self._on_server_error)
+    
+    def _on_server_error(self):
+        """服务出错时的UI更新"""
+        self.server_running = False
+        self.start_button.config(state=tk.NORMAL)
+        self.stop_button.config(state=tk.DISABLED)
+        self.status_text.config(text="已停止", fg="red")
+    
+    def stop_server(self):
+        """停止服务"""
+        if not self.server_running:
+            return
+        
+        logger.append("正在停止服务...", "WARN")
+        
+        import urllib.request
+        try:
+            urllib.request.urlopen(f"http://127.0.0.1:{self.current_port}/shutdown", timeout=1)
+        except Exception:
+            pass
+        
+        self.server_running = False
+        self.start_button.config(state=tk.NORMAL)
+        self.stop_button.config(state=tk.DISABLED)
+        self.status_text.config(text="已停止", fg="red")
+        self.url_label.config(text="服务已停止", fg="#666")
+        self.qr_label.config(image="", text="启动服务后显示二维码", fg="#999")
+        self.qr_label.place(relx=0.5, rely=0.5, anchor="center")
+        self.qr_label.image = None
+        
+        logger.append("服务已停止", "INFO")
+    
+    def _show_qr_code(self, url):
+        """显示二维码"""
+        try:
+            qr_img = get_qr_image(url)
+            
+            # 缩放到合适大小
+            qr_img = qr_img.resize((120, 120))
+            
+            # 转换为 tkinter 可用的格式
+            from PIL import ImageTk
+            qr_tk = ImageTk.PhotoImage(qr_img)
+            
+            self.qr_label.config(image=qr_tk, text="")
+            self.qr_label.place(relx=0.5, rely=0.5, anchor="center")
+            self.qr_label.image = qr_tk  # 保持引用
+            
+            logger.append("二维码已生成", "SUCCESS")
+        except Exception as e:
+            logger.append(f"生成二维码失败: {e}", "ERROR")
+    
+    def on_close(self):
+        """关闭窗口"""
+        if self.server_running:
+            if messagebox.askokcancel("确认", "服务正在运行，确定要退出吗？"):
+                self.stop_server()
+                self.root.destroy()
+        else:
+            self.root.destroy()
+
 
 def main():
     """主函数"""
     parser = argparse.ArgumentParser(description='局域网文件传输工具')
-    parser.add_argument('--dir', type=str, help='文件保存目录')
-    parser.add_argument('--port', type=int, help='服务端口')
+    parser.add_argument('--dir', type=str, help='文件工作目录')
     args = parser.parse_args()
     
-    config = app_state.config
-    
-    # 命令行参数优先于配置文件
     if args.dir:
-        config.save_directory = args.dir
+        app_state.config.save_directory = args.dir
     
-    if args.port:
-        config.fixed_port = args.port
-        config.fixed_port_enabled = True
-    
-    # 确定端口
-    if config.fixed_port_enabled:
-        port = config.fixed_port
-    else:
-        port = 8000  # 默认端口
-    
-    local_ip = get_local_ip()
-    url = f"http://{local_ip}:{port}"
-    
-    print("=" * 60)
-    print("📁 局域网文件传输工具 v2.0")
-    print("=" * 60)
-    print(f"🌐 访问地址: {url}")
-    print(f"📂 保存目录: {app_state.save_directory}")
-    print(f"📱 手机扫描下方QR码或浏览器访问上述地址")
-    print("=" * 60)
-    print()
-    print("💡 提示: 设置请在电脑端通过命令行参数配置")
-    print("   使用 --help 查看可用参数")
-    print()
-    
-    # 在终端中打印可视化二维码
-    print_qr_code(url)
-    print()
-    
-    # 启动服务
-    uvicorn.run(
-        app,
-        host="0.0.0.0",
-        port=port,
-        log_level="info"
-    )
+    ui = ServerUI()
+    ui.root.mainloop()
+
 
 if __name__ == "__main__":
     main()
