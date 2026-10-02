@@ -6,6 +6,9 @@
 
 import os
 import sys
+import re
+import shutil
+import signal
 import socket
 import tempfile
 import zipfile
@@ -15,6 +18,7 @@ import json
 import argparse
 import threading
 from pathlib import Path
+import urllib.parse
 from urllib.parse import quote
 from datetime import datetime
 from contextlib import asynccontextmanager
@@ -27,8 +31,6 @@ from fastapi import FastAPI, UploadFile, File, HTTPException, Request, Backgroun
 from fastapi.responses import HTMLResponse, FileResponse
 import aiofiles
 import qrcode
-import io
-import base64
 
 MAX_FILE_SIZE = 500 * 1024 * 1024  # 500MB
 
@@ -164,6 +166,7 @@ class AppState:
     """应用状态管理"""
     
     def __init__(self):
+        self._lock = threading.Lock()
         self.device_last_seen: dict[str, float] = {}  # ip -> timestamp
         self.config = ConfigManager()
         self._ensure_save_directory()
@@ -209,32 +212,150 @@ class AppState:
                     os.remove(filepath)
     
     def update_device_seen(self, ip: str):
-        """更新设备最后在线时间"""
-        self.device_last_seen[ip] = time.time()
+        """更新设备最后在线时间（线程安全）"""
+        with self._lock:
+            self.device_last_seen[ip] = time.time()
     
     def get_connected_devices(self) -> list[str]:
-        """获取当前连接的设备列表（6秒内有心跳的设备）"""
+        """获取当前连接的设备列表（6秒内有心跳的设备，线程安全）"""
         current_time = time.time()
-        return [
-            ip for ip, last_seen in self.device_last_seen.items()
-            if current_time - last_seen < 6
-        ]
+        with self._lock:
+            return [
+                ip for ip, last_seen in self.device_last_seen.items()
+                if current_time - last_seen < 6
+            ]
     
     def cleanup_stale_devices(self):
-        """清理超时设备"""
+        """清理超时设备（线程安全）"""
         current_time = time.time()
-        stale_devices = [
-            ip for ip, last_seen in self.device_last_seen.items()
-            if current_time - last_seen >= 6
-        ]
-        for ip in stale_devices:
-            del self.device_last_seen[ip]
+        with self._lock:
+            stale_devices = [
+                ip for ip, last_seen in self.device_last_seen.items()
+                if current_time - last_seen >= 6
+            ]
+            for ip in stale_devices:
+                del self.device_last_seen[ip]
 
 # ============================================================
 # FastAPI 应用
 # ============================================================
 
 app_state = AppState()
+
+def _make_upload_middleware(app):
+    """ASGI 中间件：将 /upload 的请求体直接流式写入磁盘，实现零临时拷贝。
+    前端使用 application/octet-stream 直传时触发；multipart/form-data 走原 endpoint。"""
+    
+    async def middleware(scope, receive, send):
+        if scope["type"] != "http" or scope.get("path") != "/upload":
+            await app(scope, receive, send)
+            return
+        
+        headers = dict((k.decode(), v.decode()) for k, v in scope.get("headers", []))
+        ct = headers.get("content-type", "")
+        if "application/octet-stream" not in ct:
+            await app(scope, receive, send)
+            return
+        
+        save_dir = app_state.save_directory
+        real_save_dir = os.path.realpath(save_dir)
+        os.makedirs(save_dir, exist_ok=True)
+        
+        qs = scope.get("query_string", b"").decode("utf-8")
+        params = dict(urllib.parse.parse_qsl(qs))
+        filename_raw = params.get("filename", "")
+        total_size = int(params.get("size", "0"))
+        
+        if not filename_raw:
+            await _json_response(send, 400, {"detail": "缺少 filename 参数"})
+            return
+        
+        filename = _sanitize_filename(filename_raw)
+        filepath = os.path.realpath(os.path.join(save_dir, filename))
+        
+        if not filepath.startswith(real_save_dir + os.sep) and filepath != real_save_dir:
+            await _json_response(send, 403, {"detail": "非法的文件路径"})
+            return
+        
+        if os.path.exists(filepath):
+            name, ext = Path(filename).stem, Path(filename).suffix
+            counter = 1
+            while True:
+                candidate = f"{name}_{counter}{ext}"
+                candidate_path = os.path.join(save_dir, candidate)
+                if not os.path.exists(candidate_path):
+                    filename = candidate
+                    filepath = candidate_path
+                    break
+                counter += 1
+        
+        received = 0
+        last_log_mb = [0]
+        first_chunk = True
+        
+        try:
+            async with aiofiles.open(filepath, "wb") as out_f:
+                while True:
+                    message = await receive()
+                    if message.get("type") != "http.request":
+                        continue
+                    
+                    body = message.get("body", b"")
+                    if body:
+                        received += len(body)
+                        await out_f.write(body)
+                        
+                        if first_chunk:
+                            logger.append(f"开始接收: {filename}", "INFO")
+                            first_chunk = False
+                        
+                        current_mb = received / (1024 * 1024)
+                        if current_mb >= 1 and (current_mb - last_log_mb[0] >= 50 or last_log_mb[0] == 0):
+                            total_mb = total_size / (1024 * 1024) if total_size else 0
+                            if total_mb:
+                                logger.append(f"接收中 {current_mb:.1f}MB / {total_mb:.1f}MB", "INFO")
+                            else:
+                                logger.append(f"接收中 {current_mb:.1f}MB", "INFO")
+                            last_log_mb[0] = current_mb
+                    
+                    if not message.get("more_body", False):
+                        break
+            
+            if received > MAX_FILE_SIZE:
+                if os.path.exists(filepath):
+                    os.remove(filepath)
+                logger.append(f"文件过大已拒绝 ({filename})", "ERROR")
+                await _json_response(send, 413, {"detail": f"文件大小超过限制 ({MAX_FILE_SIZE // 1024 // 1024}MB)"})
+                return
+            
+            logger.append(f"已保存: {filename} ({received / 1024 / 1024:.2f}MB)", "SUCCESS")
+            
+            await _json_response(send, 200, {
+                "status": "success",
+                "message": "成功上传文件",
+                "files": [filename],
+                "size": received
+            })
+            
+        except Exception as e:
+            logger.append(f"写入失败: {e}", "ERROR")
+            if os.path.exists(filepath):
+                os.remove(filepath)
+            await _json_response(send, 500, {"detail": f"写入失败: {str(e)}"})
+    
+    async def _json_response(send, status, data):
+        body = json.dumps(data, ensure_ascii=False).encode("utf-8")
+        await send({
+            "type": "http.response.start",
+            "status": status,
+            "headers": [
+                (b"content-type", b"application/json; charset=utf-8"),
+                (b"content-length", str(len(body)).encode()),
+            ],
+        })
+        await send({"type": "http.response.body", "body": body, "more_body": False})
+    
+    return middleware
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
@@ -256,7 +377,7 @@ async def lifespan(app: FastAPI):
 async def periodic_cleanup():
     """定期清理过期设备"""
     while True:
-        await asyncio.sleep(10)  # 每10秒清理一次
+        await asyncio.sleep(10)
         app_state.cleanup_stale_devices()
 
 app = FastAPI(
@@ -533,46 +654,58 @@ MAIN_HTML = """
         async function handleFiles(files) {
             if (files.length === 0) return;
             
-            const formData = new FormData();
-            for (let file of files) {
-                formData.append('files', file);
-            }
-            
             const progressBar = document.getElementById('progressBar');
             const progressFill = document.getElementById('progressFill');
             const status = document.getElementById('uploadStatus');
             
             progressBar.style.display = 'block';
-            progressFill.style.width = '0%';
-            progressFill.textContent = '0%';
-            status.innerHTML = '';
             
-            try {
-                const xhr = new XMLHttpRequest();
+            for (let i = 0; i < files.length; i++) {
+                const file = files[i];
+                progressFill.style.width = '0%';
+                progressFill.textContent = '0%';
                 
-                xhr.upload.addEventListener('progress', (e) => {
-                    if (e.lengthComputable) {
-                        const percent = Math.round((e.loaded / e.total) * 100);
-                        progressFill.style.width = percent + '%';
-                        progressFill.textContent = percent + '%';
-                    }
+                await new Promise((resolve) => {
+                    const xhr = new XMLHttpRequest();
+                    const encodedName = encodeURIComponent(file.name);
+                    xhr.open('POST', `/upload?filename=${encodedName}&size=${file.size}`);
+                    xhr.setRequestHeader('Content-Type', 'application/octet-stream');
+                    
+                    xhr.upload.addEventListener('progress', (e) => {
+                        if (e.lengthComputable) {
+                            const percent = Math.round((e.loaded / e.total) * 100);
+                            progressFill.style.width = percent + '%';
+                            progressFill.textContent = percent + '%';
+                        }
+                    });
+                    
+                    xhr.addEventListener('load', () => {
+                        if (xhr.status === 200) {
+                            status.innerHTML = `<div class="alert alert-success">✅ (${i + 1}/${files.length}) ${file.name} 已上传</div>`;
+                            if (i === files.length - 1) {
+                                setTimeout(() => {
+                                    progressBar.style.display = 'none';
+                                    status.innerHTML = '<div class="alert alert-success">✅ 全部上传完成！</div>';
+                                }, 1500);
+                            }
+                        } else {
+                            try {
+                                const data = JSON.parse(xhr.responseText);
+                                status.innerHTML = `<div class="alert alert-warning">❌ ${file.name}: ${data.detail || '传输失败'}</div>`;
+                            } catch {
+                                status.innerHTML = `<div class="alert alert-warning">❌ ${file.name}: 传输失败</div>`;
+                            }
+                        }
+                        resolve();
+                    });
+                    
+                    xhr.addEventListener('error', () => {
+                        status.innerHTML = `<div class="alert alert-warning">❌ ${file.name}: 网络错误</div>`;
+                        resolve();
+                    });
+                    
+                    xhr.send(file);
                 });
-                
-                xhr.addEventListener('load', () => {
-                    if (xhr.status === 200) {
-                        status.innerHTML = '<div class="alert alert-success">✅ 已传到电脑！</div>';
-                        setTimeout(() => {
-                            progressBar.style.display = 'none';
-                        }, 2000);
-                    } else {
-                        status.innerHTML = '<div class="alert alert-warning">❌ 传输失败</div>';
-                    }
-                });
-                
-                xhr.open('POST', '/upload');
-                xhr.send(formData);
-            } catch (error) {
-                status.innerHTML = '<div class="alert alert-warning">❌ 传输出错: ' + error.message + '</div>';
             }
         }
         
@@ -643,32 +776,48 @@ async def upload_file(files: list[UploadFile] = File(...)):
     """接收上传的文件"""
     saved_files = []
     save_dir = app_state.save_directory
+    real_save_dir = os.path.realpath(save_dir)
+    
+    try:
+        total, used, free = shutil.disk_usage(save_dir)
+        if free < 100 * 1024 * 1024:
+            raise HTTPException(
+                status_code=507,
+                detail=f"磁盘空间不足（剩余 {free // 1024 // 1024}MB）"
+            )
+    except HTTPException:
+        raise
+    except Exception:
+        pass
     
     for file in files:
         if not file.filename:
             continue
         
-        # 确保工作目录存在
         os.makedirs(save_dir, exist_ok=True)
         
-        # 处理文件名冲突
-        filename = file.filename
-        filepath = os.path.join(save_dir, filename)
-        existing_files = [f for f in os.listdir(save_dir) if os.path.isfile(os.path.join(save_dir, f))]
+        filename = _sanitize_filename(file.filename)
+        filepath = os.path.realpath(os.path.join(save_dir, filename))
         
-        if filename in existing_files:
+        if not filepath.startswith(real_save_dir + os.sep) and filepath != real_save_dir:
+            raise HTTPException(status_code=403, detail="非法的文件路径")
+        
+        if os.path.exists(filepath):
             name, ext = Path(filename).stem, Path(filename).suffix
             counter = 1
-            while filename in existing_files:
-                filename = f"{name}_{counter}{ext}"
-                filepath = os.path.join(save_dir, filename)
+            while True:
+                new_filename = f"{name}_{counter}{ext}"
+                new_filepath = os.path.join(save_dir, new_filename)
+                if not os.path.exists(new_filepath):
+                    filename = new_filename
+                    filepath = new_filepath
+                    break
                 counter += 1
         
-        # 流式写入文件，避免大文件内存溢出
         file_size = 0
         async with aiofiles.open(filepath, 'wb') as f:
             while True:
-                chunk = await file.read(1024 * 1024)  # 每次读取1MB
+                chunk = await file.read(1024 * 1024)
                 if not chunk:
                     break
                 file_size += len(chunk)
@@ -683,7 +832,7 @@ async def upload_file(files: list[UploadFile] = File(...)):
                 await f.write(chunk)
         
         saved_files.append(filename)
-        print(f"✓ 已保存: {filename} ({file_size / 1024 / 1024:.2f}MB)")
+        logger.append(f"已保存: {filename} ({file_size / 1024 / 1024:.2f}MB)", "SUCCESS")
     
     return {
         "status": "success",
@@ -694,32 +843,28 @@ async def upload_file(files: list[UploadFile] = File(...)):
 @app.get("/api/files")
 async def get_files():
     """获取可下载文件列表"""
-    files = []
     save_dir = app_state.save_directory
-    
-    if os.path.exists(save_dir):
-        for filename in os.listdir(save_dir):
-            filepath = os.path.join(save_dir, filename)
-            if os.path.isfile(filepath) and not filename.startswith('.'):
-                files.append({
-                    "name": filename,
-                    "download_link": f"/download/{quote(filename)}",
-                    "size": os.path.getsize(filepath)
-                })
-    
+    files = list_save_directory_files(save_dir)
     return {"files": files}
 
 @app.get("/download/{filename}")
 async def download_file(filename: str):
     """下载单个文件"""
     save_dir = app_state.save_directory
-    filepath = os.path.join(save_dir, filename)
     
-    if not os.path.exists(filepath):
+    # 防止路径遍历攻击：解析真实路径并验证是否在工作目录内
+    filepath = os.path.normpath(os.path.join(save_dir, filename))
+    real_save_dir = os.path.realpath(save_dir)
+    real_filepath = os.path.realpath(filepath)
+    
+    if not real_filepath.startswith(real_save_dir + os.sep) and real_filepath != real_save_dir:
+        raise HTTPException(status_code=403, detail="非法的文件路径")
+    
+    if not os.path.exists(real_filepath):
         raise HTTPException(status_code=404, detail="文件不存在")
     
     return FileResponse(
-        filepath,
+        real_filepath,
         filename=filename,
         media_type='application/octet-stream'
     )
@@ -732,10 +877,7 @@ async def download_all(background_tasks: BackgroundTasks):
     if not os.path.exists(save_dir):
         raise HTTPException(status_code=404, detail="工作目录不存在")
     
-    files_to_zip = [
-        f for f in os.listdir(save_dir)
-        if os.path.isfile(os.path.join(save_dir, f)) and not f.startswith('.')
-    ]
+    files_to_zip = [f["name"] for f in list_save_directory_files(save_dir)]
     
     if not files_to_zip:
         raise HTTPException(status_code=404, detail="没有可下载的文件")
@@ -745,7 +887,7 @@ async def download_all(background_tasks: BackgroundTasks):
     os.close(zip_fd)
     
     try:
-        with zipfile.ZipFile(zip_path, 'w', zipfile.ZIP_DEFLATED) as zipf:
+        with zipfile.ZipFile(zip_path, 'w', zipfile.ZIP_DEFLATED, allowZip64=True) as zipf:
             for filename in files_to_zip:
                 filepath = os.path.join(save_dir, filename)
                 zipf.write(filepath, filename)
@@ -776,6 +918,25 @@ async def heartbeat(request: Request):
     app_state.update_device_seen(client_ip)
     return {"status": "ok"}
 
+@app.post("/shutdown")
+async def shutdown(request: Request):
+    """关闭服务（仅允许本地访问）"""
+    client_ip = request.client.host
+    if client_ip not in ("127.0.0.1", "::1", "localhost"):
+        raise HTTPException(status_code=403, detail="仅允许本地访问")
+    logger.append("收到关闭服务请求", "WARN")
+    # 延迟关闭，让响应先返回
+    asyncio.create_task(_delayed_shutdown())
+    return {"status": "shutting down"}
+
+async def _delayed_shutdown():
+    """延迟关闭服务"""
+    await asyncio.sleep(0.5)
+    if sys.platform == 'win32':
+        os._exit(0)
+    else:
+        os.kill(os.getpid(), signal.SIGTERM)
+
 @app.get("/api/status")
 async def get_status(request: Request):
     """获取服务状态"""
@@ -783,22 +944,46 @@ async def get_status(request: Request):
     app_state.update_device_seen(client_ip)
     
     save_dir = app_state.save_directory
-    file_count = 0
-    if os.path.exists(save_dir):
-        file_count = len([
-            f for f in os.listdir(save_dir)
-            if os.path.isfile(os.path.join(save_dir, f)) and not f.startswith('.')
-        ])
+    files = list_save_directory_files(save_dir)
     
     return {
         "connected_devices": len(app_state.get_connected_devices()),
-        "pending_files": file_count,
+        "pending_files": len(files),
         "save_directory": app_state.save_directory
     }
 
 # ============================================================
 # 工具函数
 # ============================================================
+
+_INVALID_FILENAME_CHARS = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
+
+def _sanitize_filename(filename: str) -> str:
+    """清理文件名中的路径分隔符和非法字符，防止路径遍历攻击"""
+    filename = filename.replace('\\', '/')
+    filename = os.path.basename(filename)
+    filename = _INVALID_FILENAME_CHARS.sub('_', filename)
+    filename = filename.strip('. ')
+    if not filename:
+        filename = "unnamed_file"
+    return filename[:255]
+
+def list_save_directory_files(save_dir: str) -> list[dict]:
+    """获取工作目录中的文件列表（复用逻辑）"""
+    files = []
+    if not os.path.exists(save_dir):
+        return files
+    
+    for filename in os.listdir(save_dir):
+        filepath = os.path.join(save_dir, filename)
+        if os.path.isfile(filepath) and not filename.startswith('.'):
+            files.append({
+                "name": filename,
+                "download_link": f"/download/{quote(filename)}",
+                "size": os.path.getsize(filepath)
+            })
+    
+    return files
 
 def get_qr_image(url: str):
     """生成二维码 PIL 图像"""
@@ -840,11 +1025,11 @@ class ServerUI:
         self.root = tk.Tk()
         self.root.title("局域网文件传输工具 v2.0")
         self.root.geometry("300x550")
-        # self.root.resizable(False, False)
+        self.root.resizable(False, False)
         
         try:
             root_dir = os.path.dirname(os.path.abspath(__file__))
-            icon_path = os.path.join(root_dir, 'logo.ico')
+            icon_path = os.path.join(root_dir, 'app_icon.ico')
             if os.path.exists(icon_path):
                 self.root.iconbitmap(icon_path)
         except Exception:
@@ -935,12 +1120,12 @@ class ServerUI:
         log_frame = tk.Frame(status_frame)
         log_frame.pack(fill=tk.BOTH, expand=True, pady=(5, 0))
         
-        tk.Label(log_frame, text="日志:", anchor="w").pack(anchor="w")
+        # tk.Label(log_frame, text="日志:", anchor="w").pack(anchor="w")
         
         log_scrollbar = tk.Scrollbar(log_frame)
         log_scrollbar.pack(side=tk.RIGHT, fill=tk.Y)
         
-        self.log_text = tk.Text(log_frame, height=8, yscrollcommand=log_scrollbar.set,
+        self.log_text = tk.Text(log_frame, height=10, yscrollcommand=log_scrollbar.set,
                                 state=tk.DISABLED, wrap="word",
                                 font=("Consolas", 8), bg="#1e1e1e", fg="#d4d4d4")
         self.log_text.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
@@ -1138,14 +1323,22 @@ class ServerUI:
             self.root.destroy()
 
 
+app = _make_upload_middleware(app)
+
+
 def main():
     """主函数"""
     parser = argparse.ArgumentParser(description='局域网文件传输工具')
     parser.add_argument('--dir', type=str, help='文件工作目录')
+    parser.add_argument('--port', type=int, help='服务端口')
     args = parser.parse_args()
     
     if args.dir:
         app_state.config.save_directory = args.dir
+    
+    if args.port:
+        app_state.config.fixed_port_enabled = True
+        app_state.config.fixed_port = args.port
     
     ui = ServerUI()
     ui.root.mainloop()
