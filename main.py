@@ -11,6 +11,7 @@ import zipfile
 import asyncio
 import time
 import json
+import argparse
 from pathlib import Path
 from urllib.parse import quote
 from datetime import datetime
@@ -403,7 +404,6 @@ MAIN_HTML = """
         <div class="tabs">
             <div class="tab active" onclick="switchTab('upload', event)">📤 传到电脑</div>
             <div class="tab" onclick="switchTab('download', event)">📥 传到手机</div>
-            <div class="tab" onclick="switchTab('settings', event)">⚙️ 设置</div>
         </div>
         
         <div id="upload" class="tab-content active">
@@ -436,47 +436,6 @@ MAIN_HTML = """
             
             <div class="alert alert-info">
                 💡 提示：这里显示的是电脑工作目录中的文件，点击即可下载到手机
-            </div>
-        </div>
-        
-        <div id="settings" class="tab-content">
-            <h2 style="margin-bottom: 20px;">⚙️ 设置</h2>
-            
-            <div style="margin-bottom: 25px;">
-                <label style="display:block; font-weight: 500; margin-bottom: 8px;">📂 保存目录</label>
-                <div style="display: flex; gap: 10px;">
-                    <input type="text" id="saveDirectory" style="flex:1; padding: 10px; border: 2px solid #e9ecef; border-radius: 8px; font-size: 14px;" readonly>
-                    <button class="btn" onclick="browseDirectory()" style="margin: 0;">浏览</button>
-                </div>
-                <p style="color: #6c757d; font-size: 13px; margin-top: 8px;">上传的文件将保存到此目录</p>
-                <button class="btn" onclick="saveSettings()" style="margin-top: 15px;">💾 保存设置</button>
-                <div id="settingsStatus"></div>
-            </div>
-            
-            <div style="margin-bottom: 25px;">
-                <label style="display:block; font-weight: 500; margin-bottom: 8px;">🔌 端口设置</label>
-                <div style="display: flex; align-items: center; gap: 15px;">
-                    <label style="display: flex; align-items: center; gap: 5px; cursor: pointer;">
-                        <input type="checkbox" id="fixedPortEnabled" onchange="togglePortInput()">
-                        <span>使用固定端口</span>
-                    </label>
-                    <input type="number" id="fixedPort" min="1" max="65535" style="width: 100px; padding: 10px; border: 2px solid #e9ecef; border-radius: 8px; font-size: 14px;" disabled>
-                </div>
-                <p style="color: #6c757d; font-size: 13px; margin-top: 8px;">取消勾选将使用默认端口 8000</p>
-            </div>
-            
-            <div style="margin-bottom: 25px;">
-                <label style="display:block; font-weight: 500; margin-bottom: 8px;">📊 当前状态</label>
-                <div class="stats">
-                    <div class="stat-card">
-                        <h3 id="deviceCount">0</h3>
-                        <p>连接设备</p>
-                    </div>
-                    <div class="stat-card">
-                        <h3 id="totalFiles">0</h3>
-                        <p>文件数量</p>
-                    </div>
-                </div>
             </div>
         </div>
     </div>
@@ -610,95 +569,6 @@ MAIN_HTML = """
         
         // 页面加载时刷新文件列表
         window.addEventListener('load', loadFileList);
-        
-        // 设置相关函数
-        async function loadSettings() {
-            try {
-                const response = await fetch('/api/settings');
-                const data = await response.json();
-                
-                document.getElementById('saveDirectory').value = data.save_directory;
-                document.getElementById('fixedPortEnabled').checked = data.fixed_port_enabled;
-                document.getElementById('fixedPort').value = data.fixed_port;
-                togglePortInput();
-                
-                // 更新状态显示
-                document.getElementById('deviceCount').textContent = data.connected_devices;
-                document.getElementById('totalFiles').textContent = data.pending_files;
-            } catch (error) {
-                console.error('加载设置失败:', error);
-            }
-        }
-        
-        function togglePortInput() {
-            const checkbox = document.getElementById('fixedPortEnabled');
-            const portInput = document.getElementById('fixedPort');
-            portInput.disabled = !checkbox.checked;
-        }
-        
-        function browseDirectory() {
-            // 提示用户输入目录路径
-            const currentDir = document.getElementById('saveDirectory').value;
-            const newDir = prompt('请输入保存目录路径:', currentDir);
-            if (newDir && newDir.trim()) {
-                document.getElementById('saveDirectory').value = newDir.trim();
-            }
-        }
-        
-        async function saveSettings() {
-            const saveDir = document.getElementById('saveDirectory').value.trim();
-            const fixedPortEnabled = document.getElementById('fixedPortEnabled').checked;
-            const fixedPort = parseInt(document.getElementById('fixedPort').value);
-            
-            if (!saveDir) {
-                showSettingsStatus('❌ 保存目录不能为空', 'warning');
-                return;
-            }
-            
-            if (fixedPortEnabled && (fixedPort < 1 || fixedPort > 65535)) {
-                showSettingsStatus('❌ 端口必须在 1-65535 范围内', 'warning');
-                return;
-            }
-            
-            try {
-                const response = await fetch('/api/settings', {
-                    method: 'POST',
-                    headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({
-                        save_directory: saveDir,
-                        fixed_port_enabled: fixedPortEnabled,
-                        fixed_port: fixedPortEnabled ? fixedPort : 8000
-                    })
-                });
-                
-                const data = await response.json();
-                
-                if (response.ok) {
-                    showSettingsStatus('✅ 设置已保存，重启服务后生效', 'success');
-                } else {
-                    showSettingsStatus('❌ ' + data.detail, 'warning');
-                }
-            } catch (error) {
-                showSettingsStatus('❌ 保存失败: ' + error.message, 'warning');
-            }
-        }
-        
-        function showSettingsStatus(message, type) {
-            const status = document.getElementById('settingsStatus');
-            status.innerHTML = `<div class="alert alert-${type}" style="margin-top: 15px;">${message}</div>`;
-            setTimeout(() => {
-                status.innerHTML = '';
-            }, 5000);
-        }
-        
-        // 切换到设置页时加载设置
-        const originalSwitchTab = switchTab;
-        switchTab = function(tabName, event) {
-            originalSwitchTab(tabName, event);
-            if (tabName === 'settings') {
-                loadSettings();
-            }
-        };
     </script>
 </body>
 </html>
@@ -871,69 +741,6 @@ async def get_status(request: Request):
         "save_directory": app_state.save_directory
     }
 
-@app.get("/api/settings")
-async def get_settings():
-    """获取设置"""
-    save_dir = app_state.save_directory
-    file_count = 0
-    if os.path.exists(save_dir):
-        file_count = len([
-            f for f in os.listdir(save_dir)
-            if os.path.isfile(os.path.join(save_dir, f)) and not f.startswith('.')
-        ])
-    
-    return {
-        "save_directory": app_state.config.save_directory,
-        "fixed_port_enabled": app_state.config.fixed_port_enabled,
-        "fixed_port": app_state.config.fixed_port,
-        "connected_devices": len(app_state.get_connected_devices()),
-        "pending_files": file_count
-    }
-
-@app.post("/api/settings")
-async def update_settings(request: Request):
-    """更新设置"""
-    try:
-        data = await request.json()
-        
-        # 验证并更新保存目录
-        if "save_directory" in data:
-            new_dir = data["save_directory"].strip()
-            if not new_dir:
-                raise HTTPException(status_code=400, detail="保存目录不能为空")
-            
-            # 尝试创建目录并测试写入权限
-            try:
-                os.makedirs(new_dir, exist_ok=True)
-                test_file = os.path.join(new_dir, ".write_test")
-                with open(test_file, 'w') as f:
-                    f.write("test")
-                os.remove(test_file)
-                app_state.config.save_directory = new_dir
-            except PermissionError:
-                raise HTTPException(status_code=400, detail="没有写入权限，请选择其他目录")
-            except Exception as e:
-                raise HTTPException(status_code=400, detail=f"目录无效: {str(e)}")
-        
-        # 验证并更新端口设置
-        if "fixed_port_enabled" in data:
-            app_state.config.fixed_port_enabled = bool(data["fixed_port_enabled"])
-        
-        if "fixed_port" in data:
-            port = int(data["fixed_port"])
-            if not (1 <= port <= 65535):
-                raise HTTPException(status_code=400, detail="端口必须在 1-65535 范围内")
-            app_state.config.fixed_port = port
-        
-        return {
-            "status": "success",
-            "message": "设置已保存，重启服务后生效"
-        }
-    except HTTPException:
-        raise
-    except Exception as e:
-        raise HTTPException(status_code=400, detail=f"设置更新失败: {str(e)}")
-
 # ============================================================
 # 工具函数
 # ============================================================
@@ -996,7 +803,20 @@ def print_qr_code(url: str):
 
 def main():
     """主函数"""
+    parser = argparse.ArgumentParser(description='局域网文件传输工具')
+    parser.add_argument('--dir', type=str, help='文件保存目录')
+    parser.add_argument('--port', type=int, help='服务端口')
+    args = parser.parse_args()
+    
     config = app_state.config
+    
+    # 命令行参数优先于配置文件
+    if args.dir:
+        config.save_directory = args.dir
+    
+    if args.port:
+        config.fixed_port = args.port
+        config.fixed_port_enabled = True
     
     # 确定端口
     if config.fixed_port_enabled:
@@ -1014,6 +834,9 @@ def main():
     print(f"📂 保存目录: {app_state.save_directory}")
     print(f"📱 手机扫描下方QR码或浏览器访问上述地址")
     print("=" * 60)
+    print()
+    print("💡 提示: 设置请在电脑端通过命令行参数配置")
+    print("   使用 --help 查看可用参数")
     print()
     
     # 在终端中打印可视化二维码
