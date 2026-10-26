@@ -17,6 +17,7 @@ import time
 import json
 import argparse
 import threading
+import subprocess
 from pathlib import Path
 import urllib.parse
 from urllib.parse import quote
@@ -997,16 +998,91 @@ def get_qr_image(url: str):
     qr.make(fit=True)
     return qr.make_image(fill_color="black", back_color="white").convert("RGB")
 
-def get_local_ip() -> str:
-    """获取本机局域网IP"""
+def _is_valid_lan_ip(ip: str) -> bool:
+    if not ip or ':' in ip:
+        return False
+    if ip.startswith('127.') or ip.startswith('169.254.') or ip == '0.0.0.0':
+        return False
+    return True
+
+def _ip_priority_key(ip: str) -> tuple:
+    parts = list(map(int, ip.split('.')))
+    if parts[0] == 192 and parts[1] == 168:
+        rank = 0
+    elif parts[0] == 10:
+        rank = 1
+    elif parts[0] == 172 and 16 <= parts[1] <= 31:
+        rank = 2
+    else:
+        rank = 3
+    return (rank, parts[0], parts[1], parts[2], parts[3])
+
+def get_all_lan_ips() -> list[str]:
+    """获取本机所有可用的局域网 IPv4 地址并按优先级排序"""
+    ips = set()
+
     try:
-        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        s.connect(("8.8.8.8", 80))
-        ip = s.getsockname()[0]
-        s.close()
-        return ip
+        hostname = socket.gethostname()
+        for info in socket.getaddrinfo(hostname, None, socket.AF_INET):
+            ip = info[4][0]
+            if _is_valid_lan_ip(ip):
+                ips.add(ip)
     except Exception:
-        return "127.0.0.1"
+        pass
+
+    try:
+        candidates = [
+            ("8.8.8.8", 80),
+            ("114.114.114.114", 80),
+            ("223.5.5.5", 80),
+            ("1.1.1.1", 80),
+        ]
+        for target, port in candidates:
+            try:
+                s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+                s.settimeout(1.0)
+                s.connect((target, port))
+                ip = s.getsockname()[0]
+                s.close()
+                if _is_valid_lan_ip(ip):
+                    ips.add(ip)
+            except Exception:
+                continue
+    except Exception:
+        pass
+
+    if sys.platform == 'win32':
+        try:
+            result = subprocess.run(
+                ["netsh", "interface", "ipv4", "show", "addresses"],
+                capture_output=True, text=True, timeout=5, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)
+            )
+            for line in result.stdout.splitlines():
+                m = re.search(r'IP 地址:\s*(\d+\.\d+\.\d+\.\d+)', line)
+                if not m:
+                    m = re.search(r'IP Address:\s*(\d+\.\d+\.\d+\.\d+)', line)
+                if m:
+                    ip = m.group(1)
+                    if _is_valid_lan_ip(ip):
+                        ips.add(ip)
+        except Exception:
+            pass
+
+    if not ips:
+        fallback = get_local_ip()
+        if _is_valid_lan_ip(fallback):
+            ips.add(fallback)
+        elif fallback == "127.0.0.1":
+            ips.add("127.0.0.1")
+
+    return sorted(ips, key=_ip_priority_key)
+
+def get_local_ip() -> str:
+    """获取本机局域网IP（返回优先级最高的那个）"""
+    ips = get_all_lan_ips()
+    if ips:
+        return ips[0]
+    return "127.0.0.1"
 
 def find_available_port() -> int:
     """查找一个可用的随机端口"""
@@ -1039,6 +1115,8 @@ class ServerUI:
         self.server_running = False
         self.url = ""
         self.current_port = 0
+        self.all_ips = []
+        self.selected_ip_var = tk.StringVar()
         
         self.main_frame = tk.Frame(self.root)
         self.main_frame.pack(fill=tk.BOTH, expand=True, padx=5, pady=10)
@@ -1050,6 +1128,8 @@ class ServerUI:
         self.center_window()
         
         self.root.protocol("WM_DELETE_WINDOW", self.on_close)
+        
+        self._start_server()
     
     def _truncate_path(self, path: str, max_len: int = 18) -> str:
         """截断路径显示，保持长度限制"""
@@ -1062,11 +1142,16 @@ class ServerUI:
     
     def create_service_ui(self):
         """服务界面"""
-        # 访问地址 + 二维码区域
         url_frame = tk.LabelFrame(self.main_frame, text="访问地址", padx=5, pady=5)
         url_frame.pack(fill="x", padx=5, pady=5)
         
-        # 二维码占位区域（固定高度）
+        ip_row = tk.Frame(url_frame)
+        ip_row.pack(fill="x", pady=(0, 4))
+        tk.Label(ip_row, text="IP:", width=3, anchor="w").pack(side="left")
+        self.ip_combobox = ttk.Combobox(ip_row, textvariable=self.selected_ip_var, state="readonly", width=18)
+        self.ip_combobox.pack(side="left", fill="x", expand=True)
+        self.ip_combobox.bind("<<ComboboxSelected>>", lambda e: self._on_ip_selected())
+        
         self.qr_container = tk.Frame(url_frame, width=120, height=120, bg="#f0f0f0")
         self.qr_container.pack(pady=2)
         self.qr_container.pack_propagate(False)
@@ -1074,12 +1159,10 @@ class ServerUI:
         self.qr_label = tk.Label(self.qr_container, text="启动服务后显示二维码", fg="#999", bg="#f0f0f0")
         self.qr_label.place(relx=0.5, rely=0.5, anchor="center")
         
-        # 访问地址（点击复制）
-        self.url_label = tk.Label(url_frame, text="点击「启动服务」开始", font=("", 10), fg="#666", cursor="hand2")
+        self.url_label = tk.Label(url_frame, text="服务正在启动...", font=("", 10), fg="#666", cursor="hand2")
         self.url_label.pack(pady=2)
         self.url_label.bind("<Button-1>", lambda e: self.copy_url())
         
-        # 复制提示标签
         self.copy_hint = tk.Label(url_frame, text="", fg="#4CAF50", font=("", 8))
         self.copy_hint.pack()
         
@@ -1137,18 +1220,7 @@ class ServerUI:
         self.log_text.tag_configure("ERROR", foreground="#f48771")
         self.log_text.tag_configure("TIME", foreground="#6a9955")
         
-        # 绑定到 logger
         logger.set_ui(self.root, self.log_text, None)
-        
-        # 控制按钮
-        btn_frame = tk.Frame(self.main_frame)
-        btn_frame.pack(pady=8)
-        
-        self.start_button = tk.Button(btn_frame, text="启动服务", command=self.start_server, width=15, bg="#4CAF50", fg="white", font=("", 10, "bold"))
-        self.start_button.pack(side="left", padx=5)
-        
-        self.stop_button = tk.Button(btn_frame, text="停止服务", command=self.stop_server, width=15, bg="#f44336", fg="white", font=("", 10, "bold"), state=tk.DISABLED)
-        self.stop_button.pack(side="left", padx=5)
     
     def create_status_bar(self):
         """状态栏"""
@@ -1206,8 +1278,8 @@ class ServerUI:
         self.root.after(1500, lambda: self.copy_hint.config(text=""))
         logger.append("地址已复制到剪贴板", "INFO")
     
-    def start_server(self):
-        """启动服务"""
+    def _start_server(self):
+        """自动启动服务"""
         if self.server_running:
             return
         
@@ -1223,30 +1295,44 @@ class ServerUI:
             port = find_available_port()
         
         local_ip = get_local_ip()
-        self.url = f"http://{local_ip}:{port}"
         self.current_port = port
         
-        self.url_label.config(text=self.url, fg="#000")
-        self.dir_label.config(text=self._truncate_path(app_state.config.save_directory))
+        self.all_ips = get_all_lan_ips()
+        self.ip_combobox["values"] = self.all_ips
+        if local_ip in self.all_ips:
+            self.selected_ip_var.set(local_ip)
+        elif self.all_ips:
+            self.selected_ip_var.set(self.all_ips[0])
         
-        # 仅在用户勾选固定端口时，更新文本框显示实际端口
+        self._update_for_ip()
+        
         if self.port_enabled_var.get():
             self.port_entry.config(state=tk.NORMAL)
             self.port_entry.delete(0, tk.END)
             self.port_entry.insert(0, str(port))
             self.port_entry.config(state=tk.DISABLED)
         
+        logger.append(f"发现 {len(self.all_ips)} 个局域网 IP", "INFO")
         logger.append(f"正在启动服务: {self.url}", "INFO")
         
         self.server_thread = threading.Thread(target=self._run_server, args=(port,), daemon=True)
         self.server_thread.start()
         
-        self.start_button.config(state=tk.DISABLED)
-        self.stop_button.config(state=tk.NORMAL)
         self.status_text.config(text="运行中", fg="green")
         self.server_running = True
-        
+    
+    def _update_for_ip(self):
+        """根据当前选中的 IP 更新 URL 显示和二维码"""
+        ip = self.selected_ip_var.get()
+        if not ip:
+            return
+        self.url = f"http://{ip}:{self.current_port}"
+        self.url_label.config(text=self.url, fg="#000")
         self._show_qr_code(self.url)
+    
+    def _on_ip_selected(self):
+        """下拉框切换 IP 时触发"""
+        self._update_for_ip()
     
     def _run_server(self, port):
         """在后台线程运行服务"""
@@ -1263,11 +1349,11 @@ class ServerUI:
             self.root.after(0, self._on_server_error)
     
     def _on_server_error(self):
-        """服务出错时的UI更新"""
+        """服务出错时的UI更新，尝试自动重启"""
         self.server_running = False
-        self.start_button.config(state=tk.NORMAL)
-        self.stop_button.config(state=tk.DISABLED)
-        self.status_text.config(text="已停止", fg="red")
+        self.status_text.config(text="异常，正在重启...", fg="orange")
+        logger.append("服务异常，3 秒后自动重启...", "WARN")
+        self.root.after(3000, self._start_server)
     
     def stop_server(self):
         """停止服务"""
@@ -1283,11 +1369,9 @@ class ServerUI:
             pass
         
         self.server_running = False
-        self.start_button.config(state=tk.NORMAL)
-        self.stop_button.config(state=tk.DISABLED)
         self.status_text.config(text="已停止", fg="red")
         self.url_label.config(text="服务已停止", fg="#666")
-        self.qr_label.config(image="", text="启动服务后显示二维码", fg="#999")
+        self.qr_label.config(image="", text="服务已停止", fg="#999")
         self.qr_label.place(relx=0.5, rely=0.5, anchor="center")
         self.qr_label.image = None
         
