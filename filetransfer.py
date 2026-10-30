@@ -2397,10 +2397,6 @@ class ServerUI:
         message = "发现新版本！\n\n"
         message += f"当前版本: {local_date_str}\n"
         message += f"最新版本: {remote_date_str}\n"
-        if exe_filename:
-            message += f"发布文件: {exe_filename}\n"
-        if created_at:
-            message += f"发布日期: {created_at}\n"
         message += "\n"
         if body:
             clean_body = body.replace("\r\n", "\n").replace("\r", "\n")
