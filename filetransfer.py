@@ -1,9 +1,3 @@
-"""
-局域网文件传输工具 - 重构版
-使用 FastAPI + 现代 Web 技术栈
-功能更简洁、性能更好、代码更易维护
-"""
-
 import os
 import sys
 import re
@@ -17,6 +11,8 @@ import time
 import json
 import argparse
 import threading
+import subprocess
+import webbrowser
 from pathlib import Path
 import urllib.parse
 from urllib.parse import quote
@@ -26,13 +22,38 @@ from contextlib import asynccontextmanager
 import tkinter as tk
 from tkinter import ttk, filedialog, messagebox
 
+import requests
 import uvicorn
 from fastapi import FastAPI, UploadFile, File, HTTPException, Request, BackgroundTasks
 from fastapi.responses import HTMLResponse, FileResponse
 import aiofiles
 import qrcode
 
-MAX_FILE_SIZE = 500 * 1024 * 1024  # 500MB
+MAX_FILE_SIZE = 500 * 1024 * 1024
+APP_VERSION = "20261030"
+APP_NAME = "FileTransfer"
+GITEE_OWNER = "xianyuwangyou"
+GITEE_REPO = "file-transfer"
+GITEE_RELEASE_API = f"https://gitee.com/api/v5/repos/{GITEE_OWNER}/{GITEE_REPO}/releases/latest"
+GITEE_REPO_URL = f"https://gitee.com/{GITEE_OWNER}/{GITEE_REPO}"
+
+
+def _extract_date_from_filename(filename):
+    match = re.search(r'(\d{8})', os.path.basename(filename))
+    if not match:
+        return None
+    try:
+        return datetime.strptime(match.group(1), "%Y%m%d").date()
+    except ValueError:
+        return None
+
+
+def _get_current_version_date():
+    try:
+        return datetime.strptime(APP_VERSION, "%Y%m%d").date()
+    except ValueError:
+        return datetime.now().date()
+
 
 # ============================================================
 # 日志管理
@@ -112,11 +133,12 @@ class ConfigManager:
         return self._default_config()
     
     def _default_config(self) -> dict:
-        """返回默认配置"""
         return {
             "save_directory": str(Path.home() / "Downloads" / "FileTransfer"),
             "fixed_port_enabled": False,
-            "fixed_port": 8000
+            "fixed_port": 8000,
+            "auto_update_enabled": True,
+            "update_last_check": ""
         }
     
     def save(self):
@@ -157,6 +179,24 @@ class ConfigManager:
         if 1 <= value <= 65535:
             self.config["fixed_port"] = value
             self.save()
+    
+    @property
+    def auto_update_enabled(self) -> bool:
+        return self.config.get("auto_update_enabled", True)
+    
+    @auto_update_enabled.setter
+    def auto_update_enabled(self, value: bool):
+        self.config["auto_update_enabled"] = value
+        self.save()
+    
+    @property
+    def update_last_check(self) -> str:
+        return self.config.get("update_last_check", "")
+    
+    @update_last_check.setter
+    def update_last_check(self, value: str):
+        self.config["update_last_check"] = value
+        self.save()
 
 # ============================================================
 # 全局状态管理
@@ -1019,12 +1059,11 @@ def find_available_port() -> int:
 # ============================================================
 
 class ServerUI:
-    """服务端UI界面"""
     
     def __init__(self):
         self.root = tk.Tk()
-        self.root.title("局域网文件传输工具 v2.0")
-        self.root.geometry("300x550")
+        self.root.title(f"{APP_NAME} v{APP_VERSION}")
+        self.root.geometry("320x580")
         self.root.resizable(False, False)
         
         try:
@@ -1039,34 +1078,43 @@ class ServerUI:
         self.server_running = False
         self.url = ""
         self.current_port = 0
+        self.update_available = False
+        self.latest_release_data = None
+        self.current_version_date = _get_current_version_date()
         
         self.main_frame = tk.Frame(self.root)
-        self.main_frame.pack(fill=tk.BOTH, expand=True, padx=5, pady=10)
+        self.main_frame.pack(fill=tk.BOTH, expand=True, padx=5, pady=5)
         
-        self.create_service_ui()
+        self.notebook = ttk.Notebook(self.main_frame)
+        self.notebook.pack(fill=tk.BOTH, expand=False)
+        
+        self.create_service_tab()
+        self.create_settings_tab()
+        
+        self.create_log_area()
         
         self.create_status_bar()
         
         self.center_window()
         
+        self.root.after(500, self._start_update_check)
+        
         self.root.protocol("WM_DELETE_WINDOW", self.on_close)
     
     def _truncate_path(self, path: str, max_len: int = 18) -> str:
-        """截断路径显示，保持长度限制"""
         if len(path) <= max_len:
             return path
-        # 保留开头和结尾
         head = path[:max_len // 2]
         tail = path[-(max_len // 2):]
         return f"{head}...{tail}"
     
-    def create_service_ui(self):
-        """服务界面"""
-        # 访问地址 + 二维码区域
-        url_frame = tk.LabelFrame(self.main_frame, text="访问地址", padx=5, pady=5)
+    def create_service_tab(self):
+        self.service_tab = ttk.Frame(self.notebook)
+        self.notebook.add(self.service_tab, text="  服务  ")
+        
+        url_frame = tk.LabelFrame(self.service_tab, text="访问地址", padx=5, pady=5)
         url_frame.pack(fill="x", padx=5, pady=5)
         
-        # 二维码占位区域（固定高度）
         self.qr_container = tk.Frame(url_frame, width=120, height=120, bg="#f0f0f0")
         self.qr_container.pack(pady=2)
         self.qr_container.pack_propagate(False)
@@ -1074,58 +1122,111 @@ class ServerUI:
         self.qr_label = tk.Label(self.qr_container, text="启动服务后显示二维码", fg="#999", bg="#f0f0f0")
         self.qr_label.place(relx=0.5, rely=0.5, anchor="center")
         
-        # 访问地址（点击复制）
         self.url_label = tk.Label(url_frame, text="点击「启动服务」开始", font=("", 10), fg="#666", cursor="hand2")
         self.url_label.pack(pady=2)
         self.url_label.bind("<Button-1>", lambda e: self.copy_url())
         
-        # 复制提示标签
         self.copy_hint = tk.Label(url_frame, text="", fg="#4CAF50", font=("", 8))
         self.copy_hint.pack()
         
-        # 状态信息
-        status_frame = tk.LabelFrame(self.main_frame, text="状态信息", padx=5, pady=5)
-        status_frame.pack(fill="x", padx=5, pady=5)
+        info_frame = tk.LabelFrame(self.service_tab, text="状态信息", padx=5, pady=5)
+        info_frame.pack(fill="x", padx=5, pady=5)
         
-        info_frame = tk.Frame(status_frame)
-        info_frame.pack(fill="x")
+        row1 = tk.Frame(info_frame)
+        row1.pack(fill="x", pady=1)
+        tk.Label(row1, text="保存目录:", width=10, anchor="w").pack(side="left")
+        self.dir_label = tk.Label(row1, text=self._truncate_path(app_state.config.save_directory), anchor="w", fg="#555")
+        self.dir_label.pack(side="left", fill="x", expand=True)
         
-        tk.Label(info_frame, text="保存目录:", width=10, anchor="w").grid(row=0, column=0, sticky="w", pady=1)
-        self.dir_label = tk.Label(info_frame, text="", anchor="w")
-        self.dir_label.grid(row=0, column=1, sticky="w", pady=1)
-        tk.Button(info_frame, text="浏览", command=self.browse_directory, width=6).grid(row=0, column=2, sticky="w", pady=1, padx=2)
-        
-        # 初始化显示
-        self.dir_label.config(text=self._truncate_path(app_state.config.save_directory))
-        
-        # 端口设置：复选框 + 文本框
-        port_frame = tk.Frame(info_frame)
-        port_frame.grid(row=1, column=0, columnspan=3, sticky="w", pady=1)
-        
+        row2 = tk.Frame(info_frame)
+        row2.pack(fill="x", pady=1)
         self.port_enabled_var = tk.BooleanVar(value=app_state.config.fixed_port_enabled)
-        tk.Checkbutton(port_frame, text="固定端口", variable=self.port_enabled_var, command=self._on_port_changed).pack(side="left")
-        
-        self.port_entry = tk.Entry(port_frame, width=8)
+        tk.Checkbutton(row2, text="固定端口", variable=self.port_enabled_var, command=self._on_port_changed).pack(side="left")
+        self.port_entry = tk.Entry(row2, width=8)
         self.port_entry.pack(side="left", padx=2)
         self.port_entry.insert(0, str(app_state.config.fixed_port))
         self.port_entry.bind("<KeyRelease>", lambda e: self._on_port_changed())
         self.port_entry.bind("<FocusOut>", lambda e: self._on_port_changed())
         self._toggle_port_input()
         
-        tk.Label(info_frame, text="状态:", width=10, anchor="w").grid(row=2, column=0, sticky="w", pady=1)
-        self.status_text = tk.Label(info_frame, text="未启动", fg="red", anchor="w")
-        self.status_text.grid(row=2, column=1, sticky="w", pady=1)
+        row3 = tk.Frame(info_frame)
+        row3.pack(fill="x", pady=1)
+        tk.Label(row3, text="运行状态:", width=10, anchor="w").pack(side="left")
+        self.status_text = tk.Label(row3, text="未启动", fg="red", anchor="w")
+        self.status_text.pack(side="left")
         
-        # 日志区域（嵌入状态信息框架）
-        log_frame = tk.Frame(status_frame)
+        btn_frame = tk.Frame(self.service_tab)
+        btn_frame.pack(pady=8)
+        
+        self.start_button = tk.Button(btn_frame, text="启动服务", command=self.start_server, width=12, bg="#4CAF50", fg="white", font=("", 10, "bold"))
+        self.start_button.pack(side="left", padx=5)
+        
+        self.stop_button = tk.Button(btn_frame, text="停止服务", command=self.stop_server, width=12, bg="#f44336", fg="white", font=("", 10, "bold"), state=tk.DISABLED)
+        self.stop_button.pack(side="left", padx=5)
+    
+    def create_settings_tab(self):
+        self.settings_tab = ttk.Frame(self.notebook)
+        self.notebook.add(self.settings_tab, text="  设置  ")
+        
+        dir_frame = tk.LabelFrame(self.settings_tab, text="保存目录", padx=10, pady=10)
+        dir_frame.pack(fill="x", padx=10, pady=10)
+        
+        dir_row = tk.Frame(dir_frame)
+        dir_row.pack(fill="x")
+        tk.Label(dir_row, text="工作目录:", anchor="w").pack(side="left")
+        self.settings_dir_label = tk.Label(dir_row, text=app_state.config.save_directory, anchor="w", fg="#555", wraplength=250, justify="left")
+        self.settings_dir_label.pack(side="left", fill="x", expand=True, padx=(5, 0))
+        
+        dir_btn_row = tk.Frame(dir_frame)
+        dir_btn_row.pack(fill="x", pady=(8, 0))
+        tk.Button(dir_btn_row, text="浏览选择目录", command=self.browse_directory, width=15).pack(side="left", fill="x", expand=True)
+        
+        update_frame = tk.LabelFrame(self.settings_tab, text="自动更新", padx=10, pady=10)
+        update_frame.pack(fill="x", padx=10, pady=5)
+        
+        self.auto_update_var = tk.BooleanVar(value=app_state.config.auto_update_enabled)
+        self.auto_update_check = tk.Checkbutton(
+            update_frame,
+            text="启动时自动检查更新",
+            variable=self.auto_update_var,
+            anchor="w",
+            command=self._on_auto_update_toggle
+        )
+        self.auto_update_check.pack(fill="x")
+        
+        check_btn_row = tk.Frame(update_frame)
+        check_btn_row.pack(fill="x", pady=(8, 0))
+        tk.Button(check_btn_row, text="立即检查更新", command=self._check_update_async).pack(side="left", fill="x", expand=True)
+        
+        version_label = tk.Label(
+            update_frame,
+            text=f"当前版本: {APP_VERSION}",
+            fg="gray"
+        )
+        version_label.pack(pady=(8, 0))
+        
+        last_check = app_state.config.update_last_check
+        if last_check:
+            last_label_text = f"上次检查: {last_check}"
+        else:
+            last_label_text = "上次检查: 从未"
+        self.update_last_check_label = tk.Label(update_frame, text=last_label_text, fg="gray", font=("", 8))
+        self.update_last_check_label.pack()
+        
+        link_row = tk.Frame(update_frame)
+        link_row.pack(fill="x", pady=(5, 0))
+        repo_link = tk.Label(link_row, text="查看项目主页", fg="#2196F3", cursor="hand2")
+        repo_link.pack(side="left")
+        repo_link.bind("<Button-1>", lambda e: webbrowser.open(GITEE_REPO_URL))
+    
+    def create_log_area(self):
+        log_frame = tk.LabelFrame(self.main_frame, text="日志", padx=3, pady=3)
         log_frame.pack(fill=tk.BOTH, expand=True, pady=(5, 0))
-        
-        # tk.Label(log_frame, text="日志:", anchor="w").pack(anchor="w")
         
         log_scrollbar = tk.Scrollbar(log_frame)
         log_scrollbar.pack(side=tk.RIGHT, fill=tk.Y)
         
-        self.log_text = tk.Text(log_frame, height=10, yscrollcommand=log_scrollbar.set,
+        self.log_text = tk.Text(log_frame, height=8, yscrollcommand=log_scrollbar.set,
                                 state=tk.DISABLED, wrap="word",
                                 font=("Consolas", 8), bg="#1e1e1e", fg="#d4d4d4")
         self.log_text.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
@@ -1137,21 +1238,9 @@ class ServerUI:
         self.log_text.tag_configure("ERROR", foreground="#f48771")
         self.log_text.tag_configure("TIME", foreground="#6a9955")
         
-        # 绑定到 logger
         logger.set_ui(self.root, self.log_text, None)
-        
-        # 控制按钮
-        btn_frame = tk.Frame(self.main_frame)
-        btn_frame.pack(pady=8)
-        
-        self.start_button = tk.Button(btn_frame, text="启动服务", command=self.start_server, width=15, bg="#4CAF50", fg="white", font=("", 10, "bold"))
-        self.start_button.pack(side="left", padx=5)
-        
-        self.stop_button = tk.Button(btn_frame, text="停止服务", command=self.stop_server, width=15, bg="#f44336", fg="white", font=("", 10, "bold"), state=tk.DISABLED)
-        self.stop_button.pack(side="left", padx=5)
     
     def create_status_bar(self):
-        """状态栏"""
         status_frame = tk.Frame(self.root, bd=1, relief=tk.SUNKEN)
         status_frame.pack(side=tk.BOTTOM, fill=tk.X)
         
@@ -1161,7 +1250,6 @@ class ServerUI:
         logger.status_label = self.status_label
     
     def center_window(self):
-        """窗口居中"""
         self.root.update_idletasks()
         w = self.root.winfo_width()
         h = self.root.winfo_height()
@@ -1170,14 +1258,12 @@ class ServerUI:
         self.root.geometry(f"{w}x{h}+{x}+{y}")
     
     def _toggle_port_input(self):
-        """切换端口输入框状态"""
         if self.port_enabled_var.get():
             self.port_entry.config(state=tk.NORMAL)
         else:
             self.port_entry.config(state=tk.DISABLED)
     
     def _on_port_changed(self):
-        """端口设置变更时保存配置"""
         self._toggle_port_input()
         app_state.config.fixed_port_enabled = self.port_enabled_var.get()
         try:
@@ -1188,15 +1274,14 @@ class ServerUI:
             pass
     
     def browse_directory(self):
-        """浏览选择目录"""
         dir_path = filedialog.askdirectory(initialdir=app_state.config.save_directory)
         if dir_path:
             app_state.config.save_directory = dir_path
             self.dir_label.config(text=self._truncate_path(dir_path))
+            self.settings_dir_label.config(text=dir_path)
             logger.append(f"工作目录已更改为: {dir_path}", "INFO")
     
     def copy_url(self):
-        """复制URL到剪贴板"""
         if not self.url:
             return
         self.root.clipboard_clear()
@@ -1207,7 +1292,6 @@ class ServerUI:
         logger.append("地址已复制到剪贴板", "INFO")
     
     def start_server(self):
-        """启动服务"""
         if self.server_running:
             return
         
@@ -1229,7 +1313,6 @@ class ServerUI:
         self.url_label.config(text=self.url, fg="#000")
         self.dir_label.config(text=self._truncate_path(app_state.config.save_directory))
         
-        # 仅在用户勾选固定端口时，更新文本框显示实际端口
         if self.port_enabled_var.get():
             self.port_entry.config(state=tk.NORMAL)
             self.port_entry.delete(0, tk.END)
@@ -1249,7 +1332,6 @@ class ServerUI:
         self._show_qr_code(self.url)
     
     def _run_server(self, port):
-        """在后台线程运行服务"""
         try:
             uvicorn.run(
                 app,
@@ -1263,14 +1345,12 @@ class ServerUI:
             self.root.after(0, self._on_server_error)
     
     def _on_server_error(self):
-        """服务出错时的UI更新"""
         self.server_running = False
         self.start_button.config(state=tk.NORMAL)
         self.stop_button.config(state=tk.DISABLED)
         self.status_text.config(text="已停止", fg="red")
     
     def stop_server(self):
-        """停止服务"""
         if not self.server_running:
             return
         
@@ -1294,27 +1374,425 @@ class ServerUI:
         logger.append("服务已停止", "INFO")
     
     def _show_qr_code(self, url):
-        """显示二维码"""
         try:
             qr_img = get_qr_image(url)
-            
-            # 缩放到合适大小
             qr_img = qr_img.resize((120, 120))
             
-            # 转换为 tkinter 可用的格式
             from PIL import ImageTk
             qr_tk = ImageTk.PhotoImage(qr_img)
             
             self.qr_label.config(image=qr_tk, text="")
             self.qr_label.place(relx=0.5, rely=0.5, anchor="center")
-            self.qr_label.image = qr_tk  # 保持引用
+            self.qr_label.image = qr_tk
             
             logger.append("二维码已生成", "SUCCESS")
         except Exception as e:
             logger.append(f"生成二维码失败: {e}", "ERROR")
     
+    def _on_auto_update_toggle(self):
+        app_state.config.auto_update_enabled = self.auto_update_var.get()
+    
+    def _should_check_update(self):
+        last_check = app_state.config.update_last_check
+        if not last_check:
+            return True
+        try:
+            last_date = datetime.strptime(last_check, "%Y-%m-%d").date()
+            return (datetime.now().date() - last_date).days >= 7
+        except Exception:
+            return True
+    
+    def _mark_update_checked(self):
+        today_str = datetime.now().date().strftime("%Y-%m-%d")
+        app_state.config.update_last_check = today_str
+        self.update_last_check_label.config(text=f"上次检查: {today_str}")
+    
+    def _start_update_check(self):
+        if app_state.config.auto_update_enabled and self._should_check_update():
+            threading.Thread(target=self._check_update_thread, daemon=True).start()
+    
+    def _check_update_async(self):
+        threading.Thread(target=self._check_update_thread, args=(True,), daemon=True).start()
+    
+    def _fetch_latest_release(self):
+        try:
+            resp = requests.get(GITEE_RELEASE_API, timeout=15)
+            if resp.status_code == 404:
+                return None
+            resp.raise_for_status()
+            return resp.json()
+        except Exception:
+            return None
+    
+    def _find_update_asset(self, data):
+        assets = data.get("assets", [])
+        for asset in assets:
+            asset_name = asset.get("name", "").lower()
+            if asset_name.endswith(".exe"):
+                return asset, "exe"
+        for asset in assets:
+            asset_name = asset.get("name", "").lower()
+            if asset_name.endswith(".zip") and "source" not in asset_name:
+                return asset, "zip"
+        return None, None
+
+    def _extract_exe_from_zip(self, zip_path, dest_dir):
+        try:
+            with zipfile.ZipFile(zip_path, 'r') as zf:
+                exe_names = [n for n in zf.namelist() if n.lower().endswith('.exe')]
+                if not exe_names:
+                    return None
+                exe_name = exe_names[0]
+                base_name = os.path.basename(exe_name)
+                temp_name = "__update_new__" + base_name
+                dest_path = os.path.join(dest_dir, temp_name)
+                with zf.open(exe_name) as src, open(dest_path, 'wb') as dst:
+                    shutil.copyfileobj(src, dst)
+                return dest_path
+        except Exception:
+            return None
+    
+    def _check_update_thread(self, manual=False):
+        try:
+            data = self._fetch_latest_release()
+            if data is None:
+                if manual:
+                    self.root.after(0, lambda: messagebox.showinfo("检查更新", "获取版本信息失败，请检查网络连接"))
+                return
+            
+            if manual:
+                self._mark_update_checked()
+            
+            exe_asset, asset_type = self._find_update_asset(data)
+            if exe_asset is None:
+                if manual:
+                    self.root.after(0, lambda: messagebox.showinfo("检查更新", "未找到发布的可执行文件"))
+                return
+            
+            remote_date = _extract_date_from_filename(exe_asset.get("name", ""))
+            local_date = self.current_version_date
+            
+            if remote_date is not None and remote_date > local_date:
+                self.update_available = True
+                self.latest_release_data = data
+                remote_date_str = remote_date.strftime("%Y%m%d")
+                local_date_str = local_date.strftime("%Y%m%d")
+                self.root.after(0, lambda: self._prompt_update(data, exe_asset, asset_type, local_date_str, remote_date_str))
+            elif manual:
+                local_date_str = local_date.strftime("%Y%m%d")
+                remote_date_str = remote_date.strftime("%Y%m%d") if remote_date else "未知"
+                self.root.after(0, lambda: messagebox.showinfo(
+                    "检查更新",
+                    f"当前已是最新版本！\n\n当前版本: {local_date_str}\n最新版本: {remote_date_str}"
+                ))
+        except requests.exceptions.ConnectionError:
+            self.root.after(0, lambda: messagebox.showwarning("检查更新", "无法连接到服务器，请检查网络连接"))
+        except requests.exceptions.Timeout:
+            self.root.after(0, lambda: messagebox.showwarning("检查更新", "请求超时，请稍后重试"))
+        except Exception as e:
+            self.root.after(0, lambda: messagebox.showerror("检查更新失败", f"检查更新时出错:\n{e}"))
+    
+    def _prompt_update(self, data, exe_asset, asset_type, local_date_str, remote_date_str):
+        body = data.get("body", "").strip()
+        created_at = data.get("created_at", "")[:10]
+        exe_filename = exe_asset.get("name", "")
+        message = "发现新版本！\n\n"
+        message += f"当前版本: {local_date_str}\n"
+        message += f"最新版本: {remote_date_str}\n"
+        if exe_filename:
+            message += f"发布文件: {exe_filename}\n"
+        if created_at:
+            message += f"发布日期: {created_at}\n"
+        message += "\n"
+        if body:
+            clean_body = body.replace("\r\n", "\n").replace("\r", "\n")
+            if len(clean_body) > 500:
+                clean_body = clean_body[:500] + "..."
+            message += f"更新内容:\n{clean_body}\n\n"
+        message += "是否立即下载更新？"
+        result = messagebox.askyesno("发现新版本", message, icon="info")
+        if result:
+            self._do_update(exe_asset, asset_type)
+    
+    def _do_update(self, exe_asset, asset_type="exe"):
+        try:
+            download_url = exe_asset.get("browser_download_url", "")
+            file_name = exe_asset.get("name", f"{APP_NAME}.exe")
+            if not download_url:
+                messagebox.showerror("下载失败", "获取下载链接失败")
+                return
+            remote_date = _extract_date_from_filename(file_name)
+            remote_label = remote_date.strftime("%Y-%m-%d") if remote_date else file_name
+            self._download_and_replace(download_url, file_name, remote_label, asset_type)
+        except Exception as e:
+            messagebox.showerror("更新失败", f"更新过程中出错:\n{e}")
+    
+    def _download_and_replace(self, download_url, file_name, remote_label, asset_type="exe"):
+        current_exe = self._get_current_executable_path()
+        if current_exe:
+            exe_dir = os.path.dirname(os.path.abspath(current_exe))
+            base_name = os.path.basename(current_exe)
+            if asset_type == "zip":
+                download_path = os.path.join(exe_dir, "__update_new__.zip")
+            else:
+                download_path = os.path.join(exe_dir, "__update_new__" + base_name)
+        else:
+            download_path = os.path.join(tempfile.gettempdir(), file_name)
+        
+        download_window = tk.Toplevel(self.root)
+        download_window.title("正在下载更新")
+        download_window.geometry("380x120")
+        download_window.resizable(False, False)
+        download_window.transient(self.root)
+        download_window.grab_set()
+        download_window.update_idletasks()
+        x = self.root.winfo_x() + (self.root.winfo_width() // 2) - 190
+        y = self.root.winfo_y() + (self.root.winfo_height() // 2) - 60
+        download_window.geometry(f"380x120+{x}+{y}")
+        
+        tk.Label(download_window, text=f"正在下载 {remote_label} ...", font=("", 10)).pack(pady=(12, 4))
+        progress_var = tk.DoubleVar(value=0)
+        progress_bar = ttk.Progressbar(download_window, variable=progress_var, maximum=100, length=340)
+        progress_bar.pack(pady=4)
+        status_label = tk.Label(download_window, text="准备中...", fg="gray")
+        status_label.pack()
+        download_cancelled = threading.Event()
+        
+        def download_worker():
+            try:
+                self._download_file_with_progress(
+                    download_url, download_path, progress_var, status_label, download_cancelled
+                )
+                if download_cancelled.is_set():
+                    try:
+                        os.remove(download_path)
+                    except Exception:
+                        pass
+                    return
+
+                final_exe_path = download_path
+                if asset_type == "zip" and current_exe:
+                    self.root.after(0, lambda: status_label.config(text="正在解压..."))
+                    extracted = self._extract_exe_from_zip(download_path, exe_dir)
+                    try:
+                        os.remove(download_path)
+                    except Exception:
+                        pass
+                    if extracted is None:
+                        self.root.after(0, lambda: download_window.destroy())
+                        self.root.after(0, lambda: messagebox.showerror("更新失败", "压缩包中未找到可执行文件"))
+                        return
+                    final_exe_path = extracted
+
+                self.root.after(0, lambda: download_window.destroy())
+                if current_exe:
+                    self._schedule_replace(current_exe, final_exe_path)
+                else:
+                    msg = "下载完成！(脚本模式)\n\n"
+                    msg += f"新文件已下载到:\n{final_exe_path}\n\n"
+                    msg += f"请手动替换 {APP_NAME}.exe"
+                    self.root.after(0, lambda: messagebox.showinfo("下载完成", msg))
+            except requests.exceptions.ConnectionError:
+                self.root.after(0, lambda: messagebox.showerror("下载失败", "无法连接到服务器，请检查网络连接"))
+                self.root.after(0, lambda: download_window.destroy())
+            except Exception as e:
+                error_msg = str(e)
+                self.root.after(0, lambda: messagebox.showerror("下载失败", f"下载过程中出错:\n{error_msg}"))
+                self.root.after(0, lambda: download_window.destroy())
+        
+        threading.Thread(target=download_worker, daemon=True).start()
+    
+    def _download_file_with_progress(self, url, dest_path, progress_var, status_label, cancel_event):
+        downloaded = 0
+        mode = "wb"
+        total_size = 0
+
+        initial_resp = requests.get(url, stream=True, timeout=30)
+        initial_resp.raise_for_status()
+        total_size = int(initial_resp.headers.get("content-length", 0))
+        accept_ranges = initial_resp.headers.get("accept-ranges") == "bytes"
+
+        if os.path.exists(dest_path) and accept_ranges:
+            try:
+                with open(dest_path, "rb") as f:
+                    downloaded = f.seek(0, 2)
+            except Exception:
+                downloaded = 0
+
+        if downloaded > 0 and accept_ranges:
+            initial_resp.close()
+            resp = requests.get(
+                url, stream=True, timeout=30,
+                headers={"Range": f"bytes={downloaded}-"}
+            )
+            try:
+                resp.raise_for_status()
+                if resp.status_code == 206:
+                    mode = "ab"
+                else:
+                    downloaded = 0
+                    mode = "wb"
+            except Exception:
+                resp.close()
+                resp = initial_resp = requests.get(url, stream=True, timeout=30)
+                resp.raise_for_status()
+                downloaded = 0
+                mode = "wb"
+        else:
+            resp = initial_resp
+            downloaded = 0
+            mode = "wb"
+
+        try:
+            self.root.after(0, lambda: status_label.config(
+                text=f"下载中... {self._format_size(0)}/{self._format_size(total_size)}"
+            ))
+
+            chunk_size = 8192
+            last_progress = -1
+            with open(dest_path, mode) as f:
+                for chunk in resp.iter_content(chunk_size=chunk_size):
+                    if cancel_event.is_set():
+                        return
+                    if chunk:
+                        f.write(chunk)
+                        downloaded += len(chunk)
+                        if total_size > 0:
+                            pct = int(downloaded * 100 / total_size)
+                            if pct != last_progress:
+                                last_progress = pct
+                                self.root.after(0, lambda p=pct, d=downloaded, t=total_size: (
+                                    progress_var.set(p),
+                                    status_label.config(text=f"下载中... {self._format_size(d)}/{self._format_size(t)} ({p}%)")
+                                ))
+
+            self.root.after(0, lambda: progress_var.set(100))
+            self.root.after(0, lambda: status_label.config(text="下载完成!"))
+        finally:
+            resp.close()
+    
+    def _schedule_replace(self, current_exe, new_exe):
+        result = messagebox.askyesno(
+            "更新准备就绪",
+            f"新版本已下载完成！\n\n"
+            f"当前程序位置:\n{current_exe}\n\n"
+            f"是否立即更新并重启程序？\n\n"
+            f"(程序将自动关闭、替换并重新启动)"
+        )
+        if not result:
+            return
+        bat_path = None
+        try:
+            bat_path = self._create_replace_script(current_exe, new_exe)
+            subprocess.Popen(
+                f'"{bat_path}"',
+                shell=True,
+                cwd=os.path.dirname(bat_path),
+                env=self._clean_pyi_env()
+            )
+            self.root.after(300, self._force_exit)
+        except Exception as e:
+            try:
+                if bat_path:
+                    os.startfile(bat_path)
+                    self.root.after(300, self._force_exit)
+                else:
+                    raise
+            except Exception:
+                messagebox.showerror(
+                    "更新失败",
+                    f"无法启动更新脚本:\n{e}\n\n"
+                    f"请手动将以下文件复制到程序目录:\n{new_exe}"
+                )
+    
+    @staticmethod
+    def _format_size(size_bytes):
+        if size_bytes == 0:
+            return "0 B"
+        units = ["B", "KB", "MB", "GB"]
+        i = 0
+        while size_bytes >= 1024 and i < len(units) - 1:
+            size_bytes /= 1024.0
+            i += 1
+        return f"{size_bytes:.1f} {units[i]}"
+    
+    def _get_current_executable_path(self):
+        if getattr(sys, 'frozen', False):
+            return sys.executable
+        return None
+    
+    @staticmethod
+    def _clean_pyi_env():
+        env = {}
+        for key, value in os.environ.items():
+            upper = key.upper()
+            if upper.startswith("_PYI_") or upper == "_MEIPASS2":
+                continue
+            env[key] = value
+        return env
+    
+    @staticmethod
+    def _force_exit():
+        try:
+            os._exit(0)
+        except Exception:
+            pass
+    
+    @staticmethod
+    def _bat_escape(value):
+        special = ['&', '|', '>', '<', '(', ')', '%', '^']
+        result = value
+        for ch in special:
+            result = result.replace(ch, '^' + ch)
+        return result
+    
+    def _create_replace_script(self, current_exe, new_exe):
+        current_pid = os.getpid()
+        dir_path = os.path.dirname(os.path.abspath(current_exe))
+        old_name = os.path.basename(current_exe)
+        temp_old_name = "__update_old__" + old_name
+        bat_path = os.path.join(dir_path, f"__update_script__{APP_NAME}.bat")
+        script_lines = [
+            '@echo off',
+            'chcp 65001 >nul',
+            'echo 正在更新 ' + self._bat_escape(APP_NAME) + ' ...',
+            'echo.',
+            '',
+            'set "PID=' + str(current_pid) + '"',
+            'set "DIR=' + self._bat_escape(dir_path) + '"',
+            'set "OLD_NAME=' + self._bat_escape(old_name) + '"',
+            'set "TEMP_OLD=' + self._bat_escape(temp_old_name) + '"',
+            'set "NEW=' + self._bat_escape(new_exe) + '"',
+            '',
+            'echo 等待当前程序关闭 (PID: %PID%) ...',
+            ':wait_pid',
+            'tasklist /fi "pid eq %PID%" 2>nul | find "%PID%" >nul',
+            'if %errorlevel%==0 (',
+            '    timeout /t 1 /nobreak >nul',
+            '    goto wait_pid',
+            ')',
+            '',
+            'timeout /t 2 /nobreak >nul',
+            '',
+            'cd /d "%DIR%"',
+            '',
+            'echo 正在替换文件...',
+            'if exist "%TEMP_OLD%" del /f /q "%TEMP_OLD%"',
+            'if exist "%OLD_NAME%" ren "%OLD_NAME%" "%TEMP_OLD%"',
+            'ren "%NEW%" "%OLD_NAME%"',
+            'del /f /q "%TEMP_OLD%"',
+            '',
+            'echo 正在重新启动...',
+            'start "" "%OLD_NAME%"',
+            '',
+            'del /f /q "%~f0"',
+            'exit',
+        ]
+        with open(bat_path, "w", encoding="utf-8") as f:
+            f.write("\n".join(script_lines))
+        return bat_path
+    
     def on_close(self):
-        """关闭窗口"""
         if self.server_running:
             if messagebox.askokcancel("确认", "服务正在运行，确定要退出吗？"):
                 self.stop_server()
