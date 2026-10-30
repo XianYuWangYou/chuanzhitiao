@@ -148,7 +148,7 @@ class ConfigManager:
             "view_mode": "large"
         }
 
-    _VALID_VIEW_MODES = ("large", "medium", "small", "list", "details")
+    _VALID_VIEW_MODES = ("large", "medium", "small", "details")
     
     def save(self):
         """保存配置"""
@@ -654,41 +654,6 @@ MAIN_HTML = """
         .file-list a:hover {
             text-decoration: underline;
         }
-        /* 列表视图 */
-        .file-area.view-list .file-list li {
-            padding: 10px 12px;
-            margin: 4px 0;
-            background: #f8f9fa;
-            border-radius: 6px;
-            display: flex;
-            align-items: center;
-            gap: 10px;
-            transition: background 0.2s;
-        }
-        .file-area.view-list .file-list li:hover {
-            background: #eef2ff;
-        }
-        .file-area.view-list .file-icon {
-            font-size: 20px;
-            width: 28px;
-            text-align: center;
-            flex-shrink: 0;
-        }
-        .file-area.view-list .file-name {
-            flex: 1;
-            overflow: hidden;
-            text-overflow: ellipsis;
-            white-space: nowrap;
-            cursor: pointer;
-        }
-        .file-area.view-list .file-name:hover {
-            color: #667eea;
-        }
-        .file-area.view-list .file-meta {
-            color: #999;
-            font-size: 12px;
-            flex-shrink: 0;
-        }
         /* 大图标视图 */
         .file-area.view-large .file-list {
             display: grid;
@@ -895,7 +860,7 @@ MAIN_HTML = """
             background: #f8f9fa;
             border-radius: 6px;
             display: grid;
-            grid-template-columns: 32px 1fr 100px 150px 80px;
+            grid-template-columns: 48px 1fr 100px 150px 80px;
             align-items: center;
             gap: 12px;
             transition: background 0.2s;
@@ -903,9 +868,23 @@ MAIN_HTML = """
         .file-area.view-details .file-list li:hover {
             background: #eef2ff;
         }
-        .file-area.view-details .file-icon {
-            font-size: 20px;
-            text-align: center;
+        .file-area.view-details .file-thumb {
+            width: 40px;
+            height: 40px;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            border-radius: 4px;
+            overflow: hidden;
+            background: white;
+        }
+        .file-area.view-details .file-thumb img {
+            width: 100%;
+            height: 100%;
+            object-fit: cover;
+        }
+        .file-area.view-details .file-thumb .emoji-icon {
+            font-size: 24px;
         }
         .file-area.view-details .file-name {
             overflow: hidden;
@@ -932,7 +911,7 @@ MAIN_HTML = """
         }
         .file-list-header {
             display: grid;
-            grid-template-columns: 32px 1fr 100px 150px 80px;
+            grid-template-columns: 48px 1fr 100px 150px 80px;
             gap: 12px;
             padding: 8px 12px;
             font-size: 12px;
@@ -945,19 +924,6 @@ MAIN_HTML = """
             display: flex;
             gap: 10px;
             align-items: center;
-        }
-        .preview-btn {
-            color: #28a745;
-            text-decoration: none;
-            font-weight: 500;
-            cursor: pointer;
-            background: none;
-            border: none;
-            padding: 0;
-            font-size: inherit;
-        }
-        .preview-btn:hover {
-            text-decoration: underline;
         }
         .alert {
             padding: 15px;
@@ -995,24 +961,6 @@ MAIN_HTML = """
         .stat-card p {
             color: #6c757d;
             font-size: 14px;
-        }
-        .file-actions {
-            display: flex;
-            gap: 10px;
-            align-items: center;
-        }
-        .preview-btn {
-            color: #28a745;
-            text-decoration: none;
-            font-weight: 500;
-            cursor: pointer;
-            background: none;
-            border: none;
-            padding: 0;
-            font-size: inherit;
-        }
-        .preview-btn:hover {
-            text-decoration: underline;
         }
         .preview-modal {
             display: none;
@@ -1059,7 +1007,7 @@ MAIN_HTML = """
         .preview-content {
             width: 90%;
             max-width: 1000px;
-            max-height: 80vh;
+            max-height: 85vh;
             background: white;
             border-radius: 8px;
             overflow: auto;
@@ -1070,19 +1018,26 @@ MAIN_HTML = """
         }
         .preview-content img {
             max-width: 100%;
-            max-height: 78vh;
+            max-height: 82vh;
             object-fit: contain;
         }
-        .preview-content iframe,
-        .preview-content video,
+        .preview-content iframe {
+            width: 100%;
+            height: 82vh;
+            border: none;
+        }
+        .preview-content video {
+            width: 100%;
+            max-height: 82vh;
+            border: none;
+        }
         .preview-content audio {
             width: 100%;
-            max-height: 78vh;
             border: none;
         }
         .preview-content pre {
             width: 100%;
-            max-height: 78vh;
+            max-height: 82vh;
             margin: 0;
             padding: 16px;
             white-space: pre-wrap;
@@ -1150,7 +1105,6 @@ MAIN_HTML = """
                 <button class="view-btn active" data-view="large" onclick="switchView('large')">🖼️ 大图标</button>
                 <button class="view-btn" data-view="medium" onclick="switchView('medium')">🗔 中图标</button>
                 <button class="view-btn" data-view="small" onclick="switchView('small')">⊞ 小图标</button>
-                <button class="view-btn" data-view="list" onclick="switchView('list')">☰ 列表</button>
                 <button class="view-btn" data-view="details" onclick="switchView('details')">☷ 详细信息</button>
             </div>
 
@@ -1367,31 +1321,16 @@ MAIN_HTML = """
                     const date = formatDate(file.mtime);
                     const safeName = file.name.replace(/'/g, "\\'");
                     const previewUrl = file.preview_link || `/preview/${encodeURIComponent(file.name)}`;
+                    const thumbUrl = file.thumbnail_link || previewUrl;
+                    const thumb = file.is_image
+                        ? `<img src="${thumbUrl}" alt="${file.name}" loading="lazy" onerror="this.parentNode.innerHTML='<span class=\\'emoji-icon\\'>${getFileIcon(file.name)}</span>'">`
+                        : `<span class="emoji-icon">${getFileIcon(file.name)}</span>`;
                     return `<li>
-                        <span class="file-icon">${getFileIcon(file.name)}</span>
+                        <div class="file-thumb" onclick="previewFile('${safeName}', '${previewUrl}')" title="${file.name}">${thumb}</div>
                         <span class="file-name" onclick="previewFile('${safeName}', '${previewUrl}')" title="${file.name}">${file.name}</span>
                         <span class="file-size">${size}</span>
                         <span class="file-date">${date}</span>
                         <span class="file-actions">
-                            <button class="preview-btn" onclick="previewFile('${safeName}', '${previewUrl}')">预览</button>
-                            <a href="${file.download_link}" download="${file.name}">下载</a>
-                        </span>
-                    </li>`;
-                }).join('');
-                return;
-            }
-
-            if (currentView === 'list') {
-                fileList.innerHTML = cachedFiles.map(file => {
-                    const size = formatFileSize(file.size);
-                    const safeName = file.name.replace(/'/g, "\\'");
-                    const previewUrl = file.preview_link || `/preview/${encodeURIComponent(file.name)}`;
-                    return `<li>
-                        <span class="file-icon">${getFileIcon(file.name)}</span>
-                        <span class="file-name" onclick="previewFile('${safeName}', '${previewUrl}')" title="${file.name}">${file.name}</span>
-                        <span class="file-meta">${size}</span>
-                        <span class="file-actions">
-                            <button class="preview-btn" onclick="previewFile('${safeName}', '${previewUrl}')">预览</button>
                             <a href="${file.download_link}" download="${file.name}">下载</a>
                         </span>
                     </li>`;
