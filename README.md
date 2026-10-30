@@ -2,16 +2,15 @@
 
 电脑启动服务，手机扫描二维码即可在同一局域网内快速上传/下载文件。
 
-![预览](pic/screen1.PNG)
+![预览](pic/pic1.PNG)
+![预览](pic/pic2.PNG)
 
 ## 使用
 
 **源码运行：**
 ```bash
 pip install -r requirements.txt
-python main.py                     # 默认
-python main.py --dir "E:\下载"     # 指定保存目录
-python main.py --port 9000         # 指定端口
+python filetransfer.py
 ```
 
 **打包运行：** 下载 [Releases](https://gitee.com/xianyuwangyou/file-transfer/releases) 中的可执行文件。
