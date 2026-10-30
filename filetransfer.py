@@ -9,6 +9,8 @@ import zipfile
 import asyncio
 import time
 import json
+import io
+import mimetypes
 import argparse
 import threading
 import subprocess
@@ -25,9 +27,10 @@ from tkinter import ttk, filedialog, messagebox
 import requests
 import uvicorn
 from fastapi import FastAPI, UploadFile, File, HTTPException, Request, BackgroundTasks
-from fastapi.responses import HTMLResponse, FileResponse
+from fastapi.responses import HTMLResponse, FileResponse, Response
 import aiofiles
 import qrcode
+from PIL import Image
 
 MAX_FILE_SIZE_MB_DEFAULT = 500
 MAX_FILE_SIZE_MB_LIMIT = 10240
@@ -141,8 +144,11 @@ class ConfigManager:
             "fixed_port": 8000,
             "auto_update_enabled": True,
             "update_last_check": "",
-            "max_file_size_mb": MAX_FILE_SIZE_MB_DEFAULT
+            "max_file_size_mb": MAX_FILE_SIZE_MB_DEFAULT,
+            "view_mode": "large"
         }
+
+    _VALID_VIEW_MODES = ("large", "medium", "small", "list", "details")
     
     def save(self):
         """保存配置"""
@@ -220,6 +226,17 @@ class ConfigManager:
             return
         if 1 <= value <= MAX_FILE_SIZE_MB_LIMIT:
             self.config["max_file_size_mb"] = value
+            self.save()
+    
+    @property
+    def view_mode(self) -> str:
+        mode = self.config.get("view_mode", "large")
+        return mode if mode in self._VALID_VIEW_MODES else "large"
+    
+    @view_mode.setter
+    def view_mode(self, value: str):
+        if value in self._VALID_VIEW_MODES:
+            self.config["view_mode"] = value
             self.save()
 
 # ============================================================
@@ -580,18 +597,54 @@ MAIN_HTML = """
             color: white;
             font-weight: bold;
         }
-        .file-list {
-            list-style: none;
-            margin: 20px 0;
-        }
-        .file-list li {
-            padding: 12px;
-            margin: 8px 0;
+        .view-switcher {
+            display: flex;
+            align-items: center;
+            gap: 6px;
+            margin: 16px 0;
+            padding: 8px 12px;
             background: #f8f9fa;
             border-radius: 8px;
+            flex-wrap: wrap;
+        }
+        .view-switcher-label {
+            font-size: 13px;
+            color: #6c757d;
+            margin-right: 4px;
+        }
+        .view-btn {
+            padding: 6px 12px;
+            border: 1px solid #dee2e6;
+            background: white;
+            border-radius: 6px;
+            cursor: pointer;
+            font-size: 13px;
+            color: #495057;
+            transition: all 0.2s;
             display: flex;
-            justify-content: space-between;
             align-items: center;
+            gap: 4px;
+        }
+        .view-btn:hover {
+            background: #e9ecef;
+        }
+        .view-btn.active {
+            background: #667eea;
+            color: white;
+            border-color: #667eea;
+        }
+        .file-area {
+            min-height: 200px;
+        }
+        .file-empty {
+            text-align: center;
+            color: #999;
+            padding: 40px 20px;
+        }
+        .file-list {
+            list-style: none;
+            margin: 0;
+            padding: 0;
         }
         .file-list a {
             color: #667eea;
@@ -599,6 +652,311 @@ MAIN_HTML = """
             font-weight: 500;
         }
         .file-list a:hover {
+            text-decoration: underline;
+        }
+        /* 列表视图 */
+        .file-area.view-list .file-list li {
+            padding: 10px 12px;
+            margin: 4px 0;
+            background: #f8f9fa;
+            border-radius: 6px;
+            display: flex;
+            align-items: center;
+            gap: 10px;
+            transition: background 0.2s;
+        }
+        .file-area.view-list .file-list li:hover {
+            background: #eef2ff;
+        }
+        .file-area.view-list .file-icon {
+            font-size: 20px;
+            width: 28px;
+            text-align: center;
+            flex-shrink: 0;
+        }
+        .file-area.view-list .file-name {
+            flex: 1;
+            overflow: hidden;
+            text-overflow: ellipsis;
+            white-space: nowrap;
+            cursor: pointer;
+        }
+        .file-area.view-list .file-name:hover {
+            color: #667eea;
+        }
+        .file-area.view-list .file-meta {
+            color: #999;
+            font-size: 12px;
+            flex-shrink: 0;
+        }
+        /* 大图标视图 */
+        .file-area.view-large .file-list {
+            display: grid;
+            grid-template-columns: repeat(auto-fill, minmax(130px, 1fr));
+            gap: 12px;
+        }
+        .file-area.view-large .file-list li {
+            display: flex;
+            flex-direction: column;
+            align-items: center;
+            padding: 12px 8px;
+            background: #f8f9fa;
+            border-radius: 10px;
+            cursor: pointer;
+            transition: all 0.2s;
+            text-align: center;
+        }
+        .file-area.view-large .file-list li:hover {
+            background: #eef2ff;
+            transform: translateY(-2px);
+        }
+        .file-area.view-large .file-thumb {
+            width: 96px;
+            height: 96px;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            margin-bottom: 8px;
+            border-radius: 8px;
+            overflow: hidden;
+            background: white;
+        }
+        .file-area.view-large .file-thumb img {
+            width: 100%;
+            height: 100%;
+            object-fit: cover;
+        }
+        .file-area.view-large .file-thumb .emoji-icon {
+            font-size: 56px;
+        }
+        .file-area.view-large .file-name {
+            font-size: 13px;
+            width: 100%;
+            overflow: hidden;
+            text-overflow: ellipsis;
+            display: -webkit-box;
+            -webkit-line-clamp: 2;
+            -webkit-box-orient: vertical;
+            word-break: break-all;
+            line-height: 1.3;
+        }
+        .file-area.view-large .file-meta {
+            font-size: 11px;
+            color: #999;
+            margin-top: 4px;
+        }
+        .file-area.view-large .file-actions {
+            margin-top: 6px;
+        }
+        .file-area.view-large .icon-download {
+            font-size: 12px;
+            padding: 3px 10px;
+            background: #667eea;
+            color: white;
+            border-radius: 4px;
+            text-decoration: none;
+            display: inline-block;
+        }
+        .file-area.view-large .icon-download:hover {
+            background: #764ba2;
+        }
+        /* 中图标视图 */
+        .file-area.view-medium .file-list {
+            display: grid;
+            grid-template-columns: repeat(auto-fill, minmax(100px, 1fr));
+            gap: 10px;
+        }
+        .file-area.view-medium .file-list li {
+            display: flex;
+            flex-direction: column;
+            align-items: center;
+            padding: 10px 6px;
+            background: #f8f9fa;
+            border-radius: 8px;
+            cursor: pointer;
+            transition: all 0.2s;
+            text-align: center;
+        }
+        .file-area.view-medium .file-list li:hover {
+            background: #eef2ff;
+            transform: translateY(-2px);
+        }
+        .file-area.view-medium .file-thumb {
+            width: 64px;
+            height: 64px;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            margin-bottom: 6px;
+            border-radius: 6px;
+            overflow: hidden;
+            background: white;
+        }
+        .file-area.view-medium .file-thumb img {
+            width: 100%;
+            height: 100%;
+            object-fit: cover;
+        }
+        .file-area.view-medium .file-thumb .emoji-icon {
+            font-size: 40px;
+        }
+        .file-area.view-medium .file-name {
+            font-size: 12px;
+            width: 100%;
+            overflow: hidden;
+            text-overflow: ellipsis;
+            display: -webkit-box;
+            -webkit-line-clamp: 2;
+            -webkit-box-orient: vertical;
+            word-break: break-all;
+            line-height: 1.3;
+        }
+        .file-area.view-medium .file-actions {
+            margin-top: 4px;
+        }
+        .file-area.view-medium .icon-download {
+            font-size: 11px;
+            padding: 2px 8px;
+            background: #667eea;
+            color: white;
+            border-radius: 4px;
+            text-decoration: none;
+            display: inline-block;
+        }
+        .file-area.view-medium .icon-download:hover {
+            background: #764ba2;
+        }
+        /* 小图标视图 */
+        .file-area.view-small .file-list {
+            display: grid;
+            grid-template-columns: repeat(auto-fill, minmax(80px, 1fr));
+            gap: 6px;
+        }
+        .file-area.view-small .file-list li {
+            display: flex;
+            flex-direction: column;
+            align-items: center;
+            padding: 6px 4px;
+            background: #f8f9fa;
+            border-radius: 6px;
+            cursor: pointer;
+            transition: background 0.2s;
+            text-align: center;
+        }
+        .file-area.view-small .file-list li:hover {
+            background: #eef2ff;
+        }
+        .file-area.view-small .file-thumb {
+            width: 40px;
+            height: 40px;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            margin-bottom: 4px;
+            border-radius: 4px;
+            overflow: hidden;
+            background: white;
+        }
+        .file-area.view-small .file-thumb img {
+            width: 100%;
+            height: 100%;
+            object-fit: cover;
+        }
+        .file-area.view-small .file-thumb .emoji-icon {
+            font-size: 24px;
+        }
+        .file-area.view-small .file-name {
+            font-size: 11px;
+            width: 100%;
+            overflow: hidden;
+            text-overflow: ellipsis;
+            white-space: nowrap;
+        }
+        .file-area.view-small .file-actions {
+            margin-top: 2px;
+        }
+        .file-area.view-small .icon-download {
+            font-size: 14px;
+            padding: 1px 4px;
+            background: #667eea;
+            color: white;
+            border-radius: 4px;
+            text-decoration: none;
+            display: inline-block;
+            line-height: 1;
+        }
+        .file-area.view-small .icon-download:hover {
+            background: #764ba2;
+        }
+        /* 详细信息视图 */
+        .file-area.view-details .file-list li {
+            padding: 10px 12px;
+            margin: 4px 0;
+            background: #f8f9fa;
+            border-radius: 6px;
+            display: grid;
+            grid-template-columns: 32px 1fr 100px 150px 80px;
+            align-items: center;
+            gap: 12px;
+            transition: background 0.2s;
+        }
+        .file-area.view-details .file-list li:hover {
+            background: #eef2ff;
+        }
+        .file-area.view-details .file-icon {
+            font-size: 20px;
+            text-align: center;
+        }
+        .file-area.view-details .file-name {
+            overflow: hidden;
+            text-overflow: ellipsis;
+            white-space: nowrap;
+            cursor: pointer;
+        }
+        .file-area.view-details .file-name:hover {
+            color: #667eea;
+        }
+        .file-area.view-details .file-size {
+            color: #6c757d;
+            font-size: 13px;
+            text-align: right;
+        }
+        .file-area.view-details .file-date {
+            color: #6c757d;
+            font-size: 13px;
+        }
+        .file-area.view-details .file-actions {
+            display: flex;
+            gap: 8px;
+            justify-content: flex-end;
+        }
+        .file-list-header {
+            display: grid;
+            grid-template-columns: 32px 1fr 100px 150px 80px;
+            gap: 12px;
+            padding: 8px 12px;
+            font-size: 12px;
+            font-weight: 600;
+            color: #6c757d;
+            border-bottom: 2px solid #e9ecef;
+            margin-bottom: 6px;
+        }
+        .file-actions {
+            display: flex;
+            gap: 10px;
+            align-items: center;
+        }
+        .preview-btn {
+            color: #28a745;
+            text-decoration: none;
+            font-weight: 500;
+            cursor: pointer;
+            background: none;
+            border: none;
+            padding: 0;
+            font-size: inherit;
+        }
+        .preview-btn:hover {
             text-decoration: underline;
         }
         .alert {
@@ -638,6 +996,119 @@ MAIN_HTML = """
             color: #6c757d;
             font-size: 14px;
         }
+        .file-actions {
+            display: flex;
+            gap: 10px;
+            align-items: center;
+        }
+        .preview-btn {
+            color: #28a745;
+            text-decoration: none;
+            font-weight: 500;
+            cursor: pointer;
+            background: none;
+            border: none;
+            padding: 0;
+            font-size: inherit;
+        }
+        .preview-btn:hover {
+            text-decoration: underline;
+        }
+        .preview-modal {
+            display: none;
+            position: fixed;
+            top: 0;
+            left: 0;
+            width: 100%;
+            height: 100%;
+            background: rgba(0,0,0,0.85);
+            z-index: 9999;
+            justify-content: center;
+            align-items: center;
+            flex-direction: column;
+        }
+        .preview-modal.active {
+            display: flex;
+        }
+        .preview-header {
+            width: 90%;
+            max-width: 1000px;
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+            color: white;
+            padding: 12px 0;
+            gap: 12px;
+        }
+        .preview-title {
+            font-size: 16px;
+            word-break: break-all;
+            flex: 1;
+        }
+        .preview-close {
+            background: #f44336;
+            color: white;
+            border: none;
+            width: 36px;
+            height: 36px;
+            border-radius: 50%;
+            font-size: 18px;
+            cursor: pointer;
+            flex-shrink: 0;
+        }
+        .preview-content {
+            width: 90%;
+            max-width: 1000px;
+            max-height: 80vh;
+            background: white;
+            border-radius: 8px;
+            overflow: auto;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            padding: 10px;
+        }
+        .preview-content img {
+            max-width: 100%;
+            max-height: 78vh;
+            object-fit: contain;
+        }
+        .preview-content iframe,
+        .preview-content video,
+        .preview-content audio {
+            width: 100%;
+            max-height: 78vh;
+            border: none;
+        }
+        .preview-content pre {
+            width: 100%;
+            max-height: 78vh;
+            margin: 0;
+            padding: 16px;
+            white-space: pre-wrap;
+            word-break: break-all;
+            font-family: 'Consolas', 'Monaco', monospace;
+            font-size: 13px;
+            line-height: 1.5;
+            text-align: left;
+            background: #f8f9fa;
+            border-radius: 6px;
+            overflow: auto;
+        }
+        .preview-unsupported {
+            text-align: center;
+            padding: 40px 20px;
+            color: #666;
+        }
+        .preview-unsupported .icon {
+            font-size: 64px;
+            margin-bottom: 16px;
+        }
+        .preview-loading {
+            color: #667eea;
+            font-size: 16px;
+            padding: 40px;
+        }
     </style>
 </head>
 <body>
@@ -673,19 +1144,40 @@ MAIN_HTML = """
                     <p>电脑中的文件</p>
                 </div>
             </div>
-            
-            <ul class="file-list" id="fileList"></ul>
-            
+
+            <div class="view-switcher">
+                <span class="view-switcher-label">视图：</span>
+                <button class="view-btn active" data-view="large" onclick="switchView('large')">🖼️ 大图标</button>
+                <button class="view-btn" data-view="medium" onclick="switchView('medium')">🗔 中图标</button>
+                <button class="view-btn" data-view="small" onclick="switchView('small')">⊞ 小图标</button>
+                <button class="view-btn" data-view="list" onclick="switchView('list')">☰ 列表</button>
+                <button class="view-btn" data-view="details" onclick="switchView('details')">☷ 详细信息</button>
+            </div>
+
+            <div class="file-area view-large" id="fileArea">
+                <ul class="file-list" id="fileList"></ul>
+            </div>
+
             <button class="btn" id="downloadAllBtn" onclick="downloadAll()" style="display:none;">
                 📦 全部下载到手机
             </button>
-            
+
             <div class="alert alert-info">
-                💡 提示：这里显示的是电脑工作目录中的文件，点击即可下载到手机
+                💡 提示：这里显示的是电脑工作目录中的文件，点击图标/文件名可预览，点击下载保存到手机
             </div>
         </div>
     </div>
-    
+
+    <div class="preview-modal" id="previewModal" onclick="closePreview(event)">
+        <div class="preview-header">
+            <span class="preview-title" id="previewTitle"></span>
+            <button class="preview-close" onclick="closePreview()">✕</button>
+        </div>
+        <div class="preview-content" id="previewContent" onclick="event.stopPropagation()">
+            <div class="preview-loading">加载中...</div>
+        </div>
+    </div>
+
     <script>
         function switchTab(tabName, event) {
             document.querySelectorAll('.tab').forEach(t => t.classList.remove('active'));
@@ -779,35 +1271,155 @@ MAIN_HTML = """
             }
         }
         
+        let currentView = 'large';
+
+        function switchView(view) {
+            currentView = view;
+            localStorage.setItem('fileView', view);
+            fetch('/api/view', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ view: view })
+            }).catch(() => {});
+            const fileArea = document.getElementById('fileArea');
+            fileArea.className = 'file-area view-' + view;
+            document.querySelectorAll('.view-btn').forEach(btn => {
+                btn.classList.toggle('active', btn.dataset.view === view);
+            });
+            renderFileList();
+        }
+
+        function getFileIcon(name) {
+            const ext = name.split('.').pop().toLowerCase();
+            const imageExts = ['jpg', 'jpeg', 'png', 'gif', 'bmp', 'webp', 'svg', 'ico'];
+            const pdfExts = ['pdf'];
+            const textExts = ['txt', 'md', 'markdown', 'json', 'csv', 'log', 'xml', 'html', 'htm', 'css', 'js', 'py', 'java', 'c', 'cpp', 'h', 'sh', 'bat', 'ini', 'conf', 'yml', 'yaml', 'sql', 'rtf'];
+            const audioExts = ['mp3', 'wav', 'ogg', 'm4a', 'aac', 'flac'];
+            const videoExts = ['mp4', 'webm', 'ogg', 'mov', 'm4v'];
+            const archiveExts = ['zip', 'rar', '7z', 'tar', 'gz', 'bz2'];
+            const docExts = ['doc', 'docx', 'xls', 'xlsx', 'ppt', 'pptx'];
+
+            if (imageExts.includes(ext)) return '🖼️';
+            if (pdfExts.includes(ext)) return '📕';
+            if (textExts.includes(ext)) return '📝';
+            if (audioExts.includes(ext)) return '🎵';
+            if (videoExts.includes(ext)) return '🎬';
+            if (archiveExts.includes(ext)) return '🗜️';
+            if (docExts.includes(ext)) return '📄';
+            return '📎';
+        }
+
+        function isImageFile(name) {
+            const ext = name.split('.').pop().toLowerCase();
+            return ['jpg', 'jpeg', 'png', 'gif', 'bmp', 'webp', 'svg', 'ico'].includes(ext);
+        }
+
+        function formatDate(timestamp) {
+            if (!timestamp) return '';
+            const d = new Date(timestamp * 1000);
+            const pad = (n) => String(n).padStart(2, '0');
+            return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+        }
+
+        let cachedFiles = [];
+
         async function loadFileList() {
             try {
                 const response = await fetch('/api/files');
                 const data = await response.json();
-                
-                const fileList = document.getElementById('fileList');
+                cachedFiles = data.files || [];
+
                 const fileCount = document.getElementById('fileCount');
                 const downloadAllBtn = document.getElementById('downloadAllBtn');
-                
-                fileCount.textContent = data.files.length;
-                
-                if (data.files.length === 0) {
-                    fileList.innerHTML = '<li style="text-align:center;color:#999;">暂无可用文件</li>';
+
+                fileCount.textContent = cachedFiles.length;
+
+                if (cachedFiles.length === 0) {
+                    document.getElementById('fileList').innerHTML = '<li class="file-empty">暂无可用文件</li>';
                     downloadAllBtn.style.display = 'none';
                 } else {
-                    fileList.innerHTML = data.files.map(file => {
-                        const size = formatFileSize(file.size);
-                        return `<li>
-                            <span>${file.name} <small style="color:#999;">(${size})</small></span>
-                            <a href="${file.download_link}" download="${file.name}">下载</a>
-                        </li>`;
-                    }).join('');
                     downloadAllBtn.style.display = 'inline-block';
+                    renderFileList();
                 }
             } catch (error) {
                 console.error('加载文件列表失败:', error);
             }
         }
-        
+
+        function renderFileList() {
+            const fileList = document.getElementById('fileList');
+            if (cachedFiles.length === 0) {
+                fileList.innerHTML = '<li class="file-empty">暂无可用文件</li>';
+                return;
+            }
+
+            if (currentView === 'details') {
+                fileList.innerHTML = `
+                    <li class="file-list-header">
+                        <span></span>
+                        <span>名称</span>
+                        <span style="text-align:right;">大小</span>
+                        <span>修改时间</span>
+                        <span style="text-align:right;">操作</span>
+                    </li>
+                ` + cachedFiles.map(file => {
+                    const size = formatFileSize(file.size);
+                    const date = formatDate(file.mtime);
+                    const safeName = file.name.replace(/'/g, "\\'");
+                    const previewUrl = file.preview_link || `/preview/${encodeURIComponent(file.name)}`;
+                    return `<li>
+                        <span class="file-icon">${getFileIcon(file.name)}</span>
+                        <span class="file-name" onclick="previewFile('${safeName}', '${previewUrl}')" title="${file.name}">${file.name}</span>
+                        <span class="file-size">${size}</span>
+                        <span class="file-date">${date}</span>
+                        <span class="file-actions">
+                            <button class="preview-btn" onclick="previewFile('${safeName}', '${previewUrl}')">预览</button>
+                            <a href="${file.download_link}" download="${file.name}">下载</a>
+                        </span>
+                    </li>`;
+                }).join('');
+                return;
+            }
+
+            if (currentView === 'list') {
+                fileList.innerHTML = cachedFiles.map(file => {
+                    const size = formatFileSize(file.size);
+                    const safeName = file.name.replace(/'/g, "\\'");
+                    const previewUrl = file.preview_link || `/preview/${encodeURIComponent(file.name)}`;
+                    return `<li>
+                        <span class="file-icon">${getFileIcon(file.name)}</span>
+                        <span class="file-name" onclick="previewFile('${safeName}', '${previewUrl}')" title="${file.name}">${file.name}</span>
+                        <span class="file-meta">${size}</span>
+                        <span class="file-actions">
+                            <button class="preview-btn" onclick="previewFile('${safeName}', '${previewUrl}')">预览</button>
+                            <a href="${file.download_link}" download="${file.name}">下载</a>
+                        </span>
+                    </li>`;
+                }).join('');
+                return;
+            }
+
+            // 大图标 / 中图标 / 小图标 视图
+            const dlText = currentView === 'small' ? '⬇️' : '⬇️ 下载';
+            fileList.innerHTML = cachedFiles.map(file => {
+                const size = formatFileSize(file.size);
+                const safeName = file.name.replace(/'/g, "\\'");
+                const previewUrl = file.preview_link || `/preview/${encodeURIComponent(file.name)}`;
+                const thumbUrl = file.thumbnail_link || previewUrl;
+                const thumb = file.is_image
+                    ? `<img src="${thumbUrl}" alt="${file.name}" loading="lazy" onerror="this.parentNode.innerHTML='<span class=\\'emoji-icon\\'>${getFileIcon(file.name)}</span>'">`
+                    : `<span class="emoji-icon">${getFileIcon(file.name)}</span>`;
+                return `<li onclick="previewFile('${safeName}', '${previewUrl}')" title="${file.name}">
+                    <div class="file-thumb">${thumb}</div>
+                    <span class="file-name">${file.name}</span>
+                    <span class="file-meta">${size}</span>
+                    <span class="file-actions" onclick="event.stopPropagation()">
+                        <a href="${file.download_link}" download="${file.name}" class="icon-download" title="下载">${dlText}</a>
+                    </span>
+                </li>`;
+            }).join('');
+        }
+
         function formatFileSize(bytes) {
             if (bytes === 0) return '0 B';
             const k = 1024;
@@ -815,7 +1427,82 @@ MAIN_HTML = """
             const i = Math.floor(Math.log(bytes) / Math.log(k));
             return parseFloat((bytes / Math.pow(k, i)).toFixed(2)) + ' ' + sizes[i];
         }
-        
+
+        function getFileType(name) {
+            const ext = name.split('.').pop().toLowerCase();
+            const imageExts = ['jpg', 'jpeg', 'png', 'gif', 'bmp', 'webp', 'svg', 'ico'];
+            const pdfExts = ['pdf'];
+            const textExts = ['txt', 'md', 'markdown', 'json', 'csv', 'log', 'xml', 'html', 'htm', 'css', 'js', 'py', 'java', 'c', 'cpp', 'h', 'sh', 'bat', 'ini', 'conf', 'yml', 'yaml', 'sql', 'rtf'];
+            const audioExts = ['mp3', 'wav', 'ogg', 'm4a', 'aac', 'flac'];
+            const videoExts = ['mp4', 'webm', 'ogg', 'mov', 'm4v'];
+
+            if (imageExts.includes(ext)) return 'image';
+            if (pdfExts.includes(ext)) return 'pdf';
+            if (textExts.includes(ext)) return 'text';
+            if (audioExts.includes(ext)) return 'audio';
+            if (videoExts.includes(ext)) return 'video';
+            return 'unsupported';
+        }
+
+        async function previewFile(name, url) {
+            const modal = document.getElementById('previewModal');
+            const title = document.getElementById('previewTitle');
+            const content = document.getElementById('previewContent');
+            const type = getFileType(name);
+
+            title.textContent = name;
+            content.innerHTML = '<div class="preview-loading">加载中...</div>';
+            modal.classList.add('active');
+
+            if (type === 'image') {
+                content.innerHTML = `<img src="${url}" alt="${name}" onerror="previewError()">`;
+            } else if (type === 'pdf') {
+                content.innerHTML = `<iframe src="${url}"></iframe>`;
+            } else if (type === 'audio') {
+                content.innerHTML = `<audio controls src="${url}"></audio>`;
+            } else if (type === 'video') {
+                content.innerHTML = `<video controls src="${url}"></video>`;
+            } else if (type === 'text') {
+                try {
+                    const resp = await fetch(url);
+                    if (!resp.ok) throw new Error('加载失败');
+                    const text = await resp.text();
+                    content.innerHTML = `<pre></pre>`;
+                    content.querySelector('pre').textContent = text;
+                } catch (e) {
+                    previewError();
+                }
+            } else {
+                content.innerHTML = `
+                    <div class="preview-unsupported">
+                        <div class="icon">📄</div>
+                        <p>该文件类型暂不支持在线预览</p>
+                        <p style="margin-top:8px;color:#999;font-size:13px;">请点击「下载」查看文件内容</p>
+                    </div>`;
+            }
+        }
+
+        function previewError() {
+            const content = document.getElementById('previewContent');
+            content.innerHTML = `
+                <div class="preview-unsupported">
+                    <div class="icon">⚠️</div>
+                    <p>预览加载失败</p>
+                </div>`;
+        }
+
+        function closePreview(event) {
+            if (event && event.target.closest('.preview-content')) return;
+            const modal = document.getElementById('previewModal');
+            modal.classList.remove('active');
+            const content = document.getElementById('previewContent');
+            content.innerHTML = '<div class="preview-loading">加载中...</div>';
+        }
+
+        document.addEventListener('keydown', (e) => {
+            if (e.key === 'Escape') closePreview();
+        });
+
         async function downloadAll() {
             window.location.href = '/download_all';
         }
@@ -825,8 +1512,20 @@ MAIN_HTML = """
             fetch('/heartbeat', { method: 'POST' }).catch(() => {});
         }, 5000);
         
-        // 页面加载时刷新文件列表
-        window.addEventListener('load', loadFileList);
+        // 页面加载时从服务器获取保存的视图并刷新文件列表
+        window.addEventListener('load', async () => {
+            try {
+                const resp = await fetch('/api/view');
+                const data = await resp.json();
+                if (data.view) {
+                    currentView = data.view;
+                }
+            } catch (e) {
+                currentView = localStorage.getItem('fileView') || 'large';
+            }
+            switchView(currentView);
+            loadFileList();
+        });
     </script>
 </body>
 </html>
@@ -940,6 +1639,74 @@ async def download_file(filename: str):
         media_type='application/octet-stream'
     )
 
+@app.get("/preview/{filename}")
+async def preview_file(filename: str):
+    """预览单个文件（内联显示，浏览器可直接渲染图片/PDF/文本等）"""
+    save_dir = app_state.save_directory
+
+    filepath = os.path.normpath(os.path.join(save_dir, filename))
+    real_save_dir = os.path.realpath(save_dir)
+    real_filepath = os.path.realpath(filepath)
+
+    if not real_filepath.startswith(real_save_dir + os.sep) and real_filepath != real_save_dir:
+        raise HTTPException(status_code=403, detail="非法的文件路径")
+
+    if not os.path.exists(real_filepath):
+        raise HTTPException(status_code=404, detail="文件不存在")
+
+    mime_type, _ = mimetypes.guess_type(real_filepath)
+    if mime_type is None:
+        mime_type = "application/octet-stream"
+
+    return FileResponse(
+        real_filepath,
+        media_type=mime_type
+    )
+
+_thumbnail_cache = {}
+_THUMBNAIL_MAX_SIZE = 256
+
+@app.get("/thumbnail/{filename}")
+async def thumbnail_file(filename: str):
+    """生成图片缩略图（用于图标视图快速预览）"""
+    save_dir = app_state.save_directory
+
+    filepath = os.path.normpath(os.path.join(save_dir, filename))
+    real_save_dir = os.path.realpath(save_dir)
+    real_filepath = os.path.realpath(filepath)
+
+    if not real_filepath.startswith(real_save_dir + os.sep) and real_filepath != real_save_dir:
+        raise HTTPException(status_code=403, detail="非法的文件路径")
+
+    if not os.path.exists(real_filepath):
+        raise HTTPException(status_code=404, detail="文件不存在")
+
+    ext = os.path.splitext(filename)[1].lower()
+    if ext not in ('.jpg', '.jpeg', '.png', '.gif', '.bmp', '.webp', '.ico'):
+        raise HTTPException(status_code=415, detail="非图片文件")
+
+    try:
+        stat = os.stat(real_filepath)
+        cache_key = (real_filepath, stat.st_mtime, stat.st_size)
+        cached = _thumbnail_cache.get(cache_key)
+        if cached is not None:
+            return Response(content=cached, media_type="image/jpeg")
+
+        with Image.open(real_filepath) as img:
+            img.thumbnail((_THUMBNAIL_MAX_SIZE, _THUMBNAIL_MAX_SIZE))
+            if img.mode in ("RGBA", "P", "LA"):
+                img = img.convert("RGB")
+            buf = io.BytesIO()
+            img.save(buf, format="JPEG", quality=80)
+            data = buf.getvalue()
+
+        if len(_thumbnail_cache) > 200:
+            _thumbnail_cache.pop(next(iter(_thumbnail_cache)))
+        _thumbnail_cache[cache_key] = data
+        return Response(content=data, media_type="image/jpeg")
+    except Exception:
+        raise HTTPException(status_code=500, detail="缩略图生成失败")
+
 @app.get("/download_all")
 async def download_all(background_tasks: BackgroundTasks):
     """打包下载所有文件"""
@@ -1023,6 +1790,27 @@ async def get_status(request: Request):
         "save_directory": app_state.save_directory
     }
 
+@app.get("/api/view")
+async def get_view_mode():
+    """获取当前文件视图模式"""
+    return {"view": app_state.config.view_mode}
+
+@app.post("/api/view")
+async def set_view_mode(request: Request):
+    """设置文件视图模式并持久化到配置文件"""
+    try:
+        data = await request.json()
+    except Exception:
+        raise HTTPException(status_code=400, detail="请求体必须是JSON")
+    view = data.get("view", "")
+    if not view:
+        raise HTTPException(status_code=400, detail="缺少 view 参数")
+    if view not in ConfigManager._VALID_VIEW_MODES:
+        raise HTTPException(status_code=400, detail=f"无效的视图模式: {view}")
+    app_state.config.view_mode = view
+    logger.append(f"视图模式已更改为: {view}", "INFO")
+    return {"status": "ok", "view": app_state.config.view_mode}
+
 # ============================================================
 # 工具函数
 # ============================================================
@@ -1045,14 +1833,24 @@ def list_save_directory_files(save_dir: str) -> list[dict]:
     if not os.path.exists(save_dir):
         return files
     
+    image_exts = {'.jpg', '.jpeg', '.png', '.gif', '.bmp', '.webp', '.ico'}
+    
     for filename in os.listdir(save_dir):
         filepath = os.path.join(save_dir, filename)
         if os.path.isfile(filepath) and not filename.startswith('.'):
-            files.append({
+            stat = os.stat(filepath)
+            ext = os.path.splitext(filename)[1].lower()
+            entry = {
                 "name": filename,
                 "download_link": f"/download/{quote(filename)}",
-                "size": os.path.getsize(filepath)
-            })
+                "preview_link": f"/preview/{quote(filename)}",
+                "size": stat.st_size,
+                "mtime": stat.st_mtime,
+                "is_image": ext in image_exts
+            }
+            if entry["is_image"]:
+                entry["thumbnail_link"] = f"/thumbnail/{quote(filename)}"
+            files.append(entry)
     
     return files
 
