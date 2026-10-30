@@ -29,12 +29,14 @@ from fastapi.responses import HTMLResponse, FileResponse
 import aiofiles
 import qrcode
 
-MAX_FILE_SIZE = 500 * 1024 * 1024
+MAX_FILE_SIZE_MB_DEFAULT = 500
+MAX_FILE_SIZE_MB_LIMIT = 10240
 APP_VERSION = "20261030"
 APP_NAME = "FileTransfer"
 GITEE_OWNER = "xianyuwangyou"
 GITEE_REPO = "file-transfer"
 GITEE_RELEASE_API = f"https://gitee.com/api/v5/repos/{GITEE_OWNER}/{GITEE_REPO}/releases/latest"
+GITEE_COMMITS_API = f"https://gitee.com/api/v5/repos/{GITEE_OWNER}/{GITEE_REPO}/commits"
 GITEE_REPO_URL = f"https://gitee.com/{GITEE_OWNER}/{GITEE_REPO}"
 
 
@@ -138,7 +140,8 @@ class ConfigManager:
             "fixed_port_enabled": False,
             "fixed_port": 8000,
             "auto_update_enabled": True,
-            "update_last_check": ""
+            "update_last_check": "",
+            "max_file_size_mb": MAX_FILE_SIZE_MB_DEFAULT
         }
     
     def save(self):
@@ -197,6 +200,27 @@ class ConfigManager:
     def update_last_check(self, value: str):
         self.config["update_last_check"] = value
         self.save()
+    
+    @property
+    def max_file_size_mb(self) -> int:
+        size = self.config.get("max_file_size_mb", MAX_FILE_SIZE_MB_DEFAULT)
+        try:
+            size = int(size)
+        except (TypeError, ValueError):
+            return MAX_FILE_SIZE_MB_DEFAULT
+        if not (1 <= size <= MAX_FILE_SIZE_MB_LIMIT):
+            return MAX_FILE_SIZE_MB_DEFAULT
+        return size
+    
+    @max_file_size_mb.setter
+    def max_file_size_mb(self, value: int):
+        try:
+            value = int(value)
+        except (TypeError, ValueError):
+            return
+        if 1 <= value <= MAX_FILE_SIZE_MB_LIMIT:
+            self.config["max_file_size_mb"] = value
+            self.save()
 
 # ============================================================
 # 全局状态管理
@@ -220,6 +244,11 @@ class AppState:
     def save_directory(self, value: str):
         """设置工作目录时同步更新配置"""
         self.config.save_directory = value
+    
+    @property
+    def max_file_size_bytes(self) -> int:
+        """动态获取单个文件大小上限（字节）"""
+        return self.config.max_file_size_mb * 1024 * 1024
     
     def _ensure_save_directory(self):
         """确保工作目录存在，并检查权限"""
@@ -299,6 +328,7 @@ def _make_upload_middleware(app):
         
         save_dir = app_state.save_directory
         real_save_dir = os.path.realpath(save_dir)
+        max_size = app_state.max_file_size_bytes
         os.makedirs(save_dir, exist_ok=True)
         
         qs = scope.get("query_string", b"").decode("utf-8")
@@ -361,11 +391,11 @@ def _make_upload_middleware(app):
                     if not message.get("more_body", False):
                         break
             
-            if received > MAX_FILE_SIZE:
+            if received > max_size:
                 if os.path.exists(filepath):
                     os.remove(filepath)
                 logger.append(f"文件过大已拒绝 ({filename})", "ERROR")
-                await _json_response(send, 413, {"detail": f"文件大小超过限制 ({MAX_FILE_SIZE // 1024 // 1024}MB)"})
+                await _json_response(send, 413, {"detail": f"文件大小超过限制 ({app_state.config.max_file_size_mb}MB)"})
                 return
             
             logger.append(f"已保存: {filename} ({received / 1024 / 1024:.2f}MB)", "SUCCESS")
@@ -817,6 +847,7 @@ async def upload_file(files: list[UploadFile] = File(...)):
     saved_files = []
     save_dir = app_state.save_directory
     real_save_dir = os.path.realpath(save_dir)
+    max_size = app_state.max_file_size_bytes
     
     try:
         total, used, free = shutil.disk_usage(save_dir)
@@ -861,13 +892,13 @@ async def upload_file(files: list[UploadFile] = File(...)):
                 if not chunk:
                     break
                 file_size += len(chunk)
-                if file_size > MAX_FILE_SIZE:
+                if file_size > max_size:
                     await f.close()
                     if os.path.exists(filepath):
                         os.remove(filepath)
                     raise HTTPException(
                         status_code=413,
-                        detail=f"文件大小超过限制 ({MAX_FILE_SIZE // 1024 // 1024}MB)"
+                        detail=f"文件大小超过限制 ({app_state.config.max_file_size_mb}MB)"
                     )
                 await f.write(chunk)
         
@@ -1063,7 +1094,7 @@ class ServerUI:
     def __init__(self):
         self.root = tk.Tk()
         self.root.title(f"{APP_NAME} v{APP_VERSION}")
-        self.root.geometry("320x580")
+        self.root.geometry("320x650")
         self.root.resizable(False, False)
         
         try:
@@ -1101,7 +1132,7 @@ class ServerUI:
         
         self.root.protocol("WM_DELETE_WINDOW", self.on_close)
     
-    def _truncate_path(self, path: str, max_len: int = 18) -> str:
+    def _truncate_path(self, path: str, max_len: int = 14) -> str:
         if len(path) <= max_len:
             return path
         head = path[:max_len // 2]
@@ -1135,6 +1166,8 @@ class ServerUI:
         row1 = tk.Frame(info_frame)
         row1.pack(fill="x", pady=1)
         tk.Label(row1, text="保存目录:", width=10, anchor="w").pack(side="left")
+        tk.Button(row1, text="打开", command=self.open_directory, width=5).pack(side="right")
+        tk.Button(row1, text="浏览", command=self.browse_directory, width=5).pack(side="right", padx=2)
         self.dir_label = tk.Label(row1, text=self._truncate_path(app_state.config.save_directory), anchor="w", fg="#555")
         self.dir_label.pack(side="left", fill="x", expand=True)
         
@@ -1168,18 +1201,34 @@ class ServerUI:
         self.settings_tab = ttk.Frame(self.notebook)
         self.notebook.add(self.settings_tab, text="  设置  ")
         
-        dir_frame = tk.LabelFrame(self.settings_tab, text="保存目录", padx=10, pady=10)
-        dir_frame.pack(fill="x", padx=10, pady=10)
+        limit_frame = tk.LabelFrame(self.settings_tab, text="传输限制", padx=10, pady=10)
+        limit_frame.pack(fill="x", padx=10, pady=5)
         
-        dir_row = tk.Frame(dir_frame)
-        dir_row.pack(fill="x")
-        tk.Label(dir_row, text="工作目录:", anchor="w").pack(side="left")
-        self.settings_dir_label = tk.Label(dir_row, text=app_state.config.save_directory, anchor="w", fg="#555", wraplength=250, justify="left")
-        self.settings_dir_label.pack(side="left", fill="x", expand=True, padx=(5, 0))
+        limit_row = tk.Frame(limit_frame)
+        limit_row.pack(fill="x")
+        tk.Label(limit_row, text="单个文件大小上限:", anchor="w").pack(side="left")
+        self.max_size_var = tk.StringVar(value=str(app_state.config.max_file_size_mb))
+        self.max_size_spin = tk.Spinbox(
+            limit_row,
+            from_=1,
+            to=MAX_FILE_SIZE_MB_LIMIT,
+            increment=100,
+            width=8,
+            textvariable=self.max_size_var,
+            command=self._on_max_size_changed
+        )
+        self.max_size_spin.pack(side="left", padx=(5, 2))
+        self.max_size_spin.bind("<KeyRelease>", lambda e: self._on_max_size_changed())
+        self.max_size_spin.bind("<FocusOut>", lambda e: self._on_max_size_focus_out())
+        tk.Label(limit_row, text="MB", anchor="w").pack(side="left")
         
-        dir_btn_row = tk.Frame(dir_frame)
-        dir_btn_row.pack(fill="x", pady=(8, 0))
-        tk.Button(dir_btn_row, text="浏览选择目录", command=self.browse_directory, width=15).pack(side="left", fill="x", expand=True)
+        tk.Label(
+            limit_frame,
+            text=f"超过该上限的文件将被拒绝上传（1-{MAX_FILE_SIZE_MB_LIMIT}MB）",
+            fg="gray",
+            font=("", 8),
+            anchor="w"
+        ).pack(fill="x", pady=(5, 0))
         
         update_frame = tk.LabelFrame(self.settings_tab, text="自动更新", padx=10, pady=10)
         update_frame.pack(fill="x", padx=10, pady=5)
@@ -1273,13 +1322,49 @@ class ServerUI:
         except ValueError:
             pass
     
+    def _on_max_size_changed(self):
+        try:
+            size = int(self.max_size_var.get())
+        except ValueError:
+            return
+        if not (1 <= size <= MAX_FILE_SIZE_MB_LIMIT):
+            return
+        if size != app_state.config.max_file_size_mb:
+            app_state.config.max_file_size_mb = size
+            logger.append(f"文件大小上限已更改为: {size}MB", "INFO")
+    
+    def _on_max_size_focus_out(self):
+        self._on_max_size_changed()
+        try:
+            size = int(self.max_size_var.get())
+        except ValueError:
+            size = 0
+        if not (1 <= size <= MAX_FILE_SIZE_MB_LIMIT):
+            self.max_size_var.set(str(app_state.config.max_file_size_mb))
+    
     def browse_directory(self):
         dir_path = filedialog.askdirectory(initialdir=app_state.config.save_directory)
         if dir_path:
             app_state.config.save_directory = dir_path
             self.dir_label.config(text=self._truncate_path(dir_path))
-            self.settings_dir_label.config(text=dir_path)
             logger.append(f"工作目录已更改为: {dir_path}", "INFO")
+    
+    def open_directory(self):
+        dir_path = app_state.save_directory
+        if not os.path.isdir(dir_path):
+            messagebox.showerror("错误", f"工作目录不存在:\n{dir_path}")
+            return
+        try:
+            if sys.platform == "win32":
+                os.startfile(dir_path)
+            elif sys.platform == "darwin":
+                subprocess.Popen(["open", dir_path])
+            else:
+                subprocess.Popen(["xdg-open", dir_path])
+            logger.append(f"已打开工作目录: {dir_path}", "INFO")
+        except Exception as e:
+            logger.append(f"打开工作目录失败: {e}", "ERROR")
+            messagebox.showerror("错误", f"打开工作目录失败:\n{e}")
     
     def copy_url(self):
         if not self.url:
@@ -1424,6 +1509,20 @@ class ServerUI:
         except Exception:
             return None
     
+    def _fetch_latest_commit_message(self):
+        try:
+            resp = requests.get(GITEE_COMMITS_API, params={"per_page": 1}, timeout=15)
+            if resp.status_code == 404:
+                return ""
+            resp.raise_for_status()
+            commits = resp.json()
+            if not commits:
+                return ""
+            message = (commits[0].get("commit", {}).get("message") or "").strip()
+            return message
+        except Exception:
+            return ""
+    
     def _find_update_asset(self, data):
         assets = data.get("assets", [])
         for asset in assets:
@@ -1475,9 +1574,10 @@ class ServerUI:
             if remote_date is not None and remote_date > local_date:
                 self.update_available = True
                 self.latest_release_data = data
+                commit_message = self._fetch_latest_commit_message()
                 remote_date_str = remote_date.strftime("%Y%m%d")
                 local_date_str = local_date.strftime("%Y%m%d")
-                self.root.after(0, lambda: self._prompt_update(data, exe_asset, asset_type, local_date_str, remote_date_str))
+                self.root.after(0, lambda: self._prompt_update(data, exe_asset, asset_type, local_date_str, remote_date_str, commit_message))
             elif manual:
                 local_date_str = local_date.strftime("%Y%m%d")
                 remote_date_str = remote_date.strftime("%Y%m%d") if remote_date else "未知"
@@ -1492,8 +1592,8 @@ class ServerUI:
         except Exception as e:
             self.root.after(0, lambda: messagebox.showerror("检查更新失败", f"检查更新时出错:\n{e}"))
     
-    def _prompt_update(self, data, exe_asset, asset_type, local_date_str, remote_date_str):
-        body = data.get("body", "").strip()
+    def _prompt_update(self, data, exe_asset, asset_type, local_date_str, remote_date_str, commit_message=""):
+        body = commit_message.strip() or data.get("body", "").strip()
         created_at = data.get("created_at", "")[:10]
         exe_filename = exe_asset.get("name", "")
         message = "发现新版本！\n\n"
