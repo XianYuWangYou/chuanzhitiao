@@ -145,7 +145,8 @@ class ConfigManager:
             "auto_update_enabled": True,
             "update_last_check": "",
             "max_file_size_mb": MAX_FILE_SIZE_MB_DEFAULT,
-            "view_mode": "large"
+            "view_mode": "large",
+            "auto_start_server": False
         }
 
     _VALID_VIEW_MODES = ("large", "medium", "small", "details")
@@ -238,6 +239,15 @@ class ConfigManager:
         if value in self._VALID_VIEW_MODES:
             self.config["view_mode"] = value
             self.save()
+    
+    @property
+    def auto_start_server(self) -> bool:
+        return self.config.get("auto_start_server", False)
+    
+    @auto_start_server.setter
+    def auto_start_server(self, value: bool):
+        self.config["auto_start_server"] = value
+        self.save()
 
 # ============================================================
 # 全局状态管理
@@ -925,6 +935,28 @@ MAIN_HTML = """
             gap: 10px;
             align-items: center;
         }
+        .btn-delete {
+            display: inline-flex;
+            align-items: center;
+            justify-content: center;
+            padding: 3px 10px;
+            background: #f44336;
+            color: white;
+            border-radius: 4px;
+            text-decoration: none;
+            font-size: 12px;
+            cursor: pointer;
+            border: none;
+            transition: background 0.2s;
+        }
+        .btn-delete:hover {
+            background: #d32f2f;
+        }
+        .file-area.view-small .btn-delete {
+            font-size: 14px;
+            padding: 1px 4px;
+            line-height: 1;
+        }
         .alert {
             padding: 15px;
             border-radius: 8px;
@@ -1332,6 +1364,7 @@ MAIN_HTML = """
                         <span class="file-date">${date}</span>
                         <span class="file-actions">
                             <a href="${file.download_link}" download="${file.name}">下载</a>
+                            <button class="btn-delete" onclick="deleteFile('${safeName}')" title="删除">删除</button>
                         </span>
                     </li>`;
                 }).join('');
@@ -1340,6 +1373,7 @@ MAIN_HTML = """
 
             // 大图标 / 中图标 / 小图标 视图
             const dlText = currentView === 'small' ? '⬇️' : '⬇️ 下载';
+            const delText = currentView === 'small' ? '✕' : '删除';
             fileList.innerHTML = cachedFiles.map(file => {
                 const size = formatFileSize(file.size);
                 const safeName = file.name.replace(/'/g, "\\'");
@@ -1354,6 +1388,7 @@ MAIN_HTML = """
                     <span class="file-meta">${size}</span>
                     <span class="file-actions" onclick="event.stopPropagation()">
                         <a href="${file.download_link}" download="${file.name}" class="icon-download" title="下载">${dlText}</a>
+                        <button class="btn-delete" onclick="deleteFile('${safeName}')" title="删除">${delText}</button>
                     </span>
                 </li>`;
             }).join('');
@@ -1441,6 +1476,25 @@ MAIN_HTML = """
         document.addEventListener('keydown', (e) => {
             if (e.key === 'Escape') closePreview();
         });
+
+        async function deleteFile(name) {
+            if (!confirm(`确定要删除文件「${name}」吗？此操作不可撤销。`)) {
+                return;
+            }
+            try {
+                const response = await fetch(`/files/${encodeURIComponent(name)}`, {
+                    method: 'DELETE'
+                });
+                const data = await response.json();
+                if (response.ok) {
+                    await loadFileList();
+                } else {
+                    alert(`删除失败：${data.detail || '未知错误'}`);
+                }
+            } catch (error) {
+                alert(`删除失败：${error.message}`);
+            }
+        }
 
         async function downloadAll() {
             window.location.href = '/download_all';
@@ -1555,6 +1609,33 @@ async def get_files():
     save_dir = app_state.save_directory
     files = list_save_directory_files(save_dir)
     return {"files": files}
+
+@app.delete("/files/{filename}")
+async def delete_file(filename: str):
+    """删除工作目录中的指定文件"""
+    save_dir = app_state.save_directory
+    real_save_dir = os.path.realpath(save_dir)
+
+    filepath = os.path.normpath(os.path.join(save_dir, filename))
+    real_filepath = os.path.realpath(filepath)
+
+    if not real_filepath.startswith(real_save_dir + os.sep) and real_filepath != real_save_dir:
+        raise HTTPException(status_code=403, detail="非法的文件路径")
+
+    if not os.path.exists(real_filepath):
+        raise HTTPException(status_code=404, detail="文件不存在")
+
+    if not os.path.isfile(real_filepath):
+        raise HTTPException(status_code=400, detail="只能删除文件")
+
+    try:
+        os.remove(real_filepath)
+        logger.append(f"已删除文件: {filename}", "WARN")
+        return {"status": "success", "message": f"已删除 {filename}"}
+    except PermissionError:
+        raise HTTPException(status_code=500, detail="没有权限删除该文件")
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"删除失败: {str(e)}")
 
 @app.get("/download/{filename}")
 async def download_file(filename: str):
@@ -1866,6 +1947,7 @@ class ServerUI:
         self.center_window()
         
         self.root.after(500, self._start_update_check)
+        self.root.after(800, self._maybe_auto_start_server)
         
         self.root.protocol("WM_DELETE_WINDOW", self.on_close)
     
@@ -1966,6 +2048,19 @@ class ServerUI:
             font=("", 8),
             anchor="w"
         ).pack(fill="x", pady=(5, 0))
+        
+        startup_frame = tk.LabelFrame(self.settings_tab, text="启动", padx=10, pady=10)
+        startup_frame.pack(fill="x", padx=10, pady=5)
+        
+        self.auto_start_var = tk.BooleanVar(value=app_state.config.auto_start_server)
+        self.auto_start_check = tk.Checkbutton(
+            startup_frame,
+            text="打开软件时自动启动服务",
+            variable=self.auto_start_var,
+            anchor="w",
+            command=self._on_auto_start_toggle
+        )
+        self.auto_start_check.pack(fill="x")
         
         update_frame = tk.LabelFrame(self.settings_tab, text="自动更新", padx=10, pady=10)
         update_frame.pack(fill="x", padx=10, pady=5)
@@ -2214,6 +2309,9 @@ class ServerUI:
     def _on_auto_update_toggle(self):
         app_state.config.auto_update_enabled = self.auto_update_var.get()
     
+    def _on_auto_start_toggle(self):
+        app_state.config.auto_start_server = self.auto_start_var.get()
+    
     def _should_check_update(self):
         last_check = app_state.config.update_last_check
         if not last_check:
@@ -2232,6 +2330,11 @@ class ServerUI:
     def _start_update_check(self):
         if app_state.config.auto_update_enabled and self._should_check_update():
             threading.Thread(target=self._check_update_thread, daemon=True).start()
+    
+    def _maybe_auto_start_server(self):
+        if app_state.config.auto_start_server and not self.server_running:
+            logger.append("已开启自动启动，正在启动服务...", "INFO")
+            self.start_server()
     
     def _check_update_async(self):
         threading.Thread(target=self._check_update_thread, args=(True,), daemon=True).start()
