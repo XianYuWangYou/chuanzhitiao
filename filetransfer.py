@@ -1915,6 +1915,7 @@ class ServerUI:
         ctk.set_default_color_theme("blue")
         
         self.root = ctk.CTk()
+        self.root.attributes('-alpha', 0.0)
         self.root.title(f"{APP_NAME} v{APP_VERSION}")
         self.root.geometry("340x680")
         self.root.minsize(340, 680)
@@ -1949,6 +1950,7 @@ class ServerUI:
         self.create_status_bar()
         
         self.center_window()
+        self.root.attributes('-alpha', 1.0)
         
         self.root.after(500, self._start_update_check)
         self.root.after(800, self._maybe_auto_start_server)
