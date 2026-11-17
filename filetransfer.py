@@ -22,7 +22,8 @@ from datetime import datetime
 from contextlib import asynccontextmanager
 
 import tkinter as tk
-from tkinter import ttk, filedialog, messagebox
+from tkinter import filedialog, messagebox
+import customtkinter as ctk
 
 import requests
 import uvicorn
@@ -34,7 +35,7 @@ from PIL import Image
 
 MAX_FILE_SIZE_MB_DEFAULT = 500
 MAX_FILE_SIZE_MB_LIMIT = 10240
-APP_VERSION = "20261116"
+APP_VERSION = "20261117"
 APP_NAME = "FileTransfer"
 GITEE_OWNER = "xianyuwangyou"
 GITEE_REPO = "file-transfer"
@@ -83,15 +84,15 @@ class Logger:
         """追加日志（线程安全）"""
         def _do():
             timestamp = time.strftime("%H:%M:%S")
-            self.log_text.config(state=tk.NORMAL)
-            self.log_text.insert(tk.END, f"[{timestamp}] ", "TIME")
-            self.log_text.insert(tk.END, f"[{level}] ", level)
-            self.log_text.insert(tk.END, f"{message}\n", level)
-            self.log_text.see(tk.END)
-            self.log_text.config(state=tk.DISABLED)
+            self.log_text.configure(state="normal")
+            self.log_text.insert("end", f"[{timestamp}] ", "TIME")
+            self.log_text.insert("end", f"[{level}] ", level)
+            self.log_text.insert("end", f"{message}\n", level)
+            self.log_text.see("end")
+            self.log_text.configure(state="disabled")
             
             if self.status_label:
-                self.status_label.config(text=message[:60])
+                self.status_label.configure(text=message[:60])
             
             self.log_lines.append((timestamp, level, message))
         
@@ -1910,10 +1911,13 @@ def find_available_port() -> int:
 class ServerUI:
     
     def __init__(self):
-        self.root = tk.Tk()
+        ctk.set_appearance_mode("system")
+        ctk.set_default_color_theme("blue")
+        
+        self.root = ctk.CTk()
         self.root.title(f"{APP_NAME} v{APP_VERSION}")
-        self.root.geometry("320x650")
-        self.root.resizable(False, False)
+        self.root.geometry("340x680")
+        self.root.minsize(340, 680)
         
         try:
             root_dir = os.path.dirname(os.path.abspath(__file__))
@@ -1931,11 +1935,11 @@ class ServerUI:
         self.latest_release_data = None
         self.current_version_date = _get_current_version_date()
         
-        self.main_frame = tk.Frame(self.root)
-        self.main_frame.pack(fill=tk.BOTH, expand=True, padx=5, pady=5)
+        self.main_frame = ctk.CTkFrame(self.root, fg_color="transparent")
+        self.main_frame.pack(fill=tk.BOTH, expand=True, padx=10, pady=10)
         
-        self.notebook = ttk.Notebook(self.main_frame)
-        self.notebook.pack(fill=tk.BOTH, expand=False)
+        self.notebook = ctk.CTkTabview(self.main_frame, corner_radius=10)
+        self.notebook.pack(fill=tk.X, expand=False)
         
         self.create_service_tab()
         self.create_settings_tab()
@@ -1959,190 +1963,238 @@ class ServerUI:
         return f"{head}...{tail}"
     
     def create_service_tab(self):
-        self.service_tab = ttk.Frame(self.notebook)
-        self.notebook.add(self.service_tab, text="  服务  ")
+        self.notebook.add("服务")
+        self.service_tab = self.notebook.tab("服务")
         
-        url_frame = tk.LabelFrame(self.service_tab, text="访问地址", padx=5, pady=5)
-        url_frame.pack(fill="x", padx=5, pady=5)
+        url_frame = ctk.CTkFrame(self.service_tab, corner_radius=10)
+        url_frame.pack(fill="x", padx=4, pady=(2, 2))
         
-        self.qr_container = tk.Frame(url_frame, width=120, height=120, bg="#f0f0f0")
+        url_title = ctk.CTkLabel(url_frame, text="访问地址", font=ctk.CTkFont(size=13, weight="bold"))
+        url_title.pack(anchor="w", padx=12, pady=(1, 1))
+        
+        self.qr_container = ctk.CTkFrame(url_frame, width=110, height=110, corner_radius=8, fg_color=("gray90", "gray20"))
         self.qr_container.pack(pady=2)
         self.qr_container.pack_propagate(False)
         
-        self.qr_label = tk.Label(self.qr_container, text="启动服务后显示二维码", fg="#999", bg="#f0f0f0")
+        self.qr_label = ctk.CTkLabel(self.qr_container, text="启动服务后\n显示二维码", text_color="gray", font=ctk.CTkFont(size=11))
         self.qr_label.place(relx=0.5, rely=0.5, anchor="center")
         
-        self.url_label = tk.Label(url_frame, text="点击「启动服务」开始", font=("", 10), fg="#666", cursor="hand2")
-        self.url_label.pack(pady=2)
+        self.url_label = ctk.CTkLabel(url_frame, text="点击「启动服务」开始", font=ctk.CTkFont(size=12), text_color=("gray40", "gray60"), cursor="hand2")
+        self.url_label.pack(pady=1)
         self.url_label.bind("<Button-1>", lambda e: self.copy_url())
         
-        self.copy_hint = tk.Label(url_frame, text="", fg="#4CAF50", font=("", 8))
-        self.copy_hint.pack()
+        self.copy_hint = ctk.CTkLabel(url_frame, text="已复制到剪贴板", text_color="#2fa572", font=ctk.CTkFont(size=11))
         
-        info_frame = tk.LabelFrame(self.service_tab, text="状态信息", padx=5, pady=5)
-        info_frame.pack(fill="x", padx=5, pady=5)
+        info_frame = ctk.CTkFrame(self.service_tab, corner_radius=10)
+        info_frame.pack(fill="x", padx=4, pady=0)
         
-        row1 = tk.Frame(info_frame)
-        row1.pack(fill="x", pady=1)
-        tk.Label(row1, text="保存目录:", width=10, anchor="w").pack(side="left")
-        tk.Button(row1, text="打开", command=self.open_directory, width=5).pack(side="right")
-        tk.Button(row1, text="浏览", command=self.browse_directory, width=5).pack(side="right", padx=2)
-        self.dir_label = tk.Label(row1, text=self._truncate_path(app_state.config.save_directory), anchor="w", fg="#555")
+        info_title = ctk.CTkLabel(info_frame, text="状态信息", font=ctk.CTkFont(size=13, weight="bold"))
+        info_title.pack(anchor="w", padx=12, pady=(0, 0))
+        
+        row1 = ctk.CTkFrame(info_frame, fg_color="transparent")
+        row1.pack(fill="x", padx=12, pady=1)
+        ctk.CTkLabel(row1, text="保存目录:", width=70, anchor="w", font=ctk.CTkFont(size=12)).pack(side="left")
+        ctk.CTkButton(row1, text="打开", command=self.open_directory, width=48, height=24, font=ctk.CTkFont(size=11)).pack(side="right", padx=(3, 0))
+        ctk.CTkButton(row1, text="浏览", command=self.browse_directory, width=48, height=24, font=ctk.CTkFont(size=11)).pack(side="right", padx=3)
+        self.dir_label = ctk.CTkLabel(row1, text=self._truncate_path(app_state.config.save_directory), anchor="w", text_color=("gray30", "gray70"), font=ctk.CTkFont(size=12))
         self.dir_label.pack(side="left", fill="x", expand=True)
         
-        row2 = tk.Frame(info_frame)
-        row2.pack(fill="x", pady=1)
+        row2 = ctk.CTkFrame(info_frame, fg_color="transparent")
+        row2.pack(fill="x", padx=12, pady=1)
         self.port_enabled_var = tk.BooleanVar(value=app_state.config.fixed_port_enabled)
-        tk.Checkbutton(row2, text="固定端口", variable=self.port_enabled_var, command=self._on_port_changed).pack(side="left")
-        self.port_entry = tk.Entry(row2, width=8)
-        self.port_entry.pack(side="left", padx=2)
+        ctk.CTkCheckBox(row2, text="固定端口", variable=self.port_enabled_var, command=self._on_port_changed, font=ctk.CTkFont(size=12)).pack(side="left")
+        self.port_entry = ctk.CTkEntry(row2, width=80, height=26, font=ctk.CTkFont(size=12))
+        self.port_entry.pack(side="left", padx=8)
         self.port_entry.insert(0, str(app_state.config.fixed_port))
         self.port_entry.bind("<KeyRelease>", lambda e: self._on_port_changed())
         self.port_entry.bind("<FocusOut>", lambda e: self._on_port_changed())
         self._toggle_port_input()
         
-        row3 = tk.Frame(info_frame)
-        row3.pack(fill="x", pady=1)
-        tk.Label(row3, text="运行状态:", width=10, anchor="w").pack(side="left")
-        self.status_text = tk.Label(row3, text="未启动", fg="red", anchor="w")
+        row3 = ctk.CTkFrame(info_frame, fg_color="transparent")
+        row3.pack(fill="x", padx=12, pady=(1, 6))
+        ctk.CTkLabel(row3, text="运行状态:", width=70, anchor="w", font=ctk.CTkFont(size=12)).pack(side="left")
+        self.status_text = ctk.CTkLabel(row3, text="未启动", text_color="#e74c3c", anchor="w", font=ctk.CTkFont(size=12, weight="bold"))
         self.status_text.pack(side="left")
         
-        btn_frame = tk.Frame(self.service_tab)
-        btn_frame.pack(pady=8)
+        btn_frame = ctk.CTkFrame(self.service_tab, fg_color="transparent")
+        btn_frame.pack(pady=6)
         
-        self.start_button = tk.Button(btn_frame, text="启动服务", command=self.start_server, width=12, bg="#4CAF50", fg="white", font=("", 10, "bold"))
+        self.start_button = ctk.CTkButton(btn_frame, text="启动服务", command=self.start_server, width=105, height=32, font=ctk.CTkFont(size=13, weight="bold"), fg_color="#27ae60", hover_color="#219a52")
         self.start_button.pack(side="left", padx=5)
         
-        self.stop_button = tk.Button(btn_frame, text="停止服务", command=self.stop_server, width=12, bg="#f44336", fg="white", font=("", 10, "bold"), state=tk.DISABLED)
+        self.stop_button = ctk.CTkButton(btn_frame, text="停止服务", command=self.stop_server, width=105, height=32, font=ctk.CTkFont(size=13, weight="bold"), fg_color="#e74c3c", hover_color="#c0392b", state="disabled")
         self.stop_button.pack(side="left", padx=5)
     
     def create_settings_tab(self):
-        self.settings_tab = ttk.Frame(self.notebook)
-        self.notebook.add(self.settings_tab, text="  设置  ")
+        self.notebook.add("设置")
+        self.settings_tab = self.notebook.tab("设置")
         
-        limit_frame = tk.LabelFrame(self.settings_tab, text="传输限制", padx=10, pady=10)
-        limit_frame.pack(fill="x", padx=10, pady=5)
+        limit_frame = ctk.CTkFrame(self.settings_tab, corner_radius=10)
+        limit_frame.pack(fill="x", padx=4, pady=(4, 4))
         
-        limit_row = tk.Frame(limit_frame)
-        limit_row.pack(fill="x")
-        tk.Label(limit_row, text="单个文件大小上限:", anchor="w").pack(side="left")
+        limit_title = ctk.CTkLabel(limit_frame, text="传输限制", font=ctk.CTkFont(size=13, weight="bold"))
+        limit_title.pack(anchor="w", padx=12, pady=(6, 2))
+        
+        limit_row = ctk.CTkFrame(limit_frame, fg_color="transparent")
+        limit_row.pack(fill="x", padx=12, pady=1)
+        ctk.CTkLabel(limit_row, text="单个文件大小上限:", anchor="w", font=ctk.CTkFont(size=12)).pack(side="left")
         self.max_size_var = tk.StringVar(value=str(app_state.config.max_file_size_mb))
-        self.max_size_spin = tk.Spinbox(
+        self.max_size_spin = ctk.CTkEntry(
             limit_row,
-            from_=1,
-            to=MAX_FILE_SIZE_MB_LIMIT,
-            increment=100,
-            width=8,
+            width=90,
+            height=26,
             textvariable=self.max_size_var,
-            command=self._on_max_size_changed
+            font=ctk.CTkFont(size=12)
         )
-        self.max_size_spin.pack(side="left", padx=(5, 2))
+        self.max_size_spin.pack(side="left", padx=(8, 4))
         self.max_size_spin.bind("<KeyRelease>", lambda e: self._on_max_size_changed())
         self.max_size_spin.bind("<FocusOut>", lambda e: self._on_max_size_focus_out())
-        tk.Label(limit_row, text="MB", anchor="w").pack(side="left")
+        ctk.CTkLabel(limit_row, text="MB", anchor="w", font=ctk.CTkFont(size=12)).pack(side="left")
         
-        tk.Label(
+        ctk.CTkLabel(
             limit_frame,
             text=f"超过该上限的文件将被拒绝上传（1-{MAX_FILE_SIZE_MB_LIMIT}MB）",
-            fg="gray",
-            font=("", 8),
+            text_color="gray",
+            font=ctk.CTkFont(size=10),
             anchor="w"
-        ).pack(fill="x", pady=(5, 0))
+        ).pack(fill="x", padx=12, pady=(2, 6))
         
-        startup_frame = tk.LabelFrame(self.settings_tab, text="启动", padx=10, pady=10)
-        startup_frame.pack(fill="x", padx=10, pady=5)
+        startup_frame = ctk.CTkFrame(self.settings_tab, corner_radius=10)
+        startup_frame.pack(fill="x", padx=4, pady=2)
+        
+        startup_title = ctk.CTkLabel(startup_frame, text="启动", font=ctk.CTkFont(size=13, weight="bold"))
+        startup_title.pack(anchor="w", padx=12, pady=(6, 2))
         
         self.auto_start_var = tk.BooleanVar(value=app_state.config.auto_start_server)
-        self.auto_start_check = tk.Checkbutton(
+        self.auto_start_check = ctk.CTkCheckBox(
             startup_frame,
             text="打开软件时自动启动服务",
             variable=self.auto_start_var,
-            anchor="w",
-            command=self._on_auto_start_toggle
+            command=self._on_auto_start_toggle,
+            font=ctk.CTkFont(size=12)
         )
-        self.auto_start_check.pack(fill="x")
+        self.auto_start_check.pack(fill="x", padx=12, pady=(1, 6))
         
-        update_frame = tk.LabelFrame(self.settings_tab, text="自动更新", padx=10, pady=10)
-        update_frame.pack(fill="x", padx=10, pady=5)
+        update_frame = ctk.CTkFrame(self.settings_tab, corner_radius=10)
+        update_frame.pack(fill="x", padx=4, pady=2)
+        
+        update_title = ctk.CTkLabel(update_frame, text="自动更新", font=ctk.CTkFont(size=13, weight="bold"))
+        update_title.pack(anchor="w", padx=12, pady=(6, 2))
         
         self.auto_update_var = tk.BooleanVar(value=app_state.config.auto_update_enabled)
-        self.auto_update_check = tk.Checkbutton(
+        self.auto_update_check = ctk.CTkCheckBox(
             update_frame,
             text="启动时自动检查更新",
             variable=self.auto_update_var,
-            anchor="w",
-            command=self._on_auto_update_toggle
+            command=self._on_auto_update_toggle,
+            font=ctk.CTkFont(size=12)
         )
-        self.auto_update_check.pack(fill="x")
+        self.auto_update_check.pack(fill="x", padx=12, pady=1)
         
-        check_btn_row = tk.Frame(update_frame)
-        check_btn_row.pack(fill="x", pady=(8, 0))
-        tk.Button(check_btn_row, text="立即检查更新", command=self._check_update_async).pack(side="left", fill="x", expand=True)
+        check_btn_row = ctk.CTkFrame(update_frame, fg_color="transparent")
+        check_btn_row.pack(fill="x", padx=12, pady=(6, 2))
+        ctk.CTkButton(check_btn_row, text="立即检查更新", command=self._check_update_async, height=28, font=ctk.CTkFont(size=12)).pack(side="left", fill="x", expand=True)
         
-        version_label = tk.Label(
+        ctk.CTkLabel(
             update_frame,
             text=f"当前版本: {APP_VERSION}",
-            fg="gray"
-        )
-        version_label.pack(pady=(8, 0))
+            text_color="gray",
+            font=ctk.CTkFont(size=11)
+        ).pack(pady=(4, 1))
         
         last_check = app_state.config.update_last_check
         if last_check:
             last_label_text = f"上次检查: {last_check}"
         else:
             last_label_text = "上次检查: 从未"
-        self.update_last_check_label = tk.Label(update_frame, text=last_label_text, fg="gray", font=("", 8))
-        self.update_last_check_label.pack()
+        self.update_last_check_label = ctk.CTkLabel(update_frame, text=last_label_text, text_color="gray", font=ctk.CTkFont(size=10))
+        self.update_last_check_label.pack(pady=(0, 2))
         
-        link_row = tk.Frame(update_frame)
-        link_row.pack(fill="x", pady=(5, 0))
-        repo_link = tk.Label(link_row, text="查看项目主页", fg="#2196F3", cursor="hand2")
+        link_row = ctk.CTkFrame(update_frame, fg_color="transparent")
+        link_row.pack(fill="x", padx=12, pady=(2, 6))
+        repo_link = ctk.CTkLabel(link_row, text="查看项目主页", text_color="#3b82f6", cursor="hand2", font=ctk.CTkFont(size=12, underline=True))
         repo_link.pack(side="left")
         repo_link.bind("<Button-1>", lambda e: webbrowser.open(GITEE_REPO_URL))
     
     def create_log_area(self):
-        log_frame = tk.LabelFrame(self.main_frame, text="日志", padx=3, pady=3)
-        log_frame.pack(fill=tk.BOTH, expand=True, pady=(5, 0))
+        log_frame = ctk.CTkFrame(self.main_frame, corner_radius=10)
+        log_frame.pack(fill=tk.BOTH, expand=True, pady=(4, 0))
         
-        log_scrollbar = tk.Scrollbar(log_frame)
-        log_scrollbar.pack(side=tk.RIGHT, fill=tk.Y)
+        log_title = ctk.CTkLabel(log_frame, text="日志", font=ctk.CTkFont(size=13, weight="bold"))
+        log_title.pack(anchor="w", padx=12, pady=(6, 1))
         
-        self.log_text = tk.Text(log_frame, height=8, yscrollcommand=log_scrollbar.set,
-                                state=tk.DISABLED, wrap="word",
-                                font=("Consolas", 8), bg="#1e1e1e", fg="#d4d4d4")
-        self.log_text.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
-        log_scrollbar.config(command=self.log_text.yview)
+        self.log_text = ctk.CTkTextbox(log_frame, height=140, wrap="word",
+                                state="disabled",
+                                font=ctk.CTkFont(family="Consolas", size=11),
+                                fg_color=("#1e1e1e", "#1e1e1e"),
+                                text_color="#d4d4d4",
+                                corner_radius=8)
+        self.log_text.pack(fill=tk.BOTH, expand=True, padx=8, pady=(0, 8))
         
-        self.log_text.tag_configure("INFO", foreground="#d4d4d4")
-        self.log_text.tag_configure("SUCCESS", foreground="#4ec9b0")
-        self.log_text.tag_configure("WARN", foreground="#dcdcaa")
-        self.log_text.tag_configure("ERROR", foreground="#f48771")
-        self.log_text.tag_configure("TIME", foreground="#6a9955")
+        self.log_text._textbox.tag_configure("INFO", foreground="#d4d4d4")
+        self.log_text._textbox.tag_configure("SUCCESS", foreground="#4ec9b0")
+        self.log_text._textbox.tag_configure("WARN", foreground="#dcdcaa")
+        self.log_text._textbox.tag_configure("ERROR", foreground="#f48771")
+        self.log_text._textbox.tag_configure("TIME", foreground="#6a9955")
         
         logger.set_ui(self.root, self.log_text, None)
     
     def create_status_bar(self):
-        status_frame = tk.Frame(self.root, bd=1, relief=tk.SUNKEN)
+        status_frame = ctk.CTkFrame(self.root, height=28, corner_radius=0, fg_color=("gray90", "gray15"))
         status_frame.pack(side=tk.BOTTOM, fill=tk.X)
         
-        self.status_label = tk.Label(status_frame, text="就绪", anchor="w", padx=5)
+        self.status_label = ctk.CTkLabel(status_frame, text="就绪", anchor="w", padx=10, font=ctk.CTkFont(size=11))
         self.status_label.pack(side=tk.LEFT, fill=tk.X, expand=True)
         
         logger.status_label = self.status_label
     
     def center_window(self):
         self.root.update_idletasks()
+        self.root.update()
         w = self.root.winfo_width()
         h = self.root.winfo_height()
-        x = (self.root.winfo_screenwidth() // 2) - (w // 2)
-        y = (self.root.winfo_screenheight() // 2) - (h // 2)
+
+        scale = self.root._get_window_scaling()
+        screen_w = self.root.winfo_screenwidth()
+        screen_h = self.root.winfo_screenheight()
+
+        work_x, work_y, work_w, work_h = 0, 0, screen_w, screen_h
+        if sys.platform == "win32":
+            try:
+                import ctypes
+                from ctypes import wintypes
+
+                class RECT(ctypes.Structure):
+                    _fields_ = [
+                        ("left", wintypes.LONG),
+                        ("top", wintypes.LONG),
+                        ("right", wintypes.LONG),
+                        ("bottom", wintypes.LONG),
+                    ]
+
+                user32 = ctypes.windll.user32
+                work_rect = RECT()
+                SPI_GETWORKAREA = 0x0030
+                if user32.SystemParametersInfoW(SPI_GETWORKAREA, 0, ctypes.byref(work_rect), 0):
+                    work_x = work_rect.left
+                    work_y = work_rect.top
+                    work_w = work_rect.right - work_rect.left
+                    work_h = work_rect.bottom - work_rect.top
+            except Exception:
+                pass
+
+        center_x = work_x + work_w // 2
+        center_y = work_y + work_h // 2
+        x = int(center_x - (w * scale) // 2)
+        y = int(center_y - (h * scale) // 2)
+
         self.root.geometry(f"{w}x{h}+{x}+{y}")
     
     def _toggle_port_input(self):
         if self.port_enabled_var.get():
-            self.port_entry.config(state=tk.NORMAL)
+            self.port_entry.configure(state="normal")
         else:
-            self.port_entry.config(state=tk.DISABLED)
+            self.port_entry.configure(state="disabled")
     
     def _on_port_changed(self):
         self._toggle_port_input()
@@ -2178,7 +2230,7 @@ class ServerUI:
         dir_path = filedialog.askdirectory(initialdir=app_state.config.save_directory)
         if dir_path:
             app_state.config.save_directory = dir_path
-            self.dir_label.config(text=self._truncate_path(dir_path))
+            self.dir_label.configure(text=self._truncate_path(dir_path))
             logger.append(f"工作目录已更改为: {dir_path}", "INFO")
     
     def open_directory(self):
@@ -2204,8 +2256,9 @@ class ServerUI:
         self.root.clipboard_clear()
         self.root.clipboard_append(self.url)
         self.root.update()
-        self.copy_hint.config(text="已复制到剪贴板")
-        self.root.after(1500, lambda: self.copy_hint.config(text=""))
+        self.copy_hint.configure(text="已复制到剪贴板")
+        self.copy_hint.pack(pady=(0, 2))
+        self.root.after(1500, lambda: self.copy_hint.pack_forget())
         logger.append("地址已复制到剪贴板", "INFO")
     
     def start_server(self):
@@ -2227,23 +2280,23 @@ class ServerUI:
         self.url = f"http://{local_ip}:{port}"
         self.current_port = port
         
-        self.url_label.config(text=self.url, fg="#000")
-        self.dir_label.config(text=self._truncate_path(app_state.config.save_directory))
+        self.url_label.configure(text=self.url, text_color=("black", "white"))
+        self.dir_label.configure(text=self._truncate_path(app_state.config.save_directory))
         
         if self.port_enabled_var.get():
-            self.port_entry.config(state=tk.NORMAL)
+            self.port_entry.configure(state="normal")
             self.port_entry.delete(0, tk.END)
             self.port_entry.insert(0, str(port))
-            self.port_entry.config(state=tk.DISABLED)
+            self.port_entry.configure(state="disabled")
         
         logger.append(f"正在启动服务: {self.url}", "INFO")
         
         self.server_thread = threading.Thread(target=self._run_server, args=(port,), daemon=True)
         self.server_thread.start()
         
-        self.start_button.config(state=tk.DISABLED)
-        self.stop_button.config(state=tk.NORMAL)
-        self.status_text.config(text="运行中", fg="green")
+        self.start_button.configure(state="disabled")
+        self.stop_button.configure(state="normal")
+        self.status_text.configure(text="运行中", text_color="#27ae60")
         self.server_running = True
         
         self._show_qr_code(self.url)
@@ -2263,9 +2316,9 @@ class ServerUI:
     
     def _on_server_error(self):
         self.server_running = False
-        self.start_button.config(state=tk.NORMAL)
-        self.stop_button.config(state=tk.DISABLED)
-        self.status_text.config(text="已停止", fg="red")
+        self.start_button.configure(state="normal")
+        self.stop_button.configure(state="disabled")
+        self.status_text.configure(text="已停止", text_color="#e74c3c")
     
     def stop_server(self):
         if not self.server_running:
@@ -2280,11 +2333,11 @@ class ServerUI:
             pass
         
         self.server_running = False
-        self.start_button.config(state=tk.NORMAL)
-        self.stop_button.config(state=tk.DISABLED)
-        self.status_text.config(text="已停止", fg="red")
-        self.url_label.config(text="服务已停止", fg="#666")
-        self.qr_label.config(image="", text="启动服务后显示二维码", fg="#999")
+        self.start_button.configure(state="normal")
+        self.stop_button.configure(state="disabled")
+        self.status_text.configure(text="已停止", text_color="#e74c3c")
+        self.url_label.configure(text="服务已停止", text_color=("gray40", "gray60"))
+        self.qr_label.configure(image="", text="启动服务后\n显示二维码", text_color="gray")
         self.qr_label.place(relx=0.5, rely=0.5, anchor="center")
         self.qr_label.image = None
         
@@ -2295,12 +2348,11 @@ class ServerUI:
             qr_img = get_qr_image(url)
             qr_img = qr_img.resize((120, 120))
             
-            from PIL import ImageTk
-            qr_tk = ImageTk.PhotoImage(qr_img)
+            qr_ctk = ctk.CTkImage(light_image=qr_img, dark_image=qr_img, size=(120, 120))
             
-            self.qr_label.config(image=qr_tk, text="")
+            self.qr_label.configure(image=qr_ctk, text="")
             self.qr_label.place(relx=0.5, rely=0.5, anchor="center")
-            self.qr_label.image = qr_tk
+            self.qr_label.image = qr_ctk
             
             logger.append("二维码已生成", "SUCCESS")
         except Exception as e:
@@ -2325,7 +2377,7 @@ class ServerUI:
     def _mark_update_checked(self):
         today_str = datetime.now().date().strftime("%Y-%m-%d")
         app_state.config.update_last_check = today_str
-        self.update_last_check_label.config(text=f"上次检查: {today_str}")
+        self.update_last_check_label.configure(text=f"上次检查: {today_str}")
     
     def _start_update_check(self):
         if app_state.config.auto_update_enabled and self._should_check_update():
@@ -2475,29 +2527,29 @@ class ServerUI:
         else:
             download_path = os.path.join(tempfile.gettempdir(), file_name)
         
-        download_window = tk.Toplevel(self.root)
+        download_window = ctk.CTkToplevel(self.root)
         download_window.title("正在下载更新")
-        download_window.geometry("380x120")
+        download_window.geometry("380x140")
         download_window.resizable(False, False)
         download_window.transient(self.root)
         download_window.grab_set()
         download_window.update_idletasks()
         x = self.root.winfo_x() + (self.root.winfo_width() // 2) - 190
-        y = self.root.winfo_y() + (self.root.winfo_height() // 2) - 60
-        download_window.geometry(f"380x120+{x}+{y}")
+        y = self.root.winfo_y() + (self.root.winfo_height() // 2) - 70
+        download_window.geometry(f"380x140+{x}+{y}")
         
-        tk.Label(download_window, text=f"正在下载 {remote_label} ...", font=("", 10)).pack(pady=(12, 4))
-        progress_var = tk.DoubleVar(value=0)
-        progress_bar = ttk.Progressbar(download_window, variable=progress_var, maximum=100, length=340)
+        ctk.CTkLabel(download_window, text=f"正在下载 {remote_label} ...", font=ctk.CTkFont(size=13)).pack(pady=(16, 6))
+        progress_bar = ctk.CTkProgressBar(download_window, width=340, height=16)
+        progress_bar.set(0)
         progress_bar.pack(pady=4)
-        status_label = tk.Label(download_window, text="准备中...", fg="gray")
+        status_label = ctk.CTkLabel(download_window, text="准备中...", text_color="gray", font=ctk.CTkFont(size=12))
         status_label.pack()
         download_cancelled = threading.Event()
         
         def download_worker():
             try:
                 self._download_file_with_progress(
-                    download_url, download_path, progress_var, status_label, download_cancelled
+                    download_url, download_path, progress_bar, status_label, download_cancelled
                 )
                 if download_cancelled.is_set():
                     try:
@@ -2508,7 +2560,7 @@ class ServerUI:
 
                 final_exe_path = download_path
                 if asset_type == "zip" and current_exe:
-                    self.root.after(0, lambda: status_label.config(text="正在解压..."))
+                    self.root.after(0, lambda: status_label.configure(text="正在解压..."))
                     extracted = self._extract_exe_from_zip(download_path, exe_dir)
                     try:
                         os.remove(download_path)
@@ -2538,7 +2590,7 @@ class ServerUI:
         
         threading.Thread(target=download_worker, daemon=True).start()
     
-    def _download_file_with_progress(self, url, dest_path, progress_var, status_label, cancel_event):
+    def _download_file_with_progress(self, url, dest_path, progress_bar, status_label, cancel_event):
         downloaded = 0
         mode = "wb"
         total_size = 0
@@ -2580,7 +2632,7 @@ class ServerUI:
             mode = "wb"
 
         try:
-            self.root.after(0, lambda: status_label.config(
+            self.root.after(0, lambda: status_label.configure(
                 text=f"下载中... {self._format_size(0)}/{self._format_size(total_size)}"
             ))
 
@@ -2598,12 +2650,12 @@ class ServerUI:
                             if pct != last_progress:
                                 last_progress = pct
                                 self.root.after(0, lambda p=pct, d=downloaded, t=total_size: (
-                                    progress_var.set(p),
-                                    status_label.config(text=f"下载中... {self._format_size(d)}/{self._format_size(t)} ({p}%)")
+                                    progress_bar.set(p / 100),
+                                    status_label.configure(text=f"下载中... {self._format_size(d)}/{self._format_size(t)} ({p}%)")
                                 ))
 
-            self.root.after(0, lambda: progress_var.set(100))
-            self.root.after(0, lambda: status_label.config(text="下载完成!"))
+            self.root.after(0, lambda: progress_bar.set(1.0))
+            self.root.after(0, lambda: status_label.configure(text="下载完成!"))
         finally:
             resp.close()
     
