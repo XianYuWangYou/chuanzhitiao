@@ -35,7 +35,7 @@ from PIL import Image
 
 MAX_FILE_SIZE_MB_DEFAULT = 500
 MAX_FILE_SIZE_MB_LIMIT = 10240
-APP_VERSION = "20261117"
+APP_VERSION = "20261118"
 APP_NAME = "FileTransfer"
 GITEE_OWNER = "xianyuwangyou"
 GITEE_REPO = "file-transfer"
@@ -1910,16 +1910,26 @@ def find_available_port() -> int:
 
 class ServerUI:
     
+    ACCENT_COLOR = "#0078d7"
+    ACCENT_HOVER = "#106ebe"
+    BG_CONTENT = ("#f3f3f3", "#202020")
+    BG_SIDEBAR = ("#fafafa", "#2b2b2b")
+    BG_CARD = ("#ffffff", "#2d2d2d")
+    BG_NAV_HOVER = ("#e5e5e5", "#3a3a3a")
+    BG_NAV_ACTIVE = ("#e5f1fb", "#2a3f4f")
+    TEXT_PRIMARY = ("#000000", "#ffffff")
+    TEXT_SECONDARY = ("#616161", "#a0a0a0")
+
     def __init__(self):
         ctk.set_appearance_mode("system")
         ctk.set_default_color_theme("blue")
-        
+
         self.root = ctk.CTk()
         self.root.attributes('-alpha', 0.0)
         self.root.title(f"{APP_NAME} v{APP_VERSION}")
-        self.root.geometry("340x680")
-        self.root.minsize(340, 680)
-        
+        self.root.geometry("760x680")
+        self.root.minsize(680, 560)
+
         try:
             root_dir = os.path.dirname(os.path.abspath(__file__))
             icon_path = os.path.join(root_dir, 'app_icon.ico')
@@ -1927,7 +1937,7 @@ class ServerUI:
                 self.root.iconbitmap(icon_path)
         except Exception:
             pass
-        
+
         self.server_thread = None
         self.server_running = False
         self.url = ""
@@ -1935,27 +1945,110 @@ class ServerUI:
         self.update_available = False
         self.latest_release_data = None
         self.current_version_date = _get_current_version_date()
-        
-        self.main_frame = ctk.CTkFrame(self.root, fg_color="transparent")
-        self.main_frame.pack(fill=tk.BOTH, expand=True, padx=10, pady=10)
-        
-        self.notebook = ctk.CTkTabview(self.main_frame, corner_radius=10)
-        self.notebook.pack(fill=tk.X, expand=False)
-        
-        self.create_service_tab()
-        self.create_settings_tab()
-        
+
+        self._nav_buttons = {}
+        self._pages = {}
+        self._current_page = None
+
+        self._build_layout()
+
+        self.create_service_page()
+        self.create_settings_page()
         self.create_log_area()
-        
         self.create_status_bar()
-        
+
+        self._show_page("service")
+
         self.center_window()
         self.root.attributes('-alpha', 1.0)
-        
+
         self.root.after(500, self._start_update_check)
         self.root.after(800, self._maybe_auto_start_server)
-        
+
         self.root.protocol("WM_DELETE_WINDOW", self.on_close)
+
+    def _build_layout(self):
+        self.root.configure(fg_color=self.BG_CONTENT)
+
+        body = ctk.CTkFrame(self.root, fg_color="transparent")
+        body.pack(fill=tk.BOTH, expand=True)
+
+        self.sidebar = ctk.CTkFrame(body, width=180, corner_radius=0, fg_color=self.BG_SIDEBAR)
+        self.sidebar.pack(side=tk.LEFT, fill=tk.Y)
+        self.sidebar.pack_propagate(False)
+
+        brand = ctk.CTkFrame(self.sidebar, fg_color="transparent", height=56)
+        brand.pack(fill=tk.X, pady=(14, 6))
+        ctk.CTkLabel(
+            brand,
+            text="FileTransfer",
+            font=ctk.CTkFont(family="Segoe UI", size=15, weight="bold"),
+            text_color=self.TEXT_PRIMARY,
+        ).pack(anchor="w", padx=18)
+
+        self.nav_container = ctk.CTkFrame(self.sidebar, fg_color="transparent")
+        self.nav_container.pack(fill=tk.X, pady=(4, 0))
+
+        self.content_frame = ctk.CTkFrame(body, fg_color="transparent")
+        self.content_frame.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+
+        self.header = ctk.CTkFrame(self.content_frame, fg_color="transparent", height=56)
+        self.header.pack(fill=tk.X, padx=24, pady=(16, 0))
+        self.header.pack_propagate(False)
+
+        self.page_title = ctk.CTkLabel(
+            self.header,
+            text="",
+            font=ctk.CTkFont(family="Segoe UI", size=20, weight="bold"),
+            text_color=self.TEXT_PRIMARY,
+            anchor="w",
+        )
+        self.page_title.pack(side=tk.LEFT, anchor="s")
+
+        self.page_container = ctk.CTkFrame(self.content_frame, fg_color="transparent")
+        self.page_container.pack(fill=tk.BOTH, expand=True, padx=24, pady=(12, 12))
+
+    def _add_nav_item(self, key, label, icon):
+        btn = ctk.CTkButton(
+            self.nav_container,
+            text=f"  {icon}   {label}",
+            anchor="w",
+            height=40,
+            corner_radius=4,
+            fg_color="transparent",
+            hover_color=self.BG_NAV_HOVER,
+            text_color=self.TEXT_PRIMARY,
+            font=ctk.CTkFont(family="Segoe UI", size=13),
+            command=lambda: self._show_page(key),
+        )
+        btn.pack(fill=tk.X, padx=8, pady=1)
+        self._nav_buttons[key] = btn
+
+    def _show_page(self, key):
+        for k, frame in self._pages.items():
+            frame.pack_forget()
+        for k, btn in self._nav_buttons.items():
+            if k == key:
+                btn.configure(fg_color=self.BG_NAV_ACTIVE, text_color=self.ACCENT_COLOR)
+            else:
+                btn.configure(fg_color="transparent", text_color=self.TEXT_PRIMARY)
+        if key in self._pages:
+            self._pages[key].pack(fill=tk.BOTH, expand=True)
+        titles = {"service": "服务", "settings": "设置", "log": "日志"}
+        self.page_title.configure(text=titles.get(key, ""))
+        self._current_page = key
+
+    def _make_card(self, parent, title=None):
+        card = ctk.CTkFrame(parent, fg_color=self.BG_CARD, corner_radius=6, border_width=1, border_color=("#e5e5e5", "#404040"))
+        card.pack(fill=tk.X, pady=(0, 12))
+        if title:
+            ctk.CTkLabel(
+                card,
+                text=title,
+                font=ctk.CTkFont(family="Segoe UI", size=14, weight="bold"),
+                text_color=self.TEXT_PRIMARY,
+            ).pack(anchor="w", padx=16, pady=(12, 4))
+        return card
     
     def _truncate_path(self, path: str, max_len: int = 14) -> str:
         if len(path) <= max_len:
@@ -1964,190 +2057,175 @@ class ServerUI:
         tail = path[-(max_len // 2):]
         return f"{head}...{tail}"
     
-    def create_service_tab(self):
-        self.notebook.add("服务")
-        self.service_tab = self.notebook.tab("服务")
-        
-        url_frame = ctk.CTkFrame(self.service_tab, corner_radius=10)
-        url_frame.pack(fill="x", padx=4, pady=(2, 2))
-        
-        url_title = ctk.CTkLabel(url_frame, text="访问地址", font=ctk.CTkFont(size=13, weight="bold"))
-        url_title.pack(anchor="w", padx=12, pady=(1, 1))
-        
-        self.qr_container = ctk.CTkFrame(url_frame, width=110, height=110, corner_radius=8, fg_color=("gray90", "gray20"))
-        self.qr_container.pack(pady=2)
+    def create_service_page(self):
+        self._add_nav_item("service", "服务", "📁")
+        page = ctk.CTkScrollableFrame(self.page_container, fg_color="transparent", corner_radius=0)
+        self._pages["service"] = page
+
+        url_card = self._make_card(page, "访问地址")
+        qr_row = ctk.CTkFrame(url_card, fg_color="transparent")
+        qr_row.pack(fill=tk.X, padx=16, pady=(4, 8))
+
+        self.qr_container = ctk.CTkFrame(qr_row, width=120, height=120, corner_radius=6, fg_color=("#f0f0f0", "#3a3a3a"))
+        self.qr_container.pack(side=tk.LEFT, padx=(0, 16))
         self.qr_container.pack_propagate(False)
-        
-        self.qr_label = ctk.CTkLabel(self.qr_container, text="启动服务后\n显示二维码", text_color="gray", font=ctk.CTkFont(size=11))
+
+        self.qr_label = ctk.CTkLabel(self.qr_container, text="启动服务后\n显示二维码", text_color=self.TEXT_SECONDARY, font=ctk.CTkFont(family="Segoe UI", size=11))
         self.qr_label.place(relx=0.5, rely=0.5, anchor="center")
-        
-        self.url_label = ctk.CTkLabel(url_frame, text="点击「启动服务」开始", font=ctk.CTkFont(size=12), text_color=("gray40", "gray60"), cursor="hand2")
-        self.url_label.pack(pady=1)
+
+        url_col = ctk.CTkFrame(qr_row, fg_color="transparent")
+        url_col.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        self.url_label = ctk.CTkLabel(url_col, text="点击「启动服务」开始", font=ctk.CTkFont(family="Segoe UI", size=14, weight="bold"), text_color=self.ACCENT_COLOR, cursor="hand2", anchor="w")
+        self.url_label.pack(anchor="w", pady=(10, 4))
         self.url_label.bind("<Button-1>", lambda e: self.copy_url())
-        
-        self.copy_hint = ctk.CTkLabel(url_frame, text="已复制到剪贴板", text_color="#2fa572", font=ctk.CTkFont(size=11))
-        
-        info_frame = ctk.CTkFrame(self.service_tab, corner_radius=10)
-        info_frame.pack(fill="x", padx=4, pady=0)
-        
-        info_title = ctk.CTkLabel(info_frame, text="状态信息", font=ctk.CTkFont(size=13, weight="bold"))
-        info_title.pack(anchor="w", padx=12, pady=(0, 0))
-        
-        row1 = ctk.CTkFrame(info_frame, fg_color="transparent")
-        row1.pack(fill="x", padx=12, pady=1)
-        ctk.CTkLabel(row1, text="保存目录:", width=70, anchor="w", font=ctk.CTkFont(size=12)).pack(side="left")
-        ctk.CTkButton(row1, text="打开", command=self.open_directory, width=48, height=24, font=ctk.CTkFont(size=11)).pack(side="right", padx=(3, 0))
-        ctk.CTkButton(row1, text="浏览", command=self.browse_directory, width=48, height=24, font=ctk.CTkFont(size=11)).pack(side="right", padx=3)
-        self.dir_label = ctk.CTkLabel(row1, text=self._truncate_path(app_state.config.save_directory), anchor="w", text_color=("gray30", "gray70"), font=ctk.CTkFont(size=12))
-        self.dir_label.pack(side="left", fill="x", expand=True)
-        
-        row2 = ctk.CTkFrame(info_frame, fg_color="transparent")
-        row2.pack(fill="x", padx=12, pady=1)
+        ctk.CTkLabel(url_col, text="手机扫描二维码或点击地址复制，在浏览器中打开", text_color=self.TEXT_SECONDARY, font=ctk.CTkFont(family="Segoe UI", size=11), anchor="w").pack(anchor="w")
+        self.copy_hint = ctk.CTkLabel(url_col, text="已复制到剪贴板", text_color="#2fa572", font=ctk.CTkFont(family="Segoe UI", size=11), anchor="w")
+
+        info_card = self._make_card(page, "状态信息")
+
+        row1 = ctk.CTkFrame(info_card, fg_color="transparent")
+        row1.pack(fill=tk.X, padx=16, pady=6)
+        ctk.CTkLabel(row1, text="保存目录", width=80, anchor="w", font=ctk.CTkFont(family="Segoe UI", size=13), text_color=self.TEXT_PRIMARY).pack(side=tk.LEFT)
+        self.dir_label = ctk.CTkLabel(row1, text=self._truncate_path(app_state.config.save_directory, 24), anchor="w", text_color=self.TEXT_SECONDARY, font=ctk.CTkFont(family="Segoe UI", size=13))
+        self.dir_label.pack(side=tk.LEFT, fill=tk.X, expand=True)
+        ctk.CTkButton(row1, text="浏览", command=self.browse_directory, width=60, height=26, corner_radius=4, font=ctk.CTkFont(family="Segoe UI", size=12), fg_color=("#f0f0f0", "#3a3a3a"), hover_color=self.BG_NAV_HOVER, text_color=self.TEXT_PRIMARY).pack(side=tk.RIGHT, padx=(4, 0))
+        ctk.CTkButton(row1, text="打开", command=self.open_directory, width=60, height=26, corner_radius=4, font=ctk.CTkFont(family="Segoe UI", size=12), fg_color=self.ACCENT_COLOR, hover_color=self.ACCENT_HOVER).pack(side=tk.RIGHT)
+
+        row2 = ctk.CTkFrame(info_card, fg_color="transparent")
+        row2.pack(fill=tk.X, padx=16, pady=6)
+        ctk.CTkLabel(row2, text="固定端口", width=80, anchor="w", font=ctk.CTkFont(family="Segoe UI", size=13), text_color=self.TEXT_PRIMARY).pack(side=tk.LEFT)
         self.port_enabled_var = tk.BooleanVar(value=app_state.config.fixed_port_enabled)
-        ctk.CTkCheckBox(row2, text="固定端口", variable=self.port_enabled_var, command=self._on_port_changed, font=ctk.CTkFont(size=12)).pack(side="left")
-        self.port_entry = ctk.CTkEntry(row2, width=80, height=26, font=ctk.CTkFont(size=12))
-        self.port_entry.pack(side="left", padx=8)
+        ctk.CTkCheckBox(row2, text="", variable=self.port_enabled_var, command=self._on_port_changed, width=24, checkbox_width=18, checkbox_height=18).pack(side=tk.LEFT)
+        self.port_entry = ctk.CTkEntry(row2, width=90, height=28, corner_radius=4, font=ctk.CTkFont(family="Segoe UI", size=13))
+        self.port_entry.pack(side=tk.LEFT, padx=8)
         self.port_entry.insert(0, str(app_state.config.fixed_port))
         self.port_entry.bind("<KeyRelease>", lambda e: self._on_port_changed())
         self.port_entry.bind("<FocusOut>", lambda e: self._on_port_changed())
         self._toggle_port_input()
-        
-        row3 = ctk.CTkFrame(info_frame, fg_color="transparent")
-        row3.pack(fill="x", padx=12, pady=(1, 6))
-        ctk.CTkLabel(row3, text="运行状态:", width=70, anchor="w", font=ctk.CTkFont(size=12)).pack(side="left")
-        self.status_text = ctk.CTkLabel(row3, text="未启动", text_color="#e74c3c", anchor="w", font=ctk.CTkFont(size=12, weight="bold"))
-        self.status_text.pack(side="left")
-        
-        btn_frame = ctk.CTkFrame(self.service_tab, fg_color="transparent")
-        btn_frame.pack(pady=6)
-        
-        self.start_button = ctk.CTkButton(btn_frame, text="启动服务", command=self.start_server, width=105, height=32, font=ctk.CTkFont(size=13, weight="bold"), fg_color="#27ae60", hover_color="#219a52")
-        self.start_button.pack(side="left", padx=5)
-        
-        self.stop_button = ctk.CTkButton(btn_frame, text="停止服务", command=self.stop_server, width=105, height=32, font=ctk.CTkFont(size=13, weight="bold"), fg_color="#e74c3c", hover_color="#c0392b", state="disabled")
-        self.stop_button.pack(side="left", padx=5)
+
+        row3 = ctk.CTkFrame(info_card, fg_color="transparent")
+        row3.pack(fill=tk.X, padx=16, pady=(6, 14))
+        ctk.CTkLabel(row3, text="运行状态", width=80, anchor="w", font=ctk.CTkFont(family="Segoe UI", size=13), text_color=self.TEXT_PRIMARY).pack(side=tk.LEFT)
+        self.status_text = ctk.CTkLabel(row3, text="未启动", text_color="#e74c3c", anchor="w", font=ctk.CTkFont(family="Segoe UI", size=13, weight="bold"))
+        self.status_text.pack(side=tk.LEFT)
+
+        btn_card = self._make_card(page)
+        btn_row = ctk.CTkFrame(btn_card, fg_color="transparent")
+        btn_row.pack(fill=tk.X, padx=16, pady=12)
+        self.start_button = ctk.CTkButton(btn_row, text="启动服务", command=self.start_server, width=120, height=34, corner_radius=4, font=ctk.CTkFont(family="Segoe UI", size=13, weight="bold"), fg_color="#27ae60", hover_color="#219a52")
+        self.start_button.pack(side=tk.LEFT, padx=(0, 10))
+        self.stop_button = ctk.CTkButton(btn_row, text="停止服务", command=self.stop_server, width=120, height=34, corner_radius=4, font=ctk.CTkFont(family="Segoe UI", size=13, weight="bold"), fg_color="#e74c3c", hover_color="#c0392b", state="disabled")
+        self.stop_button.pack(side=tk.LEFT)
     
-    def create_settings_tab(self):
-        self.notebook.add("设置")
-        self.settings_tab = self.notebook.tab("设置")
-        
-        limit_frame = ctk.CTkFrame(self.settings_tab, corner_radius=10)
-        limit_frame.pack(fill="x", padx=4, pady=(4, 4))
-        
-        limit_title = ctk.CTkLabel(limit_frame, text="传输限制", font=ctk.CTkFont(size=13, weight="bold"))
-        limit_title.pack(anchor="w", padx=12, pady=(6, 2))
-        
-        limit_row = ctk.CTkFrame(limit_frame, fg_color="transparent")
-        limit_row.pack(fill="x", padx=12, pady=1)
-        ctk.CTkLabel(limit_row, text="单个文件大小上限:", anchor="w", font=ctk.CTkFont(size=12)).pack(side="left")
+    def create_settings_page(self):
+        self._add_nav_item("settings", "设置", "⚙️")
+        page = ctk.CTkScrollableFrame(self.page_container, fg_color="transparent", corner_radius=0)
+        self._pages["settings"] = page
+
+        limit_card = self._make_card(page, "传输限制")
+        limit_row = ctk.CTkFrame(limit_card, fg_color="transparent")
+        limit_row.pack(fill=tk.X, padx=16, pady=(2, 2))
+        ctk.CTkLabel(limit_row, text="单个文件大小上限", anchor="w", font=ctk.CTkFont(family="Segoe UI", size=13), text_color=self.TEXT_PRIMARY).pack(side=tk.LEFT, fill=tk.X, expand=True)
         self.max_size_var = tk.StringVar(value=str(app_state.config.max_file_size_mb))
         self.max_size_spin = ctk.CTkEntry(
             limit_row,
             width=90,
-            height=26,
+            height=28,
+            corner_radius=4,
             textvariable=self.max_size_var,
-            font=ctk.CTkFont(size=12)
+            font=ctk.CTkFont(family="Segoe UI", size=13),
         )
-        self.max_size_spin.pack(side="left", padx=(8, 4))
+        self.max_size_spin.pack(side=tk.LEFT, padx=(8, 6))
         self.max_size_spin.bind("<KeyRelease>", lambda e: self._on_max_size_changed())
         self.max_size_spin.bind("<FocusOut>", lambda e: self._on_max_size_focus_out())
-        ctk.CTkLabel(limit_row, text="MB", anchor="w", font=ctk.CTkFont(size=12)).pack(side="left")
-        
+        ctk.CTkLabel(limit_row, text="MB", anchor="w", font=ctk.CTkFont(family="Segoe UI", size=13), text_color=self.TEXT_SECONDARY).pack(side=tk.LEFT)
+
         ctk.CTkLabel(
-            limit_frame,
+            limit_card,
             text=f"超过该上限的文件将被拒绝上传（1-{MAX_FILE_SIZE_MB_LIMIT}MB）",
-            text_color="gray",
-            font=ctk.CTkFont(size=10),
-            anchor="w"
-        ).pack(fill="x", padx=12, pady=(2, 6))
-        
-        startup_frame = ctk.CTkFrame(self.settings_tab, corner_radius=10)
-        startup_frame.pack(fill="x", padx=4, pady=2)
-        
-        startup_title = ctk.CTkLabel(startup_frame, text="启动", font=ctk.CTkFont(size=13, weight="bold"))
-        startup_title.pack(anchor="w", padx=12, pady=(6, 2))
-        
+            text_color=self.TEXT_SECONDARY,
+            font=ctk.CTkFont(family="Segoe UI", size=11),
+            anchor="w",
+        ).pack(fill=tk.X, padx=16, pady=(2, 14))
+
+        startup_card = self._make_card(page, "启动")
         self.auto_start_var = tk.BooleanVar(value=app_state.config.auto_start_server)
         self.auto_start_check = ctk.CTkCheckBox(
-            startup_frame,
+            startup_card,
             text="打开软件时自动启动服务",
             variable=self.auto_start_var,
             command=self._on_auto_start_toggle,
-            font=ctk.CTkFont(size=12)
+            font=ctk.CTkFont(family="Segoe UI", size=13),
+            checkbox_width=18,
+            checkbox_height=18,
         )
-        self.auto_start_check.pack(fill="x", padx=12, pady=(1, 6))
-        
-        update_frame = ctk.CTkFrame(self.settings_tab, corner_radius=10)
-        update_frame.pack(fill="x", padx=4, pady=2)
-        
-        update_title = ctk.CTkLabel(update_frame, text="自动更新", font=ctk.CTkFont(size=13, weight="bold"))
-        update_title.pack(anchor="w", padx=12, pady=(6, 2))
-        
+        self.auto_start_check.pack(fill=tk.X, padx=16, pady=(2, 14))
+
+        update_card = self._make_card(page, "自动更新")
         self.auto_update_var = tk.BooleanVar(value=app_state.config.auto_update_enabled)
         self.auto_update_check = ctk.CTkCheckBox(
-            update_frame,
+            update_card,
             text="启动时自动检查更新",
             variable=self.auto_update_var,
             command=self._on_auto_update_toggle,
-            font=ctk.CTkFont(size=12)
+            font=ctk.CTkFont(family="Segoe UI", size=13),
+            checkbox_width=18,
+            checkbox_height=18,
         )
-        self.auto_update_check.pack(fill="x", padx=12, pady=1)
-        
-        check_btn_row = ctk.CTkFrame(update_frame, fg_color="transparent")
-        check_btn_row.pack(fill="x", padx=12, pady=(6, 2))
-        ctk.CTkButton(check_btn_row, text="立即检查更新", command=self._check_update_async, height=28, font=ctk.CTkFont(size=12)).pack(side="left", fill="x", expand=True)
-        
+        self.auto_update_check.pack(fill=tk.X, padx=16, pady=(2, 8))
+
+        check_btn_row = ctk.CTkFrame(update_card, fg_color="transparent")
+        check_btn_row.pack(fill=tk.X, padx=16, pady=(4, 8))
+        ctk.CTkButton(check_btn_row, text="立即检查更新", command=self._check_update_async, height=30, corner_radius=4, font=ctk.CTkFont(family="Segoe UI", size=12), fg_color=self.ACCENT_COLOR, hover_color=self.ACCENT_HOVER).pack(side=tk.LEFT)
+
         ctk.CTkLabel(
-            update_frame,
+            update_card,
             text=f"当前版本: {APP_VERSION}",
-            text_color="gray",
-            font=ctk.CTkFont(size=11)
-        ).pack(pady=(4, 1))
-        
+            text_color=self.TEXT_SECONDARY,
+            font=ctk.CTkFont(family="Segoe UI", size=12),
+        ).pack(anchor="w", padx=16, pady=(4, 1))
+
         last_check = app_state.config.update_last_check
-        if last_check:
-            last_label_text = f"上次检查: {last_check}"
-        else:
-            last_label_text = "上次检查: 从未"
-        self.update_last_check_label = ctk.CTkLabel(update_frame, text=last_label_text, text_color="gray", font=ctk.CTkFont(size=10))
-        self.update_last_check_label.pack(pady=(0, 2))
-        
-        link_row = ctk.CTkFrame(update_frame, fg_color="transparent")
-        link_row.pack(fill="x", padx=12, pady=(2, 6))
-        repo_link = ctk.CTkLabel(link_row, text="查看项目主页", text_color="#3b82f6", cursor="hand2", font=ctk.CTkFont(size=12, underline=True))
-        repo_link.pack(side="left")
+        last_label_text = f"上次检查: {last_check}" if last_check else "上次检查: 从未"
+        self.update_last_check_label = ctk.CTkLabel(update_card, text=last_label_text, text_color=self.TEXT_SECONDARY, font=ctk.CTkFont(family="Segoe UI", size=11))
+        self.update_last_check_label.pack(anchor="w", padx=16, pady=(0, 6))
+
+        link_row = ctk.CTkFrame(update_card, fg_color="transparent")
+        link_row.pack(fill=tk.X, padx=16, pady=(2, 14))
+        repo_link = ctk.CTkLabel(link_row, text="查看项目主页 →", text_color=self.ACCENT_COLOR, cursor="hand2", font=ctk.CTkFont(family="Segoe UI", size=12, underline=True))
+        repo_link.pack(side=tk.LEFT)
         repo_link.bind("<Button-1>", lambda e: webbrowser.open(GITEE_REPO_URL))
-    
+
     def create_log_area(self):
-        log_frame = ctk.CTkFrame(self.main_frame, corner_radius=10)
-        log_frame.pack(fill=tk.BOTH, expand=True, pady=(4, 0))
-        
-        log_title = ctk.CTkLabel(log_frame, text="日志", font=ctk.CTkFont(size=13, weight="bold"))
-        log_title.pack(anchor="w", padx=12, pady=(6, 1))
-        
-        self.log_text = ctk.CTkTextbox(log_frame, height=140, wrap="word",
+        self._add_nav_item("log", "日志", "📄")
+        page = ctk.CTkFrame(self.page_container, fg_color="transparent")
+        self._pages["log"] = page
+
+        self.log_text = ctk.CTkTextbox(page, wrap="word",
                                 state="disabled",
                                 font=ctk.CTkFont(family="Consolas", size=11),
                                 fg_color=("#1e1e1e", "#1e1e1e"),
                                 text_color="#d4d4d4",
-                                corner_radius=8)
-        self.log_text.pack(fill=tk.BOTH, expand=True, padx=8, pady=(0, 8))
-        
+                                corner_radius=6,
+                                border_width=1,
+                                border_color=("#404040", "#404040"))
+        self.log_text.pack(fill=tk.BOTH, expand=True)
+
         self.log_text._textbox.tag_configure("INFO", foreground="#d4d4d4")
         self.log_text._textbox.tag_configure("SUCCESS", foreground="#4ec9b0")
         self.log_text._textbox.tag_configure("WARN", foreground="#dcdcaa")
         self.log_text._textbox.tag_configure("ERROR", foreground="#f48771")
         self.log_text._textbox.tag_configure("TIME", foreground="#6a9955")
-        
+
         logger.set_ui(self.root, self.log_text, None)
     
     def create_status_bar(self):
-        status_frame = ctk.CTkFrame(self.root, height=28, corner_radius=0, fg_color=("gray90", "gray15"))
+        status_frame = ctk.CTkFrame(self.root, height=28, corner_radius=0, fg_color=("#e5e5e5", "#1a1a1a"), border_width=1, border_color=("#d0d0d0", "#333333"))
         status_frame.pack(side=tk.BOTTOM, fill=tk.X)
-        
-        self.status_label = ctk.CTkLabel(status_frame, text="就绪", anchor="w", padx=10, font=ctk.CTkFont(size=11))
+
+        self.status_label = ctk.CTkLabel(status_frame, text="就绪", anchor="w", padx=14, font=ctk.CTkFont(family="Segoe UI", size=11), text_color=self.TEXT_SECONDARY)
         self.status_label.pack(side=tk.LEFT, fill=tk.X, expand=True)
-        
+
         logger.status_label = self.status_label
     
     def center_window(self):
@@ -2259,7 +2337,7 @@ class ServerUI:
         self.root.clipboard_append(self.url)
         self.root.update()
         self.copy_hint.configure(text="已复制到剪贴板")
-        self.copy_hint.pack(pady=(0, 2))
+        self.copy_hint.pack(anchor="w", pady=(4, 0))
         self.root.after(1500, lambda: self.copy_hint.pack_forget())
         logger.append("地址已复制到剪贴板", "INFO")
     
@@ -2379,7 +2457,10 @@ class ServerUI:
     def _mark_update_checked(self):
         today_str = datetime.now().date().strftime("%Y-%m-%d")
         app_state.config.update_last_check = today_str
-        self.update_last_check_label.configure(text=f"上次检查: {today_str}")
+        def _update_label():
+            if hasattr(self, "update_last_check_label"):
+                self.update_last_check_label.configure(text=f"上次检查: {today_str}")
+        self.root.after(0, _update_label)
     
     def _start_update_check(self):
         if app_state.config.auto_update_enabled and self._should_check_update():
@@ -2453,8 +2534,7 @@ class ServerUI:
                     self.root.after(0, lambda: messagebox.showinfo("检查更新", "获取版本信息失败，请检查网络连接"))
                 return
             
-            if manual:
-                self._mark_update_checked()
+            self._mark_update_checked()
             
             exe_asset, asset_type = self._find_update_asset(data)
             if exe_asset is None:
