@@ -35,7 +35,7 @@ from PIL import Image
 
 MAX_FILE_SIZE_MB_DEFAULT = 500
 MAX_FILE_SIZE_MB_LIMIT = 10240
-APP_VERSION = "20261118"
+APP_VERSION = "20261120"
 APP_NAME = "FileTransfer"
 GITEE_OWNER = "xianyuwangyou"
 GITEE_REPO = "file-transfer"
@@ -1887,8 +1887,14 @@ def get_qr_image(url: str):
     qr.make(fit=True)
     return qr.make_image(fill_color="black", back_color="white").convert("RGB")
 
+def _circled_index(n: int) -> str:
+    """返回带圈数字序号（1→①），超过 20 回退为普通数字"""
+    if 1 <= n <= 20:
+        return chr(0x2460 + n - 1)
+    return str(n)
+
 def get_local_ip() -> str:
-    """获取本机局域网IP"""
+    """获取本机局域网IP（默认路由对应的主 IP）"""
     try:
         s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         s.connect(("8.8.8.8", 80))
@@ -1897,6 +1903,103 @@ def get_local_ip() -> str:
         return ip
     except Exception:
         return "127.0.0.1"
+
+def _is_valid_lan_ip(ip: str) -> bool:
+    """判断是否为可用的局域网 IPv4（排除回环、链路本地、IPv6、0.0.0.0）"""
+    if not ip or ":" in ip:
+        return False
+    parts = ip.split(".")
+    if len(parts) != 4:
+        return False
+    try:
+        nums = [int(p) for p in parts]
+    except ValueError:
+        return False
+    if any(n < 0 or n > 255 for n in nums):
+        return False
+    if nums[0] == 127:
+        return False
+    if nums[0] == 169 and nums[1] == 254:
+        return False
+    if nums[0] == 0:
+        return False
+    return True
+
+def _get_ips_from_platform_cmd() -> list[str]:
+    """通过解析平台命令输出补充获取本机 IP（多网卡场景）"""
+    ips: list[str] = []
+    ip_re = re.compile(r"(\d{1,3}(?:\.\d{1,3}){3})")
+    try:
+        if sys.platform == "win32":
+            out = subprocess.run(["ipconfig"], capture_output=True, text=True, timeout=3).stdout
+            for line in out.splitlines():
+                if "IPv4" in line:
+                    m = ip_re.search(line)
+                    if m and _is_valid_lan_ip(m.group(1)):
+                        ips.append(m.group(1))
+        elif sys.platform == "darwin":
+            out = subprocess.run(["ifconfig"], capture_output=True, text=True, timeout=3).stdout
+            for line in out.splitlines():
+                m = re.search(r"inet\s+(\d{1,3}(?:\.\d{1,3}){3})", line)
+                if m and _is_valid_lan_ip(m.group(1)):
+                    ips.append(m.group(1))
+        else:
+            try:
+                out = subprocess.run(["ip", "-4", "-o", "addr", "show"], capture_output=True, text=True, timeout=3).stdout
+            except Exception:
+                out = subprocess.run(["ifconfig"], capture_output=True, text=True, timeout=3).stdout
+            for line in out.splitlines():
+                m = re.search(r"inet\s+(\d{1,3}(?:\.\d{1,3}){3})", line)
+                if m and _is_valid_lan_ip(m.group(1)):
+                    ips.append(m.group(1))
+    except Exception:
+        pass
+    return ips
+
+def get_all_local_ips() -> list[str]:
+    """获取本机所有局域网 IPv4 地址（支持多网卡）。
+    去重后返回，默认路由对应的主 IP 排在最前。"""
+    primary = get_local_ip()
+    found: list[str] = []
+
+    try:
+        import netifaces  # type: ignore
+        for iface in netifaces.interfaces():
+            addrs = netifaces.ifaddresses(iface).get(netifaces.AF_INET, [])
+            for a in addrs:
+                ip = a.get("addr")
+                if ip and _is_valid_lan_ip(ip):
+                    found.append(ip)
+    except Exception:
+        pass
+
+    if not found:
+        try:
+            import psutil  # type: ignore
+            for addrs in psutil.net_if_addrs().values():
+                for a in addrs:
+                    if a.family == socket.AF_INET and _is_valid_lan_ip(a.address):
+                        found.append(a.address)
+        except Exception:
+            pass
+
+    try:
+        _, _, addrlist = socket.gethostbyname_ex(socket.gethostname())
+        for ip in addrlist:
+            if _is_valid_lan_ip(ip):
+                found.append(ip)
+    except Exception:
+        pass
+
+    found.extend(_get_ips_from_platform_cmd())
+
+    seen: set[str] = set()
+    result: list[str] = []
+    for ip in [primary] + found:
+        if ip and ip not in seen and _is_valid_lan_ip(ip):
+            seen.add(ip)
+            result.append(ip)
+    return result
 
 def find_available_port() -> int:
     """查找一个可用的随机端口"""
@@ -1941,6 +2044,7 @@ class ServerUI:
         self.server_thread = None
         self.server_running = False
         self.url = ""
+        self.urls: list[str] = []
         self.current_port = 0
         self.update_available = False
         self.latest_release_data = None
@@ -2066,20 +2170,18 @@ class ServerUI:
         qr_row = ctk.CTkFrame(url_card, fg_color="transparent")
         qr_row.pack(fill=tk.X, padx=16, pady=(4, 8))
 
-        self.qr_container = ctk.CTkFrame(qr_row, width=120, height=120, corner_radius=6, fg_color=("#f0f0f0", "#3a3a3a"))
+        self.qr_container = ctk.CTkFrame(qr_row, fg_color="transparent")
         self.qr_container.pack(side=tk.LEFT, padx=(0, 16))
-        self.qr_container.pack_propagate(False)
-
-        self.qr_label = ctk.CTkLabel(self.qr_container, text="启动服务后\n显示二维码", text_color=self.TEXT_SECONDARY, font=ctk.CTkFont(family="Segoe UI", size=11))
-        self.qr_label.place(relx=0.5, rely=0.5, anchor="center")
 
         url_col = ctk.CTkFrame(qr_row, fg_color="transparent")
         url_col.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
-        self.url_label = ctk.CTkLabel(url_col, text="点击「启动服务」开始", font=ctk.CTkFont(family="Segoe UI", size=14, weight="bold"), text_color=self.ACCENT_COLOR, cursor="hand2", anchor="w")
-        self.url_label.pack(anchor="w", pady=(10, 4))
-        self.url_label.bind("<Button-1>", lambda e: self.copy_url())
+        self.url_list_box = ctk.CTkFrame(url_col, fg_color="transparent")
+        self.url_list_box.pack(fill=tk.X, anchor="w", pady=(8, 2))
         ctk.CTkLabel(url_col, text="手机扫描二维码或点击地址复制，在浏览器中打开", text_color=self.TEXT_SECONDARY, font=ctk.CTkFont(family="Segoe UI", size=11), anchor="w").pack(anchor="w")
         self.copy_hint = ctk.CTkLabel(url_col, text="已复制到剪贴板", text_color="#2fa572", font=ctk.CTkFont(family="Segoe UI", size=11), anchor="w")
+
+        self._show_qr_placeholder()
+        self._show_url_placeholder()
 
         info_card = self._make_card(page, "状态信息")
 
@@ -2330,16 +2432,17 @@ class ServerUI:
             logger.append(f"打开工作目录失败: {e}", "ERROR")
             messagebox.showerror("错误", f"打开工作目录失败:\n{e}")
     
-    def copy_url(self):
-        if not self.url:
+    def copy_url(self, url: str = None):
+        target = url or self.url
+        if not target:
             return
         self.root.clipboard_clear()
-        self.root.clipboard_append(self.url)
+        self.root.clipboard_append(target)
         self.root.update()
         self.copy_hint.configure(text="已复制到剪贴板")
         self.copy_hint.pack(anchor="w", pady=(4, 0))
         self.root.after(1500, lambda: self.copy_hint.pack_forget())
-        logger.append("地址已复制到剪贴板", "INFO")
+        logger.append(f"地址已复制到剪贴板: {target}", "INFO")
     
     def start_server(self):
         if self.server_running:
@@ -2356,11 +2459,14 @@ class ServerUI:
         else:
             port = find_available_port()
         
-        local_ip = get_local_ip()
-        self.url = f"http://{local_ip}:{port}"
+        local_ips = get_all_local_ips()
+        if not local_ips:
+            local_ips = [get_local_ip()]
+        self.urls = [f"http://{ip}:{port}" for ip in local_ips]
+        self.url = self.urls[0]
         self.current_port = port
         
-        self.url_label.configure(text=self.url, text_color=("black", "white"))
+        self._show_url_list(self.urls)
         self.dir_label.configure(text=self._truncate_path(app_state.config.save_directory))
         
         if self.port_enabled_var.get():
@@ -2369,7 +2475,7 @@ class ServerUI:
             self.port_entry.insert(0, str(port))
             self.port_entry.configure(state="disabled")
         
-        logger.append(f"正在启动服务: {self.url}", "INFO")
+        logger.append(f"正在启动服务: {'  '.join(self.urls)}", "INFO")
         
         self.server_thread = threading.Thread(target=self._run_server, args=(port,), daemon=True)
         self.server_thread.start()
@@ -2379,7 +2485,7 @@ class ServerUI:
         self.status_text.configure(text="运行中", text_color="#27ae60")
         self.server_running = True
         
-        self._show_qr_code(self.url)
+        self._show_qr_codes(self.urls)
     
     def _run_server(self, port):
         try:
@@ -2399,6 +2505,8 @@ class ServerUI:
         self.start_button.configure(state="normal")
         self.stop_button.configure(state="disabled")
         self.status_text.configure(text="已停止", text_color="#e74c3c")
+        self._show_url_placeholder()
+        self._show_qr_placeholder()
     
     def stop_server(self):
         if not self.server_running:
@@ -2416,27 +2524,57 @@ class ServerUI:
         self.start_button.configure(state="normal")
         self.stop_button.configure(state="disabled")
         self.status_text.configure(text="已停止", text_color="#e74c3c")
-        self.url_label.configure(text="服务已停止", text_color=("gray40", "gray60"))
-        self.qr_label.configure(image="", text="启动服务后\n显示二维码", text_color="gray")
-        self.qr_label.place(relx=0.5, rely=0.5, anchor="center")
-        self.qr_label.image = None
+        self._show_url_placeholder()
+        self._show_qr_placeholder()
         
         logger.append("服务已停止", "INFO")
     
-    def _show_qr_code(self, url):
-        try:
-            qr_img = get_qr_image(url)
-            qr_img = qr_img.resize((120, 120))
-            
-            qr_ctk = ctk.CTkImage(light_image=qr_img, dark_image=qr_img, size=(120, 120))
-            
-            self.qr_label.configure(image=qr_ctk, text="")
-            self.qr_label.place(relx=0.5, rely=0.5, anchor="center")
-            self.qr_label.image = qr_ctk
-            
-            logger.append("二维码已生成", "SUCCESS")
-        except Exception as e:
-            logger.append(f"生成二维码失败: {e}", "ERROR")
+    def _show_url_placeholder(self):
+        for w in self.url_list_box.winfo_children():
+            w.destroy()
+        ctk.CTkLabel(self.url_list_box, text="点击「启动服务」开始", font=ctk.CTkFont(family="Segoe UI", size=14, weight="bold"), text_color=self.ACCENT_COLOR, anchor="w").pack(anchor="w")
+    
+    def _show_url_list(self, urls: list[str]):
+        for w in self.url_list_box.winfo_children():
+            w.destroy()
+        for idx, url in enumerate(urls, start=1):
+            lbl = ctk.CTkLabel(self.url_list_box, text=f"{_circled_index(idx)} {url}", font=ctk.CTkFont(family="Segoe UI", size=14, weight="bold"), text_color=("black", "white"), cursor="hand2", anchor="w")
+            lbl.pack(anchor="w", pady=2)
+            lbl.bind("<Button-1>", lambda e, u=url: self.copy_url(u))
+    
+    def _reset_qr_container(self):
+        for w in self.qr_container.winfo_children():
+            w.destroy()
+    
+    def _show_qr_placeholder(self):
+        self._reset_qr_container()
+        box = ctk.CTkFrame(self.qr_container, width=120, height=150, corner_radius=6, fg_color=("#f0f0f0", "#3a3a3a"))
+        box.pack(side=tk.LEFT)
+        box.pack_propagate(False)
+        ctk.CTkLabel(box, text="启动服务后\n显示二维码", text_color=self.TEXT_SECONDARY, font=ctk.CTkFont(family="Segoe UI", size=11)).place(relx=0.5, rely=0.5, anchor="center")
+    
+    def _show_qr_codes(self, urls: list[str]):
+        self._reset_qr_container()
+        for idx, url in enumerate(urls, start=1):
+            ip = url.split("//")[-1].split(":")[0]
+            box = ctk.CTkFrame(self.qr_container, width=120, height=150, corner_radius=6, fg_color=("#f0f0f0", "#3a3a3a"))
+            box.pack(side=tk.LEFT, padx=(0, 10))
+            box.pack_propagate(False)
+            try:
+                qr_img = get_qr_image(url).resize((112, 112))
+                qr_ctk = ctk.CTkImage(light_image=qr_img, dark_image=qr_img, size=(112, 112))
+                lbl = ctk.CTkLabel(box, image=qr_ctk, text="")
+                lbl.image = qr_ctk
+                lbl.pack(pady=(6, 0))
+            except Exception as e:
+                logger.append(f"生成二维码失败: {e}", "ERROR")
+            ctk.CTkLabel(
+                box,
+                text=f"{_circled_index(idx)} {ip}",
+                font=ctk.CTkFont(family="Segoe UI", size=11, weight="bold"),
+                text_color=self.TEXT_PRIMARY,
+            ).pack(pady=(4, 0))
+        logger.append(f"二维码已生成（共 {len(urls)} 个）", "SUCCESS")
     
     def _on_auto_update_toggle(self):
         app_state.config.auto_update_enabled = self.auto_update_var.get()
