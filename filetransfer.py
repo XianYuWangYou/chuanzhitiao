@@ -72,43 +72,97 @@ def _get_current_version_date():
 
 class Logger:
     """线程安全的日志管理器"""
-    
+
+    MAX_LOG_LINES = 2000
+
     def __init__(self):
         self.root = None
         self.log_text = None
         self.status_label = None
         self.log_lines = []
-    
+        self._paused = False
+        self._filter_level = "ALL"
+        self._filter_keyword = ""
+
     def set_ui(self, root, log_text, status_label):
-        """绑定UI组件"""
         self.root = root
         self.log_text = log_text
         self.status_label = status_label
-    
+
     def append(self, message, level="INFO"):
-        """追加日志（线程安全）"""
         def _do():
             timestamp = time.strftime("%H:%M:%S")
-            self.log_text.configure(state="normal")
-            self.log_text.insert("end", f"[{timestamp}] ", "TIME")
-            self.log_text.insert("end", f"[{level}] ", level)
-            self.log_text.insert("end", f"{message}\n", level)
-            self.log_text.see("end")
-            self.log_text.configure(state="disabled")
-            
+            self.log_lines.append((timestamp, level, message))
+            if len(self.log_lines) > self.MAX_LOG_LINES * 2:
+                self.log_lines = self.log_lines[-self.MAX_LOG_LINES:]
+            if self._should_display(level, message) and not self._paused:
+                self._insert_line(timestamp, level, message)
             if self.status_label:
                 self.status_label.configure(text=message[:60])
-            
-            self.log_lines.append((timestamp, level, message))
-        
+
         if self.root is None:
             print(f"[{level}] {message}")
             return
-        
+
         if threading.current_thread() is threading.main_thread():
             _do()
         else:
             self.root.after(0, _do)
+
+    def _should_display(self, level, message):
+        if self._filter_level != "ALL" and self._filter_level != level:
+            return False
+        if self._filter_keyword:
+            return self._filter_keyword.lower() in message.lower()
+        return True
+
+    def _insert_line(self, timestamp, level, message):
+        self.log_text.configure(state="normal")
+        self.log_text.insert("end", f"[{timestamp}] ", "TIME")
+        self.log_text.insert("end", f"[{level}] ", level)
+        self.log_text.insert("end", f"{message}\n", level)
+        if not self._paused:
+            self.log_text.see("end")
+        self.log_text.configure(state="disabled")
+
+    def _render_all(self):
+        if not self.log_text:
+            return
+        self.log_text.configure(state="normal")
+        self.log_text.delete("1.0", "end")
+        for timestamp, level, message in self.log_lines:
+            if self._should_display(level, message):
+                self._insert_line(timestamp, level, message)
+        self.log_text.configure(state="disabled")
+
+    def set_paused(self, paused):
+        self._paused = paused
+        if not paused:
+            self._render_all()
+
+    def set_filter_level(self, level):
+        self._filter_level = level
+        self._render_all()
+
+    def set_filter_keyword(self, keyword):
+        self._filter_keyword = keyword.strip()
+        self._render_all()
+
+    def clear(self):
+        self.log_lines.clear()
+        if self.log_text:
+            self.log_text.configure(state="normal")
+            self.log_text.delete("1.0", "end")
+            self.log_text.configure(state="disabled")
+
+    def export(self, filepath):
+        from datetime import datetime
+        with open(filepath, "w", encoding="utf-8") as f:
+            f.write(f"# 文件传输工具 - 日志导出\n")
+            f.write(f"# 导出时间: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}\n")
+            f.write(f"# 共 {len(self.log_lines)} 条记录\n\n")
+            for timestamp, level, message in self.log_lines:
+                f.write(f"[{timestamp}] [{level}] {message}\n")
 
 logger = Logger()
 
@@ -161,7 +215,9 @@ class ConfigManager:
             "hotspot_password": "",
             "minimize_to_tray_on_close": True,
             "auto_start_windows": False,
-            "show_main_window_on_start": True
+            "hide_main_window_on_start": False,
+            "ui_font_family": "Segoe UI",
+            "ui_font_size": 12
         }
 
     _VALID_VIEW_MODES = ("large", "medium", "small", "details")
@@ -325,13 +381,46 @@ class ConfigManager:
         self.save()
 
     @property
-    def show_main_window_on_start(self) -> bool:
-        return self.config.get("show_main_window_on_start", True)
+    def hide_main_window_on_start(self) -> bool:
+        if "hide_main_window_on_start" in self.config:
+            return self.config.get("hide_main_window_on_start", False)
+        return not self.config.get("show_main_window_on_start", True)
 
-    @show_main_window_on_start.setter
-    def show_main_window_on_start(self, value: bool):
-        self.config["show_main_window_on_start"] = bool(value)
+    @hide_main_window_on_start.setter
+    def hide_main_window_on_start(self, value: bool):
+        self.config["hide_main_window_on_start"] = bool(value)
         self.save()
+
+    @property
+    def ui_font_family(self) -> str:
+        return self.config.get("ui_font_family", "Segoe UI")
+
+    @ui_font_family.setter
+    def ui_font_family(self, value: str):
+        v = (value or "").strip()
+        if v:
+            self.config["ui_font_family"] = v
+            self.save()
+
+    @property
+    def ui_font_size(self) -> int:
+        try:
+            s = int(self.config.get("ui_font_size", 12))
+        except (TypeError, ValueError):
+            return 12
+        if 9 <= s <= 24:
+            return s
+        return 12
+
+    @ui_font_size.setter
+    def ui_font_size(self, value: int):
+        try:
+            value = int(value)
+        except (TypeError, ValueError):
+            return
+        if 9 <= value <= 24:
+            self.config["ui_font_size"] = value
+            self.save()
 
 # ============================================================
 # 全局状态管理
@@ -394,6 +483,21 @@ class AppState:
 # ============================================================
 
 app_state = AppState()
+
+def _patch_ctkfont():
+    _orig = ctk.CTkFont
+    _family = app_state.config.ui_font_family
+    _delta = app_state.config.ui_font_size - 12
+
+    def _new(family="Segoe UI", size=12, weight="normal", **kw):
+        if family == "Segoe UI":
+            family = _family
+            size = max(9, min(24, size + _delta))
+        return _orig(family=family, size=size, weight=weight, **kw)
+
+    ctk.CTkFont = _new
+
+_patch_ctkfont()
 
 def _make_upload_middleware(app):
     """ASGI 中间件：将 /upload 的请求体直接流式写入磁盘，实现零临时拷贝。
@@ -532,7 +636,7 @@ app = FastAPI(
 # HTML 模板 - 现代化设计
 # ============================================================
 
-MAIN_HTML = """
+MAIN_HTML = r"""
 <!DOCTYPE html>
 <html lang="zh-CN">
 <head>
@@ -540,160 +644,239 @@ MAIN_HTML = """
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>文件传输</title>
     <style>
+        :root {
+            --accent: #0078d7;
+            --accent-hover: #106ebe;
+            --accent-active-bg: #e5f1fb;
+            --bg-content: #f3f3f3;
+            --bg-card: #ffffff;
+            --bg-hover: #e5e5e5;
+            --text-primary: #000000;
+            --text-secondary: #616161;
+            --border: #e5e5e5;
+            --shadow: 0 2px 8px rgba(0,0,0,0.08);
+            --radius: 4px;
+        }
+        @media (prefers-color-scheme: dark) {
+            :root {
+                --accent: #2a92d6;
+                --accent-hover: #3da0e0;
+                --accent-active-bg: #2a3f4f;
+                --bg-content: #202020;
+                --bg-card: #2d2d2d;
+                --bg-hover: #3a3a3a;
+                --text-primary: #ffffff;
+                --text-secondary: #a0a0a0;
+                --border: #404040;
+                --shadow: 0 2px 8px rgba(0,0,0,0.3);
+            }
+        }
         * {
             margin: 0;
             padding: 0;
             box-sizing: border-box;
         }
         body {
-            font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
-            background: linear-gradient(135deg, #667eea 0%, #764ba2 100%);
+            font-family: 'Segoe UI', -apple-system, BlinkMacSystemFont, Roboto, sans-serif;
+            background: var(--bg-content);
+            color: var(--text-primary);
             min-height: 100vh;
-            padding: 20px;
         }
         .container {
-            max-width: 800px;
+            max-width: 900px;
             margin: 0 auto;
-            background: white;
-            border-radius: 16px;
-            box-shadow: 0 20px 60px rgba(0,0,0,0.3);
-            overflow: hidden;
+            padding: 24px 20px;
         }
         .header {
-            background: linear-gradient(135deg, #667eea 0%, #764ba2 100%);
-            color: white;
-            padding: 30px;
-            text-align: center;
+            background: var(--bg-card);
+            border: 1px solid var(--border);
+            border-radius: var(--radius);
+            padding: 20px 24px;
+            margin-bottom: 16px;
+            display: flex;
+            align-items: center;
+            gap: 16px;
         }
-        .header h1 {
-            font-size: 28px;
-            margin-bottom: 10px;
+        .header-icon {
+            width: 40px;
+            height: 40px;
+            background: var(--accent);
+            border-radius: var(--radius);
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            color: white;
+            font-size: 22px;
+            flex-shrink: 0;
+        }
+        .header-text h1 {
+            font-size: 18px;
+            font-weight: 600;
+            margin-bottom: 2px;
+        }
+        .header-text p {
+            font-size: 12px;
+            color: var(--text-secondary);
+        }
+        .card {
+            background: var(--bg-card);
+            border: 1px solid var(--border);
+            border-radius: var(--radius);
+            padding: 20px 24px;
+            margin-bottom: 16px;
         }
         .tabs {
             display: flex;
-            background: #f8f9fa;
-            border-bottom: 2px solid #e9ecef;
+            gap: 4px;
+            border-bottom: 1px solid var(--border);
+            margin-bottom: 20px;
         }
         .tab {
-            flex: 1;
-            padding: 15px;
-            text-align: center;
+            padding: 10px 16px;
             cursor: pointer;
-            transition: all 0.3s;
-            font-weight: 500;
+            font-size: 13px;
+            color: var(--text-secondary);
+            border-bottom: 2px solid transparent;
+            transition: all 0.15s;
         }
         .tab:hover {
-            background: #e9ecef;
+            color: var(--text-primary);
+            background: var(--bg-hover);
         }
         .tab.active {
-            background: white;
-            border-bottom: 3px solid #667eea;
-            color: #667eea;
+            color: var(--accent);
+            border-bottom-color: var(--accent);
+            font-weight: 600;
         }
         .tab-content {
             display: none;
-            padding: 30px;
         }
         .tab-content.active {
             display: block;
         }
         .upload-zone {
-            border: 3px dashed #667eea;
-            border-radius: 12px;
-            padding: 40px;
+            border: 2px dashed var(--border);
+            border-radius: var(--radius);
+            padding: 48px 20px;
             text-align: center;
-            transition: all 0.3s;
+            transition: all 0.15s;
             cursor: pointer;
+            background: var(--bg-content);
         }
         .upload-zone:hover, .upload-zone.dragover {
-            background: #f0f4ff;
-            border-color: #764ba2;
+            border-color: var(--accent);
+            background: var(--accent-active-bg);
+        }
+        .upload-zone .zone-icon {
+            font-size: 40px;
+            margin-bottom: 12px;
+        }
+        .upload-zone h2 {
+            font-size: 16px;
+            font-weight: 600;
+            margin-bottom: 6px;
+        }
+        .upload-zone p {
+            font-size: 12px;
+            color: var(--text-secondary);
         }
         .upload-zone input[type="file"] {
             display: none;
         }
         .btn {
-            background: linear-gradient(135deg, #667eea 0%, #764ba2 100%);
+            background: var(--accent);
             color: white;
             border: none;
-            padding: 12px 24px;
-            border-radius: 8px;
+            padding: 8px 20px;
+            border-radius: var(--radius);
             cursor: pointer;
-            font-size: 16px;
-            transition: transform 0.2s;
-            margin: 10px 5px;
+            font-size: 13px;
+            font-weight: 500;
+            transition: background 0.15s;
+            display: inline-flex;
+            align-items: center;
+            gap: 6px;
         }
         .btn:hover {
-            transform: translateY(-2px);
+            background: var(--accent-hover);
         }
         .btn:disabled {
             opacity: 0.5;
             cursor: not-allowed;
-            transform: none;
+        }
+        .btn-secondary {
+            background: transparent;
+            color: var(--text-primary);
+            border: 1px solid var(--border);
+        }
+        .btn-secondary:hover {
+            background: var(--bg-hover);
         }
         .progress-bar {
             width: 100%;
-            height: 30px;
-            background: #e9ecef;
-            border-radius: 15px;
+            height: 4px;
+            background: var(--border);
+            border-radius: 2px;
             overflow: hidden;
-            margin: 20px 0;
+            margin: 16px 0;
             display: none;
         }
         .progress-fill {
             height: 100%;
-            background: linear-gradient(90deg, #667eea 0%, #764ba2 100%);
+            background: var(--accent);
             width: 0%;
-            transition: width 0.3s;
-            display: flex;
-            align-items: center;
-            justify-content: center;
-            color: white;
-            font-weight: bold;
+            transition: width 0.2s;
+        }
+        .progress-text {
+            font-size: 12px;
+            color: var(--text-secondary);
+            margin-top: 8px;
         }
         .view-switcher {
             display: flex;
             align-items: center;
-            gap: 6px;
-            margin: 16px 0;
-            padding: 8px 12px;
-            background: #f8f9fa;
-            border-radius: 8px;
+            gap: 4px;
+            margin-bottom: 16px;
+            padding: 4px;
+            background: var(--bg-content);
+            border-radius: var(--radius);
             flex-wrap: wrap;
         }
         .view-switcher-label {
-            font-size: 13px;
-            color: #6c757d;
-            margin-right: 4px;
+            font-size: 12px;
+            color: var(--text-secondary);
+            padding: 0 8px;
         }
         .view-btn {
-            padding: 6px 12px;
-            border: 1px solid #dee2e6;
-            background: white;
-            border-radius: 6px;
+            padding: 5px 12px;
+            border: none;
+            background: transparent;
+            border-radius: 2px;
             cursor: pointer;
-            font-size: 13px;
-            color: #495057;
-            transition: all 0.2s;
-            display: flex;
+            font-size: 12px;
+            color: var(--text-secondary);
+            transition: all 0.15s;
+            display: inline-flex;
             align-items: center;
             gap: 4px;
         }
         .view-btn:hover {
-            background: #e9ecef;
+            background: var(--bg-hover);
+            color: var(--text-primary);
         }
         .view-btn.active {
-            background: #667eea;
-            color: white;
-            border-color: #667eea;
+            background: var(--bg-card);
+            color: var(--accent);
+            box-shadow: var(--shadow);
         }
         .file-area {
             min-height: 200px;
         }
         .file-empty {
             text-align: center;
-            color: #999;
-            padding: 40px 20px;
+            color: var(--text-secondary);
+            padding: 60px 20px;
+            font-size: 13px;
         }
         .file-list {
             list-style: none;
@@ -701,44 +884,43 @@ MAIN_HTML = """
             padding: 0;
         }
         .file-list a {
-            color: #667eea;
+            color: var(--accent);
             text-decoration: none;
-            font-weight: 500;
         }
         .file-list a:hover {
             text-decoration: underline;
         }
-        /* 大图标视图 */
         .file-area.view-large .file-list {
             display: grid;
             grid-template-columns: repeat(auto-fill, minmax(130px, 1fr));
-            gap: 12px;
+            gap: 1px;
+            background: var(--border);
+            padding: 1px;
+            border-radius: var(--radius);
         }
         .file-area.view-large .file-list li {
             display: flex;
             flex-direction: column;
             align-items: center;
             padding: 12px 8px;
-            background: #f8f9fa;
-            border-radius: 10px;
+            background: var(--bg-card);
             cursor: pointer;
-            transition: all 0.2s;
+            transition: background 0.1s;
             text-align: center;
         }
         .file-area.view-large .file-list li:hover {
-            background: #eef2ff;
-            transform: translateY(-2px);
+            background: var(--accent-active-bg);
         }
         .file-area.view-large .file-thumb {
-            width: 96px;
-            height: 96px;
+            width: 64px;
+            height: 64px;
             display: flex;
             align-items: center;
             justify-content: center;
             margin-bottom: 8px;
-            border-radius: 8px;
+            border-radius: 2px;
             overflow: hidden;
-            background: white;
+            background: var(--bg-content);
         }
         .file-area.view-large .file-thumb img {
             width: 100%;
@@ -746,10 +928,10 @@ MAIN_HTML = """
             object-fit: cover;
         }
         .file-area.view-large .file-thumb .emoji-icon {
-            font-size: 56px;
+            font-size: 36px;
         }
         .file-area.view-large .file-name {
-            font-size: 13px;
+            font-size: 12px;
             width: 100%;
             overflow: hidden;
             text-overflow: ellipsis;
@@ -761,55 +943,57 @@ MAIN_HTML = """
         }
         .file-area.view-large .file-meta {
             font-size: 11px;
-            color: #999;
-            margin-top: 4px;
+            color: var(--text-secondary);
+            margin-top: 2px;
         }
         .file-area.view-large .file-actions {
             margin-top: 6px;
         }
-        .file-area.view-large .icon-download {
+        .file-list .icon-download {
             font-size: 12px;
             padding: 3px 10px;
-            background: #667eea;
-            color: white;
-            border-radius: 4px;
+            background: var(--accent);
+            color: #fff !important;
+            border-radius: 2px;
             text-decoration: none;
             display: inline-block;
+            border: none;
+            cursor: pointer;
         }
-        .file-area.view-large .icon-download:hover {
-            background: #764ba2;
+        .file-list .icon-download:hover {
+            background: var(--accent-hover);
         }
-        /* 中图标视图 */
         .file-area.view-medium .file-list {
             display: grid;
             grid-template-columns: repeat(auto-fill, minmax(100px, 1fr));
-            gap: 10px;
+            gap: 1px;
+            background: var(--border);
+            padding: 1px;
+            border-radius: var(--radius);
         }
         .file-area.view-medium .file-list li {
             display: flex;
             flex-direction: column;
             align-items: center;
             padding: 10px 6px;
-            background: #f8f9fa;
-            border-radius: 8px;
+            background: var(--bg-card);
             cursor: pointer;
-            transition: all 0.2s;
+            transition: background 0.1s;
             text-align: center;
         }
         .file-area.view-medium .file-list li:hover {
-            background: #eef2ff;
-            transform: translateY(-2px);
+            background: var(--accent-active-bg);
         }
         .file-area.view-medium .file-thumb {
-            width: 64px;
-            height: 64px;
+            width: 48px;
+            height: 48px;
             display: flex;
             align-items: center;
             justify-content: center;
             margin-bottom: 6px;
-            border-radius: 6px;
+            border-radius: 2px;
             overflow: hidden;
-            background: white;
+            background: var(--bg-content);
         }
         .file-area.view-medium .file-thumb img {
             width: 100%;
@@ -817,10 +1001,10 @@ MAIN_HTML = """
             object-fit: cover;
         }
         .file-area.view-medium .file-thumb .emoji-icon {
-            font-size: 40px;
+            font-size: 28px;
         }
         .file-area.view-medium .file-name {
-            font-size: 12px;
+            font-size: 11px;
             width: 100%;
             overflow: hidden;
             text-overflow: ellipsis;
@@ -833,48 +1017,37 @@ MAIN_HTML = """
         .file-area.view-medium .file-actions {
             margin-top: 4px;
         }
-        .file-area.view-medium .icon-download {
-            font-size: 11px;
-            padding: 2px 8px;
-            background: #667eea;
-            color: white;
-            border-radius: 4px;
-            text-decoration: none;
-            display: inline-block;
-        }
-        .file-area.view-medium .icon-download:hover {
-            background: #764ba2;
-        }
-        /* 小图标视图 */
         .file-area.view-small .file-list {
             display: grid;
             grid-template-columns: repeat(auto-fill, minmax(80px, 1fr));
-            gap: 6px;
+            gap: 1px;
+            background: var(--border);
+            padding: 1px;
+            border-radius: var(--radius);
         }
         .file-area.view-small .file-list li {
             display: flex;
             flex-direction: column;
             align-items: center;
             padding: 6px 4px;
-            background: #f8f9fa;
-            border-radius: 6px;
+            background: var(--bg-card);
             cursor: pointer;
-            transition: background 0.2s;
+            transition: background 0.1s;
             text-align: center;
         }
         .file-area.view-small .file-list li:hover {
-            background: #eef2ff;
+            background: var(--accent-active-bg);
         }
         .file-area.view-small .file-thumb {
-            width: 40px;
-            height: 40px;
+            width: 32px;
+            height: 32px;
             display: flex;
             align-items: center;
             justify-content: center;
             margin-bottom: 4px;
-            border-radius: 4px;
+            border-radius: 2px;
             overflow: hidden;
-            background: white;
+            background: var(--bg-content);
         }
         .file-area.view-small .file-thumb img {
             width: 100%;
@@ -882,7 +1055,7 @@ MAIN_HTML = """
             object-fit: cover;
         }
         .file-area.view-small .file-thumb .emoji-icon {
-            font-size: 24px;
+            font-size: 20px;
         }
         .file-area.view-small .file-name {
             font-size: 11px;
@@ -897,40 +1070,33 @@ MAIN_HTML = """
         .file-area.view-small .icon-download {
             font-size: 14px;
             padding: 1px 4px;
-            background: #667eea;
-            color: white;
-            border-radius: 4px;
-            text-decoration: none;
-            display: inline-block;
             line-height: 1;
         }
-        .file-area.view-small .icon-download:hover {
-            background: #764ba2;
-        }
-        /* 详细信息视图 */
         .file-area.view-details .file-list li {
-            padding: 10px 12px;
-            margin: 4px 0;
-            background: #f8f9fa;
-            border-radius: 6px;
+            padding: 8px 12px;
+            background: var(--bg-card);
+            border-bottom: 1px solid var(--border);
             display: grid;
-            grid-template-columns: 48px 1fr 100px 150px 80px;
+            grid-template-columns: 32px 1fr 100px 150px 120px;
             align-items: center;
             gap: 12px;
-            transition: background 0.2s;
+            transition: background 0.1s;
+        }
+        .file-area.view-details .file-list li:last-child {
+            border-bottom: none;
         }
         .file-area.view-details .file-list li:hover {
-            background: #eef2ff;
+            background: var(--accent-active-bg);
         }
         .file-area.view-details .file-thumb {
-            width: 40px;
-            height: 40px;
+            width: 24px;
+            height: 24px;
             display: flex;
             align-items: center;
             justify-content: center;
-            border-radius: 4px;
+            border-radius: 2px;
             overflow: hidden;
-            background: white;
+            background: var(--bg-content);
         }
         .file-area.view-details .file-thumb img {
             width: 100%;
@@ -938,63 +1104,59 @@ MAIN_HTML = """
             object-fit: cover;
         }
         .file-area.view-details .file-thumb .emoji-icon {
-            font-size: 24px;
+            font-size: 14px;
         }
         .file-area.view-details .file-name {
             overflow: hidden;
             text-overflow: ellipsis;
             white-space: nowrap;
             cursor: pointer;
+            font-size: 13px;
         }
         .file-area.view-details .file-name:hover {
-            color: #667eea;
+            color: var(--accent);
         }
         .file-area.view-details .file-size {
-            color: #6c757d;
-            font-size: 13px;
+            color: var(--text-secondary);
+            font-size: 12px;
             text-align: right;
         }
         .file-area.view-details .file-date {
-            color: #6c757d;
-            font-size: 13px;
+            color: var(--text-secondary);
+            font-size: 12px;
         }
         .file-area.view-details .file-actions {
             display: flex;
-            gap: 8px;
+            gap: 6px;
             justify-content: flex-end;
         }
         .file-list-header {
             display: grid;
-            grid-template-columns: 48px 1fr 100px 150px 80px;
+            grid-template-columns: 32px 1fr 100px 150px 120px;
             gap: 12px;
             padding: 8px 12px;
-            font-size: 12px;
+            font-size: 11px;
             font-weight: 600;
-            color: #6c757d;
-            border-bottom: 2px solid #e9ecef;
-            margin-bottom: 6px;
-        }
-        .file-actions {
-            display: flex;
-            gap: 10px;
-            align-items: center;
+            color: var(--text-secondary);
+            background: var(--bg-content);
+            border-radius: var(--radius) var(--radius) 0 0;
         }
         .btn-delete {
             display: inline-flex;
             align-items: center;
             justify-content: center;
             padding: 3px 10px;
-            background: #f44336;
-            color: white;
-            border-radius: 4px;
-            text-decoration: none;
+            background: transparent;
+            color: var(--text-secondary);
+            border-radius: 2px;
             font-size: 12px;
             cursor: pointer;
-            border: none;
-            transition: background 0.2s;
+            border: 1px solid transparent;
+            transition: all 0.15s;
         }
         .btn-delete:hover {
-            background: #d32f2f;
+            background: #e81123;
+            color: white;
         }
         .file-area.view-small .btn-delete {
             font-size: 14px;
@@ -1002,41 +1164,45 @@ MAIN_HTML = """
             line-height: 1;
         }
         .alert {
-            padding: 15px;
-            border-radius: 8px;
-            margin: 15px 0;
+            padding: 12px 16px;
+            border-radius: var(--radius);
+            margin: 12px 0;
+            font-size: 13px;
         }
         .alert-info {
-            background: #e7f3ff;
-            border-left: 4px solid #2196F3;
+            background: var(--accent-active-bg);
+            color: var(--accent);
         }
         .alert-success {
-            background: #d4edda;
-            border-left: 4px solid #28a745;
+            background: rgba(39, 174, 96, 0.12);
+            color: #27ae60;
         }
         .alert-warning {
-            background: #fff3cd;
-            border-left: 4px solid #ffc107;
+            background: rgba(243, 181, 16, 0.12);
+            color: #f3b510;
         }
         .stats {
             display: grid;
             grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
-            gap: 15px;
-            margin: 20px 0;
+            gap: 16px;
+            margin-bottom: 16px;
         }
         .stat-card {
-            background: #f8f9fa;
-            padding: 15px;
-            border-radius: 8px;
+            background: var(--bg-card);
+            border: 1px solid var(--border);
+            padding: 16px;
+            border-radius: var(--radius);
             text-align: center;
         }
         .stat-card h3 {
-            font-size: 24px;
-            color: #667eea;
+            font-size: 28px;
+            color: var(--accent);
+            font-weight: 600;
         }
         .stat-card p {
-            color: #6c757d;
-            font-size: 14px;
+            color: var(--text-secondary);
+            font-size: 12px;
+            margin-top: 4px;
         }
         .preview-modal {
             display: none;
@@ -1045,10 +1211,10 @@ MAIN_HTML = """
             left: 0;
             width: 100%;
             height: 100%;
-            background: rgba(0,0,0,0.85);
+            background: rgba(0,0,0,0.7);
             z-index: 9999;
             justify-content: center;
-            align-items: center;
+            align-items: flex-start;
             flex-direction: column;
         }
         .preview-modal.active {
@@ -1057,54 +1223,87 @@ MAIN_HTML = """
         .preview-header {
             width: 90%;
             max-width: 1000px;
+            margin: 0 auto;
             display: flex;
             justify-content: space-between;
             align-items: center;
             color: white;
-            padding: 12px 0;
+            padding: 20px 0 10px 0;
+            flex-shrink: 0;
             gap: 12px;
         }
+        .preview-toolbar {
+            display: flex;
+            gap: 6px;
+            flex-shrink: 0;
+        }
+        .preview-tool-btn {
+            background: transparent;
+            color: white;
+            border: 1px solid rgba(255,255,255,0.3);
+            width: 36px;
+            height: 36px;
+            border-radius: var(--radius);
+            font-size: 18px;
+            cursor: pointer;
+            flex-shrink: 0;
+            transition: all 0.15s;
+        }
+        .preview-tool-btn:hover {
+            background: rgba(255,255,255,0.15);
+            border-color: rgba(255,255,255,0.5);
+        }
         .preview-title {
-            font-size: 16px;
+            font-size: 14px;
             word-break: break-all;
             flex: 1;
         }
         .preview-close {
-            background: #f44336;
+            background: transparent;
             color: white;
-            border: none;
+            border: 1px solid rgba(255,255,255,0.3);
             width: 36px;
             height: 36px;
-            border-radius: 50%;
-            font-size: 18px;
+            border-radius: var(--radius);
+            font-size: 16px;
             cursor: pointer;
             flex-shrink: 0;
+            transition: all 0.15s;
+        }
+        .preview-close:hover {
+            background: #e81123;
+            border-color: #e81123;
         }
         .preview-content {
             width: 90%;
             max-width: 1000px;
-            max-height: 85vh;
-            background: white;
-            border-radius: 8px;
+            height: 65vh;
+            max-height: 65vh;
+            margin: 0 auto;
+            background: var(--bg-card);
+            border-radius: var(--radius);
             overflow: auto;
             display: flex;
             align-items: center;
             justify-content: center;
             padding: 10px;
+            flex-shrink: 0;
         }
         .preview-content img {
             max-width: 100%;
-            max-height: 82vh;
+            max-height: 100%;
             object-fit: contain;
+            transition: transform 0.25s ease;
+            transform-origin: center center;
         }
         .preview-content iframe {
             width: 100%;
-            height: 82vh;
+            height: 100%;
             border: none;
         }
         .preview-content video {
-            width: 100%;
-            max-height: 82vh;
+            max-width: 100%;
+            max-height: 100%;
             border: none;
         }
         .preview-content audio {
@@ -1113,97 +1312,114 @@ MAIN_HTML = """
         }
         .preview-content pre {
             width: 100%;
-            max-height: 82vh;
+            height: 100%;
             margin: 0;
             padding: 16px;
             white-space: pre-wrap;
             word-break: break-all;
-            font-family: 'Consolas', 'Monaco', monospace;
+            font-family: 'Consolas', 'Segoe UI', monospace;
             font-size: 13px;
             line-height: 1.5;
             text-align: left;
-            background: #f8f9fa;
-            border-radius: 6px;
+            background: var(--bg-content);
+            border-radius: var(--radius);
             overflow: auto;
+            color: var(--text-primary);
+            box-sizing: border-box;
         }
         .preview-unsupported {
             text-align: center;
             padding: 40px 20px;
-            color: #666;
+            color: var(--text-secondary);
         }
         .preview-unsupported .icon {
-            font-size: 64px;
+            font-size: 48px;
             margin-bottom: 16px;
         }
         .preview-loading {
-            color: #667eea;
-            font-size: 16px;
+            color: var(--accent);
+            font-size: 13px;
             padding: 40px;
         }
     </style>
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js"></script>
+    <script>if (window.pdfjsLib) { window.pdfjsLib.GlobalWorkerOptions.workerSrc = 'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js'; }</script>
 </head>
 <body>
     <div class="container">
         <div class="header">
-            <h1>📁 局域网文件传输</h1>
-            <p>手机与电脑之间快速传输文件</p>
+            <div class="header-icon">📁</div>
+            <div class="header-text">
+                <h1>FileTransfer</h1>
+                <p>局域网设备间文件传输工具</p>
+            </div>
         </div>
         
-        <div class="tabs">
-            <div class="tab active" onclick="switchTab('upload', event)">📤 传到电脑</div>
-            <div class="tab" onclick="switchTab('download', event)">📥 传到手机</div>
-        </div>
-        
-        <div id="upload" class="tab-content active">
-            <div class="upload-zone" id="dropZone" onclick="document.getElementById('fileInput').click()">
-                <input type="file" id="fileInput" multiple onchange="handleFiles(this.files)">
-                <h2>📤 选择文件传到电脑</h2>
-                <p>文件将保存到电脑的工作目录</p>
+        <div class="card">
+            <div class="tabs">
+                <div class="tab active" onclick="switchTab('upload', event)">传到主机</div>
+                <div class="tab" onclick="switchTab('download', event)">传到本设备</div>
             </div>
             
-            <div class="progress-bar" id="progressBar">
-                <div class="progress-fill" id="progressFill">0%</div>
-            </div>
-            
-            <div id="uploadStatus"></div>
-        </div>
-        
-        <div id="download" class="tab-content">
-            <div class="stats">
-                <div class="stat-card">
-                    <h3 id="fileCount">0</h3>
-                    <p>电脑中的文件</p>
+            <div id="upload" class="tab-content active">
+                <div class="upload-zone" id="dropZone" onclick="document.getElementById('fileInput').click()">
+                    <input type="file" id="fileInput" multiple onchange="handleFiles(this.files)">
+                    <div class="zone-icon">📤</div>
+                    <h2>选择文件传到主机</h2>
+                    <p>文件将保存到主机的工作目录，也可拖拽文件到此区域</p>
                 </div>
+                
+                <div class="progress-bar" id="progressBar">
+                    <div class="progress-fill" id="progressFill"></div>
+                </div>
+                <div class="progress-text" id="progressText"></div>
+                
+                <div id="uploadStatus"></div>
             </div>
+            
+            <div id="download" class="tab-content">
+                <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:16px;flex-wrap:wrap;gap:12px;">
+                    <div class="stat-card" style="margin:0;padding:12px 20px;text-align:left;border-radius:var(--radius);">
+                        <span style="color:var(--text-secondary);font-size:12px;">主机中的文件</span>
+                        <span style="color:var(--accent);font-size:20px;font-weight:600;margin-left:8px;" id="fileCount">0</span>
+                    </div>
+                    <button class="btn btn-secondary" id="downloadAllBtn" onclick="downloadAll()" style="display:none;">
+                        全部下载到本设备
+                    </button>
+                </div>
 
-            <div class="view-switcher">
-                <span class="view-switcher-label">视图：</span>
-                <button class="view-btn active" data-view="large" onclick="switchView('large')">🖼️ 大图标</button>
-                <button class="view-btn" data-view="medium" onclick="switchView('medium')">🗔 中图标</button>
-                <button class="view-btn" data-view="small" onclick="switchView('small')">⊞ 小图标</button>
-                <button class="view-btn" data-view="details" onclick="switchView('details')">☷ 详细信息</button>
-            </div>
+                <div class="alert alert-info" style="margin-bottom:16px;">
+                    提示：这里显示的是主机工作目录中的文件（不含子目录），点击图标/文件名可预览，点击下载保存到本设备
+                </div>
 
-            <div class="file-area view-large" id="fileArea">
-                <ul class="file-list" id="fileList"></ul>
-            </div>
+                <div class="view-switcher">
+                    <span class="view-switcher-label">视图</span>
+                    <button class="view-btn active" data-view="large" onclick="switchView('large')">大图标</button>
+                    <button class="view-btn" data-view="medium" onclick="switchView('medium')">中图标</button>
+                    <button class="view-btn" data-view="small" onclick="switchView('small')">小图标</button>
+                    <button class="view-btn" data-view="details" onclick="switchView('details')">详细信息</button>
+                </div>
 
-            <button class="btn" id="downloadAllBtn" onclick="downloadAll()" style="display:none;">
-                📦 全部下载到手机
-            </button>
-
-            <div class="alert alert-info">
-                💡 提示：这里显示的是电脑工作目录中的文件，点击图标/文件名可预览，点击下载保存到手机
+                <div class="file-area view-large" id="fileArea">
+                    <ul class="file-list" id="fileList"></ul>
+                </div>
             </div>
         </div>
     </div>
 
-    <div class="preview-modal" id="previewModal" onclick="closePreview(event)">
+    <div class="preview-modal" id="previewModal">
         <div class="preview-header">
             <span class="preview-title" id="previewTitle"></span>
+            <div class="preview-toolbar">
+                <button class="preview-tool-btn" onclick="prevPreview()" title="上一张">‹</button>
+                <button class="preview-tool-btn" onclick="nextPreview()" title="下一张">›</button>
+                <button class="preview-tool-btn" onclick="rotateImage(-90)" title="向左旋转">↺</button>
+                <button class="preview-tool-btn" onclick="rotateImage(90)" title="向右旋转">↻</button>
+                <button class="preview-tool-btn" id="previewDownloadBtn" onclick="downloadPreview()" title="下载">⤓</button>
+            </div>
             <button class="preview-close" onclick="closePreview()">✕</button>
         </div>
-        <div class="preview-content" id="previewContent" onclick="event.stopPropagation()">
+        <div class="preview-content" id="previewContent">
             <div class="preview-loading">加载中...</div>
         </div>
     </div>
@@ -1248,14 +1464,16 @@ MAIN_HTML = """
             
             const progressBar = document.getElementById('progressBar');
             const progressFill = document.getElementById('progressFill');
+            const progressText = document.getElementById('progressText');
             const status = document.getElementById('uploadStatus');
             
             progressBar.style.display = 'block';
+            progressText.style.display = 'block';
             
             for (let i = 0; i < files.length; i++) {
                 const file = files[i];
                 progressFill.style.width = '0%';
-                progressFill.textContent = '0%';
+                progressText.textContent = `[${i + 1}/${files.length}] ${file.name} - 0%`;
                 
                 await new Promise((resolve) => {
                     const xhr = new XMLHttpRequest();
@@ -1267,32 +1485,33 @@ MAIN_HTML = """
                         if (e.lengthComputable) {
                             const percent = Math.round((e.loaded / e.total) * 100);
                             progressFill.style.width = percent + '%';
-                            progressFill.textContent = percent + '%';
+                            progressText.textContent = `[${i + 1}/${files.length}] ${file.name} - ${percent}%`;
                         }
                     });
                     
                     xhr.addEventListener('load', () => {
                         if (xhr.status === 200) {
-                            status.innerHTML = `<div class="alert alert-success">✅ (${i + 1}/${files.length}) ${file.name} 已上传</div>`;
+                            status.innerHTML = `<div class="alert alert-success">已上传 ${file.name}（${i + 1}/${files.length}）</div>`;
                             if (i === files.length - 1) {
                                 setTimeout(() => {
                                     progressBar.style.display = 'none';
-                                    status.innerHTML = '<div class="alert alert-success">✅ 全部上传完成！</div>';
+                                    progressText.style.display = 'none';
+                                    status.innerHTML = '<div class="alert alert-success">全部上传完成</div>';
                                 }, 1500);
                             }
                         } else {
                             try {
                                 const data = JSON.parse(xhr.responseText);
-                                status.innerHTML = `<div class="alert alert-warning">❌ ${file.name}: ${data.detail || '传输失败'}</div>`;
+                                status.innerHTML = `<div class="alert alert-warning">${file.name}: ${data.detail || '传输失败'}</div>`;
                             } catch {
-                                status.innerHTML = `<div class="alert alert-warning">❌ ${file.name}: 传输失败</div>`;
+                                status.innerHTML = `<div class="alert alert-warning">${file.name}: 传输失败</div>`;
                             }
                         }
                         resolve();
                     });
                     
                     xhr.addEventListener('error', () => {
-                        status.innerHTML = `<div class="alert alert-warning">❌ ${file.name}: 网络错误</div>`;
+                        status.innerHTML = `<div class="alert alert-warning">${file.name}: 网络错误</div>`;
                         resolve();
                     });
                     
@@ -1321,27 +1540,41 @@ MAIN_HTML = """
 
         function getFileIcon(name) {
             const ext = name.split('.').pop().toLowerCase();
-            const imageExts = ['jpg', 'jpeg', 'png', 'gif', 'bmp', 'webp', 'svg', 'ico'];
+            const imageExts = ['jpg', 'jpeg', 'png', 'gif', 'bmp', 'webp', 'svg', 'ico', 'avif', 'heic', 'heif', 'raw', 'psd', 'ai', 'eps'];
             const pdfExts = ['pdf'];
-            const textExts = ['txt', 'md', 'markdown', 'json', 'csv', 'log', 'xml', 'html', 'htm', 'css', 'js', 'py', 'java', 'c', 'cpp', 'h', 'sh', 'bat', 'ini', 'conf', 'yml', 'yaml', 'sql', 'rtf'];
-            const audioExts = ['mp3', 'wav', 'ogg', 'm4a', 'aac', 'flac'];
-            const videoExts = ['mp4', 'webm', 'ogg', 'mov', 'm4v'];
-            const archiveExts = ['zip', 'rar', '7z', 'tar', 'gz', 'bz2'];
-            const docExts = ['doc', 'docx', 'xls', 'xlsx', 'ppt', 'pptx'];
+            const htmlExts = ['html', 'htm'];
+            const textExts = ['txt', 'md', 'markdown', 'json', 'csv', 'tsv', 'log', 'xml', 'css', 'scss', 'sass', 'less', 'js', 'jsx', 'ts', 'tsx', 'mjs', 'cjs', 'py', 'pyi', 'java', 'kt', 'kts', 'go', 'rs', 'rb', 'php', 'swift', 'lua', 'pl', 'r', 'scala', 'dart', 'ex', 'exs', 'cs', 'fs', 'vb', 'c', 'cpp', 'h', 'hpp', 'hh', 'sh', 'bash', 'zsh', 'fish', 'bat', 'cmd', 'ps1', 'psm1', 'ini', 'conf', 'config', 'cfg', 'yml', 'yaml', 'toml', 'sql', 'rtf', 'rst', 'adoc', 'asciidoc', 'tex', 'latex', 'diff', 'patch', 'http', 'properties', 'env', 'editorconfig', 'gitignore', 'gitattributes', 'dockerignore', 'makefile', 'cmake', 'gradle', 'npmrc', 'yarnrc'];
+            const audioExts = ['mp3', 'wav', 'ogg', 'm4a', 'aac', 'flac', 'opus', 'weba', 'aiff', 'alac', 'wma'];
+            const videoExts = ['mp4', 'webm', 'mov', 'm4v', 'ogv', 'avi', 'mkv', 'flv', 'wmv', '3gp'];
+            const fontExts = ['woff', 'woff2', 'ttf', 'otf', 'eot'];
+            const archiveExts = ['zip', 'rar', '7z', 'tar', 'gz', 'bz2', 'xz', 'tgz', 'tbz2', 'lz', 'lzma', 'zst', 'iso'];
+            const docExts = ['doc', 'docx', 'xls', 'xlsx', 'ppt', 'pptx', 'vsd', 'vsdx', 'odt', 'ods', 'odp', 'odg'];
+            const ebookExts = ['epub', 'mobi', 'azw3', 'fb2'];
+            const codeExts = ['py', 'java', 'go', 'rs', 'rb', 'php', 'ts', 'tsx', 'js', 'jsx', 'cs', 'cpp', 'c', 'h', 'hpp', 'kt', 'kts', 'swift', 'lua', 'dart', 'scala', 'r', 'pl', 'ex', 'exs', 'sh', 'bash', 'zsh', 'bat', 'ps1'];
+            const dataExts = ['json', 'xml', 'yaml', 'yml', 'toml', 'ini', 'csv', 'tsv', 'sql', 'db', 'sqlite', 'sqlite3', 'parquet', 'avro'];
+            const designExts = ['psd', 'ai', 'sketch', 'fig', 'xd', 'cdr', 'eps'];
+            const webExts = ['html', 'htm', 'css', 'scss', 'sass', 'less', 'js', 'jsx', 'ts', 'tsx', 'vue', 'svelte'];
+            const exeExts = ['exe', 'msi', 'dmg', 'pkg', 'deb', 'rpm', 'appimage', 'apk', 'ipa', 'bin', 'dll', 'so', 'dylib'];
 
             if (imageExts.includes(ext)) return '🖼️';
             if (pdfExts.includes(ext)) return '📕';
-            if (textExts.includes(ext)) return '📝';
+            if (ebookExts.includes(ext)) return '📖';
+            if (docExts.includes(ext)) return '📄';
+            if (designExts.includes(ext)) return '🎨';
+            if (htmlExts.includes(ext) || webExts.includes(ext)) return '🌐';
+            if (textExts.includes(ext) || codeExts.includes(ext)) return '💻';
+            if (dataExts.includes(ext)) return '📊';
             if (audioExts.includes(ext)) return '🎵';
             if (videoExts.includes(ext)) return '🎬';
+            if (fontExts.includes(ext)) return '🔤';
             if (archiveExts.includes(ext)) return '🗜️';
-            if (docExts.includes(ext)) return '📄';
+            if (exeExts.includes(ext)) return '⚙️';
             return '📎';
         }
 
         function isImageFile(name) {
             const ext = name.split('.').pop().toLowerCase();
-            return ['jpg', 'jpeg', 'png', 'gif', 'bmp', 'webp', 'svg', 'ico'].includes(ext);
+            return ['jpg', 'jpeg', 'png', 'gif', 'bmp', 'webp', 'svg', 'ico', 'avif'].includes(ext);
         }
 
         function formatDate(timestamp) {
@@ -1376,6 +1609,106 @@ MAIN_HTML = """
             }
         }
 
+        const _thumbUrlCache = {};
+
+        function isPdfFile(name) {
+            return name.split('.').pop().toLowerCase() === 'pdf';
+        }
+
+        function isVideoFile(name) {
+            const ext = name.split('.').pop().toLowerCase();
+            return ['mp4', 'webm', 'ogg', 'mov', 'm4v', 'ogv', 'avi', 'mkv', 'flv', 'wmv', '3gp'].includes(ext);
+        }
+
+        async function generatePdfThumb(url, imgEl) {
+            if (window.pdfjsLib === undefined) { imgEl.style.display = 'none'; return; }
+            if (_thumbUrlCache[url]) { imgEl.src = _thumbUrlCache[url]; return; }
+            try {
+                const loadingTask = pdfjsLib.getDocument({ url });
+                const pdf = await loadingTask.promise;
+                const page = await pdf.getPage(1);
+                const scale = 0.5;
+                const viewport = page.getViewport({ scale });
+                const canvas = document.createElement('canvas');
+                canvas.width = viewport.width;
+                canvas.height = viewport.height;
+                await page.render({ canvasContext: canvas.getContext('2d'), viewport }).promise;
+                const dataUrl = canvas.toDataURL('image/jpeg', 0.7);
+                _thumbUrlCache[url] = dataUrl;
+                imgEl.src = dataUrl;
+            } catch (e) {
+                imgEl.style.display = 'none';
+            }
+        }
+
+        function generateVideoThumb(url, imgEl) {
+            if (_thumbUrlCache[url]) { imgEl.src = _thumbUrlCache[url]; return; }
+            const video = document.createElement('video');
+            video.preload = 'metadata';
+            video.muted = true;
+            video.playsInline = true;
+            const cleanup = () => { video.remove(); };
+            video.onloadeddata = () => {
+                try {
+                    video.currentTime = Math.min(0.5, video.duration * 0.1);
+                } catch (e) {
+                    try { video.currentTime = 0; } catch (e2) { cleanup(); imgEl.style.display = 'none'; }
+                }
+            };
+            video.onseeked = () => {
+                try {
+                    const canvas = document.createElement('canvas');
+                    const maxDim = 256;
+                    const ratio = video.videoWidth / video.videoHeight;
+                    if (ratio >= 1) {
+                        canvas.width = maxDim;
+                        canvas.height = Math.round(maxDim / ratio);
+                    } else {
+                        canvas.height = maxDim;
+                        canvas.width = Math.round(maxDim * ratio);
+                    }
+                    canvas.getContext('2d').drawImage(video, 0, 0, canvas.width, canvas.height);
+                    const dataUrl = canvas.toDataURL('image/jpeg', 0.7);
+                    _thumbUrlCache[url] = dataUrl;
+                    imgEl.src = dataUrl;
+                } catch (e) {
+                    imgEl.style.display = 'none';
+                }
+                cleanup();
+            };
+            video.onerror = () => { cleanup(); imgEl.style.display = 'none'; };
+            video.src = url;
+        }
+
+        function generateAsyncThumbs(rootEl) {
+            const container = rootEl || document.getElementById('fileList');
+            if (!container) return;
+            container.querySelectorAll('img[data-thumb-type]').forEach(img => {
+                const type = img.dataset.thumbType;
+                const url = img.dataset.thumbUrl;
+                img.removeAttribute('data-thumb-type');
+                img.removeAttribute('data-thumb-url');
+                if (type === 'pdf') generatePdfThumb(url, img);
+                else if (type === 'video') generateVideoThumb(url, img);
+            });
+        }
+
+        function getThumbHtml(file) {
+            const safeName = file.name.replace(/'/g, "\\'");
+            const previewUrl = file.preview_link || `/preview/${encodeURIComponent(file.name)}`;
+            const thumbUrl = file.thumbnail_link || previewUrl;
+            if (file.is_image) {
+                return `<img src="${thumbUrl}" alt="${file.name}" loading="lazy" onerror="this.parentNode.innerHTML='<span class=\\'emoji-icon\\'>${getFileIcon(file.name)}</span>'">`;
+            }
+            if (isPdfFile(file.name)) {
+                return `<img data-thumb-type="pdf" data-thumb-url="${previewUrl}" alt="${file.name}" loading="lazy" onerror="this.style.display='none';this.parentNode.insertAdjacentHTML('beforeend','<span class=\\'emoji-icon\\'>${getFileIcon(file.name)}</span>')">`;
+            }
+            if (isVideoFile(file.name)) {
+                return `<img data-thumb-type="video" data-thumb-url="${previewUrl}" alt="${file.name}" loading="lazy" onerror="this.style.display='none';this.parentNode.insertAdjacentHTML('beforeend','<span class=\\'emoji-icon\\'>${getFileIcon(file.name)}</span>')">`;
+            }
+            return `<span class="emoji-icon">${getFileIcon(file.name)}</span>`;
+        }
+
         function renderFileList() {
             const fileList = document.getElementById('fileList');
             if (cachedFiles.length === 0) {
@@ -1397,35 +1730,29 @@ MAIN_HTML = """
                     const date = formatDate(file.mtime);
                     const safeName = file.name.replace(/'/g, "\\'");
                     const previewUrl = file.preview_link || `/preview/${encodeURIComponent(file.name)}`;
-                    const thumbUrl = file.thumbnail_link || previewUrl;
-                    const thumb = file.is_image
-                        ? `<img src="${thumbUrl}" alt="${file.name}" loading="lazy" onerror="this.parentNode.innerHTML='<span class=\\'emoji-icon\\'>${getFileIcon(file.name)}</span>'">`
-                        : `<span class="emoji-icon">${getFileIcon(file.name)}</span>`;
+                    const thumb = getThumbHtml(file);
                     return `<li>
                         <div class="file-thumb" onclick="previewFile('${safeName}', '${previewUrl}')" title="${file.name}">${thumb}</div>
                         <span class="file-name" onclick="previewFile('${safeName}', '${previewUrl}')" title="${file.name}">${file.name}</span>
                         <span class="file-size">${size}</span>
                         <span class="file-date">${date}</span>
                         <span class="file-actions">
-                            <a href="${file.download_link}" download="${file.name}">下载</a>
+                            <a href="${file.download_link}" download="${file.name}" class="icon-download">下载</a>
                             <button class="btn-delete" onclick="deleteFile('${safeName}')" title="删除">删除</button>
                         </span>
                     </li>`;
                 }).join('');
+                generateAsyncThumbs(fileList);
                 return;
             }
 
-            // 大图标 / 中图标 / 小图标 视图
-            const dlText = currentView === 'small' ? '⬇️' : '⬇️ 下载';
-            const delText = currentView === 'small' ? '✕' : '删除';
+            const dlText = '下载';
+            const delText = '删除';
             fileList.innerHTML = cachedFiles.map(file => {
                 const size = formatFileSize(file.size);
                 const safeName = file.name.replace(/'/g, "\\'");
                 const previewUrl = file.preview_link || `/preview/${encodeURIComponent(file.name)}`;
-                const thumbUrl = file.thumbnail_link || previewUrl;
-                const thumb = file.is_image
-                    ? `<img src="${thumbUrl}" alt="${file.name}" loading="lazy" onerror="this.parentNode.innerHTML='<span class=\\'emoji-icon\\'>${getFileIcon(file.name)}</span>'">`
-                    : `<span class="emoji-icon">${getFileIcon(file.name)}</span>`;
+                const thumb = getThumbHtml(file);
                 return `<li onclick="previewFile('${safeName}', '${previewUrl}')" title="${file.name}">
                     <div class="file-thumb">${thumb}</div>
                     <span class="file-name">${file.name}</span>
@@ -1436,6 +1763,7 @@ MAIN_HTML = """
                     </span>
                 </li>`;
             }).join('');
+            generateAsyncThumbs(fileList);
         }
 
         function formatFileSize(bytes) {
@@ -1448,19 +1776,26 @@ MAIN_HTML = """
 
         function getFileType(name) {
             const ext = name.split('.').pop().toLowerCase();
-            const imageExts = ['jpg', 'jpeg', 'png', 'gif', 'bmp', 'webp', 'svg', 'ico'];
+            const imageExts = ['jpg', 'jpeg', 'png', 'gif', 'bmp', 'webp', 'svg', 'ico', 'avif'];
             const pdfExts = ['pdf'];
-            const textExts = ['txt', 'md', 'markdown', 'json', 'csv', 'log', 'xml', 'html', 'htm', 'css', 'js', 'py', 'java', 'c', 'cpp', 'h', 'sh', 'bat', 'ini', 'conf', 'yml', 'yaml', 'sql', 'rtf'];
-            const audioExts = ['mp3', 'wav', 'ogg', 'm4a', 'aac', 'flac'];
-            const videoExts = ['mp4', 'webm', 'ogg', 'mov', 'm4v'];
+            const textExts = ['txt', 'md', 'markdown', 'json', 'csv', 'tsv', 'log', 'xml', 'css', 'js', 'jsx', 'ts', 'tsx', 'py', 'java', 'c', 'cpp', 'cs', 'h', 'hpp', 'sh', 'bash', 'zsh', 'bat', 'ps1', 'ini', 'conf', 'config', 'yml', 'yaml', 'toml', 'sql', 'rtf', 'rst', 'adoc', 'tex', 'diff', 'patch', 'http', 'properties', 'env', 'editorconfig'];
+            const htmlExts = ['html', 'htm'];
+            const audioExts = ['mp3', 'wav', 'ogg', 'm4a', 'aac', 'flac', 'opus', 'weba'];
+            const videoExts = ['mp4', 'webm', 'mov', 'm4v', 'ogv'];
+            const fontExts = ['woff', 'woff2', 'ttf', 'otf'];
 
             if (imageExts.includes(ext)) return 'image';
             if (pdfExts.includes(ext)) return 'pdf';
+            if (htmlExts.includes(ext)) return 'html';
             if (textExts.includes(ext)) return 'text';
             if (audioExts.includes(ext)) return 'audio';
             if (videoExts.includes(ext)) return 'video';
+            if (fontExts.includes(ext)) return 'font';
             return 'unsupported';
         }
+
+        let currentRotation = 0;
+        let currentPreviewIndex = -1;
 
         async function previewFile(name, url) {
             const modal = document.getElementById('previewModal');
@@ -1468,9 +1803,12 @@ MAIN_HTML = """
             const content = document.getElementById('previewContent');
             const type = getFileType(name);
 
+            currentPreviewIndex = cachedFiles.findIndex(f => f.name === name);
+            const fileSize = cachedFiles[currentPreviewIndex]?.size || 0;
             title.textContent = name;
             content.innerHTML = '<div class="preview-loading">加载中...</div>';
             modal.classList.add('active');
+            currentRotation = 0;
 
             if (type === 'image') {
                 content.innerHTML = `<img src="${url}" alt="${name}" onerror="previewError()">`;
@@ -1480,15 +1818,76 @@ MAIN_HTML = """
                 content.innerHTML = `<audio controls src="${url}"></audio>`;
             } else if (type === 'video') {
                 content.innerHTML = `<video controls src="${url}"></video>`;
+            } else if (type === 'html') {
+                try {
+                    const resp = await fetch(url);
+                    if (!resp.ok) throw new Error('加载失败');
+                    const html = await resp.text();
+                    const sandboxed = html.replace(/<script[\s\S]*?<\/script>/gi, '');
+                    content.innerHTML = `<iframe sandbox="allow-same-origin allow-forms allow-links" srcdoc="${sandboxed.replace(/"/g, '&quot;').replace(/'/g, '&#39;')}" style="width:100%;height:100%;border:0;background:white;"></iframe>`;
+                } catch (e) {
+                    previewError();
+                }
+            } else if (type === 'font') {
+                content.innerHTML = `
+                    <style>
+                        @font-face { font-family: "preview-font"; src: url("${url}") format("${name.split('.').pop()}"); }
+                        .font-preview { font-family: "preview-font", sans-serif; text-align: center; padding: 40px 20px; }
+                        .font-preview .sample-large { font-size: 72px; line-height: 1.3; margin-bottom: 20px; word-break: break-all; }
+                        .font-preview .sample-medium { font-size: 36px; margin-bottom: 16px; }
+                        .font-preview .sample-small { font-size: 18px; color: var(--text-secondary); }
+                    </style>
+                    <div class="font-preview">
+                        <div class="sample-large">The Quick Brown Fox</div>
+                        <div class="sample-medium">0123456789 ABC abc</div>
+                        <div class="sample-small">Aa Bb Cc Dd Ee Ff Gg Hh Ii Jj Kk Ll Mm Nn Oo Pp Qq Rr Ss Tt Uu Vv Ww Xx Yy Zz</div>
+                    </div>`;
             } else if (type === 'text') {
                 try {
                     const resp = await fetch(url);
                     if (!resp.ok) throw new Error('加载失败');
                     const text = await resp.text();
+                    const ext = name.split('.').pop().toLowerCase();
+                    let displayText = text;
+                    let highlighted = false;
+                    if (ext === 'json') {
+                        try { displayText = JSON.stringify(JSON.parse(text), null, 2); highlighted = true; } catch (e) {}
+                    } else if (ext === 'xml' || ext === 'html' || ext === 'htm') {
+                        try {
+                            displayText = text.replace(/></g, '>\n<')
+                                .replace(/(<[^>]*>)/g, '\n$1')
+                                .replace(/^\s*\n/gm, '')
+                                .replace(/\n{2,}/g, '\n')
+                                .split('\n').map(l => '  '.repeat((l.match(/^\s*<\/?/g) ? l.match(/^\s*<\/?/)[0].split('').filter(c => c === '<').length : 0)) + l.trim()).join('\n');
+                            highlighted = true;
+                        } catch (e) {}
+                    }
                     content.innerHTML = `<pre></pre>`;
-                    content.querySelector('pre').textContent = text;
+                    content.querySelector('pre').textContent = displayText;
                 } catch (e) {
                     previewError();
+                }
+            } else if (fileSize > 0 && fileSize <= 262144) {
+                try {
+                    const resp = await fetch(url);
+                    if (!resp.ok) throw new Error('加载失败');
+                    const buf = await resp.arrayBuffer();
+                    const bytes = new Uint8Array(buf);
+                    const lines = [];
+                    for (let i = 0; i < bytes.length; i += 16) {
+                        const chunk = bytes.slice(i, i + 16);
+                        const hex = Array.from(chunk).map(b => b.toString(16).padStart(2, '0')).join(' ');
+                        const ascii = Array.from(chunk).map(b => (b >= 32 && b <= 126) ? String.fromCharCode(b) : '.').join('');
+                        lines.push(`${i.toString(16).padStart(8, '0')}  ${hex.padEnd(48, ' ')}  ${ascii}`);
+                    }
+                    content.innerHTML = `<pre style="font-family:monospace;font-size:12px;line-height:1.5;padding:16px;color:var(--text-primary);background:rgba(128,128,128,0.1);border-radius:8px;max-height:60vh;overflow:auto;">${escapeHtml(lines.join('\n'))}</pre>`;
+                } catch (e) {
+                    content.innerHTML = `
+                        <div class="preview-unsupported">
+                            <div class="icon">📄</div>
+                            <p>该文件类型暂不支持在线预览</p>
+                            <p style="margin-top:8px;color:#999;font-size:13px;">请点击「下载」查看文件内容</p>
+                        </div>`;
                 }
             } else {
                 content.innerHTML = `
@@ -1497,6 +1896,52 @@ MAIN_HTML = """
                         <p>该文件类型暂不支持在线预览</p>
                         <p style="margin-top:8px;color:#999;font-size:13px;">请点击「下载」查看文件内容</p>
                     </div>`;
+            }
+        }
+
+        function escapeHtml(str) {
+            const div = document.createElement('div');
+            div.textContent = str;
+            return div.innerHTML;
+        }
+
+        function prevPreview() {
+            if (cachedFiles.length === 0) return;
+            let idx = currentPreviewIndex - 1;
+            if (idx < 0) idx = cachedFiles.length - 1;
+            openPreviewAt(idx);
+        }
+
+        function nextPreview() {
+            if (cachedFiles.length === 0) return;
+            let idx = currentPreviewIndex + 1;
+            if (idx >= cachedFiles.length) idx = 0;
+            openPreviewAt(idx);
+        }
+
+        function openPreviewAt(idx) {
+            if (idx < 0 || idx >= cachedFiles.length) return;
+            const file = cachedFiles[idx];
+            const previewUrl = file.preview_link || `/preview/${encodeURIComponent(file.name)}`;
+            previewFile(file.name, previewUrl);
+        }
+
+        function downloadPreview() {
+            if (currentPreviewIndex < 0 || currentPreviewIndex >= cachedFiles.length) return;
+            const file = cachedFiles[currentPreviewIndex];
+            const a = document.createElement('a');
+            a.href = file.download_link;
+            a.download = file.name;
+            document.body.appendChild(a);
+            a.click();
+            document.body.removeChild(a);
+        }
+
+        function rotateImage(deg) {
+            currentRotation += deg;
+            const img = document.querySelector('#previewContent img');
+            if (img) {
+                img.style.transform = `rotate(${currentRotation}deg)`;
             }
         }
 
@@ -1509,12 +1954,13 @@ MAIN_HTML = """
                 </div>`;
         }
 
-        function closePreview(event) {
-            if (event && event.target.closest('.preview-content')) return;
+        function closePreview() {
             const modal = document.getElementById('previewModal');
             modal.classList.remove('active');
             const content = document.getElementById('previewContent');
             content.innerHTML = '<div class="preview-loading">加载中...</div>';
+            currentRotation = 0;
+            currentPreviewIndex = -1;
         }
 
         document.addEventListener('keydown', (e) => {
@@ -2352,16 +2798,17 @@ class TrayIcon:
                         0, lambda: self._tray_copy_url(u)))(url),
                 ))
         items.append(pystray.Menu.SEPARATOR)
-        items.append(pystray.MenuItem("显示二维码", self._on_show_qr))
         items.append(pystray.MenuItem("显示主窗口", self._on_show_window, default=True))
+        items.append(pystray.MenuItem("显示二维码", self._on_show_qr))
         items.append(pystray.MenuItem(
             lambda item: "停止服务" if is_running else "启动服务",
             self._on_toggle_server,
         ))
-        items.append(pystray.MenuItem("打开保存目录", self._on_open_dir))
-        items.append(pystray.MenuItem("设置保存目录", self._on_set_dir))
-        items.append(pystray.MenuItem("设置", self._on_settings))
         items.append(pystray.Menu.SEPARATOR)
+        items.append(pystray.MenuItem("打开工作目录", self._on_open_dir))
+        items.append(pystray.MenuItem("设置工作目录", self._on_set_dir))
+        items.append(pystray.Menu.SEPARATOR)
+        items.append(pystray.MenuItem("设置", self._on_settings))
         items.append(pystray.MenuItem("退出", self._on_quit))
 
         return pystray.Menu(*items)
@@ -2421,6 +2868,7 @@ class TrayIcon:
 
     def _restore_window(self):
         try:
+            setattr(self.ui, '_tray_transitioning', False)
             self.ui.root.attributes('-alpha', 1.0)
             self.ui.root.deiconify()
             self.ui.root.lift()
@@ -2478,7 +2926,8 @@ class TrayIcon:
         outer_pad = 4
         gap = 2
         url_h = 28
-        w = outer_pad * 2 + btn_size * 2 + qr_size + gap * 2 + 4
+        url_w = btn_size * 2 + qr_size + gap * 2 + 4
+        w = outer_pad * 2 + url_w
         h = outer_pad * 2 + qr_size + url_h + 4
         win.geometry(f"{w}x{h}")
         win.minsize(w, h)
@@ -2521,7 +2970,7 @@ class TrayIcon:
         self._qr_url_label = ctk.CTkLabel(
             win, text="", anchor="center", justify="center",
             font=ctk.CTkFont(family="Segoe UI", size=12, weight="bold"),
-            text_color=self.ui.ACCENT_COLOR, cursor="hand2", wraplength=qr_size,
+            text_color=self.ui.ACCENT_COLOR, cursor="hand2", wraplength=url_w,
         )
         self._qr_url_label.grid(row=1, column=0, columnspan=3, sticky="ew",
                                 padx=outer_pad, pady=(outer_pad, outer_pad))
@@ -2677,10 +3126,10 @@ class ServerUI:
         self.root.after(500, self._start_update_check)
         self.root.after(800, self._maybe_auto_start_server)
 
-        if app_state.config.show_main_window_on_start:
-            self.root.attributes('-alpha', 1.0)
-        else:
+        if app_state.config.hide_main_window_on_start:
             self.root.after(150, self._start_hidden_to_tray)
+        else:
+            self.root.attributes('-alpha', 1.0)
 
     def _build_layout(self):
         self.root.configure(fg_color=self.BG_CONTENT)
@@ -2726,7 +3175,7 @@ class ServerUI:
     def _add_nav_item(self, key, label, icon):
         btn = ctk.CTkButton(
             self.nav_container,
-            text=f"  {icon}   {label}",
+            text=f"  {icon}  {label}" if icon else f"  {label}",
             anchor="w",
             height=36,
             corner_radius=4,
@@ -2840,9 +3289,25 @@ class ServerUI:
         return f"{head}...{tail}"
     
     def create_service_page(self):
-        self._add_nav_item("service", "服务", "📁")
+        self._add_nav_item("service", "服务", "")
         page = ctk.CTkScrollableFrame(self.page_container, fg_color="transparent", corner_radius=0)
         self._pages["service"] = page
+
+        url_card = self._make_card(page, "访问地址")
+        qr_row = ctk.CTkFrame(url_card, fg_color="transparent")
+        qr_row.pack(fill=tk.X, padx=14, pady=(2, 6))
+
+        self.qr_container = ctk.CTkFrame(qr_row, fg_color="transparent")
+        self.qr_container.pack(side=tk.LEFT, padx=(0, 14))
+
+        url_col = ctk.CTkFrame(qr_row, fg_color="transparent")
+        url_col.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        self.url_list_box = ctk.CTkFrame(url_col, fg_color="transparent")
+        self.url_list_box.pack(fill=tk.X, anchor="w", pady=(4, 0))
+        self._bind_tooltip(qr_row, "扫描二维码，或在浏览器中打开网址")
+
+        self._show_qr_placeholder()
+        self._show_url_placeholder()
 
         control_card = self._make_card(page, "服务控制")
         ctrl_row = ctk.CTkFrame(control_card, fg_color="transparent")
@@ -2857,26 +3322,10 @@ class ServerUI:
         self.status_text = ctk.CTkLabel(ctrl_status, text="未启动", text_color="#e74c3c", anchor="w", font=ctk.CTkFont(family="Segoe UI", size=13, weight="bold"))
         self.status_text.pack(side=tk.LEFT)
 
-        url_card = self._make_card(page, "访问地址")
-        qr_row = ctk.CTkFrame(url_card, fg_color="transparent")
-        qr_row.pack(fill=tk.X, padx=14, pady=(2, 6))
+        ctk.CTkFrame(control_card, height=1, fg_color=("#e5e5e5", "#404040")).pack(fill=tk.X, padx=14, pady=(2, 6))
 
-        self.qr_container = ctk.CTkFrame(qr_row, fg_color="transparent")
-        self.qr_container.pack(side=tk.LEFT, padx=(0, 14))
-
-        url_col = ctk.CTkFrame(qr_row, fg_color="transparent")
-        url_col.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
-        self.url_list_box = ctk.CTkFrame(url_col, fg_color="transparent")
-        self.url_list_box.pack(fill=tk.X, anchor="w", pady=(4, 0))
-        self._bind_tooltip(qr_row, "手机扫描二维码，或点击地址复制后在浏览器中打开")
-
-        self._show_qr_placeholder()
-        self._show_url_placeholder()
-
-        config_card = self._make_card(page, "服务设置")
-
-        row1 = ctk.CTkFrame(config_card, fg_color="transparent")
-        row1.pack(fill=tk.X, padx=14, pady=4)
+        row1 = ctk.CTkFrame(control_card, fg_color="transparent")
+        row1.pack(fill=tk.X, padx=14, pady=(0, 8))
         ctk.CTkLabel(row1, text="保存目录", width=80, anchor="w", font=ctk.CTkFont(family="Segoe UI", size=13), text_color=self.TEXT_PRIMARY).pack(side=tk.LEFT)
         self.dir_label = ctk.CTkLabel(row1, text=self._truncate_path(app_state.config.save_directory, 24), anchor="w", text_color=self.TEXT_SECONDARY, font=ctk.CTkFont(family="Segoe UI", size=13))
         self.dir_label.pack(side=tk.LEFT, fill=tk.X, expand=True)
@@ -2884,7 +3333,7 @@ class ServerUI:
         ctk.CTkButton(row1, text="浏览", command=self.browse_directory, width=60, height=26, corner_radius=4, font=ctk.CTkFont(family="Segoe UI", size=12), fg_color=("#f0f0f0", "#3a3a3a"), hover_color=self.BG_NAV_HOVER, text_color=self.TEXT_PRIMARY).pack(side=tk.RIGHT, padx=(4, 0))
         ctk.CTkButton(row1, text="打开", command=self.open_directory, width=60, height=26, corner_radius=4, font=ctk.CTkFont(family="Segoe UI", size=12), fg_color=self.ACCENT_COLOR, hover_color=self.ACCENT_HOVER).pack(side=tk.RIGHT)
 
-        hotspot_card = self._make_card(page, "热点模式")
+        hotspot_card = self._make_card(page, "热点详情")
 
         self.hotspot_disabled_frame = ctk.CTkFrame(hotspot_card, fg_color="transparent")
         self.hotspot_disabled_frame.pack(fill=tk.X, padx=14, pady=(2, 8))
@@ -2924,194 +3373,350 @@ class ServerUI:
         self._refresh_main_hotspot_display()
     
     def create_settings_page(self):
-        self._add_nav_item("settings", "设置", "⚙️")
+        self._add_nav_item("settings", "设置", "")
         page = ctk.CTkScrollableFrame(self.page_container, fg_color="transparent", corner_radius=0)
         self._pages["settings"] = page
 
-        settings_card = self._make_card(page)
+        def _divider(parent):
+            ctk.CTkFrame(parent, height=1, fg_color=("#e5e5e5", "#3a3a3a")).pack(fill=tk.X, padx=14, pady=6)
 
-        def _section(title):
-            ctk.CTkLabel(settings_card, text=title, anchor="w",
-                         font=ctk.CTkFont(family="Segoe UI", size=13, weight="bold"),
-                         text_color=self.TEXT_PRIMARY).pack(fill=tk.X, padx=14, pady=(6, 1))
+        # ---------- 卡片1：服务参数 ----------
+        svc_card = self._make_card(page, "服务参数")
 
-        _section("热点")
-        hs_toggle_row = ctk.CTkFrame(settings_card, fg_color="transparent")
-        hs_toggle_row.pack(fill=tk.X, padx=14, pady=(0, 1))
-        self.hotspot_enabled_var = tk.BooleanVar(value=app_state.config.hotspot_enabled)
-        self.hotspot_enabled_check = ctk.CTkCheckBox(
-            hs_toggle_row,
-            text="启动服务时自动开启热点，其他设备直接连接本机热点",
-            variable=self.hotspot_enabled_var,
-            command=self._on_hotspot_toggle,
-            font=ctk.CTkFont(family="Segoe UI", size=13),
-            checkbox_width=18,
-            checkbox_height=18,
-        )
-        self.hotspot_enabled_check.pack(side=tk.LEFT)
-        self._bind_tooltip(self.hotspot_enabled_check, "开启后仅展示热点对应的单个二维码；停止服务时自动关闭热点（仅支持 Windows 10/11）")
-
-        hs_row1 = ctk.CTkFrame(settings_card, fg_color="transparent")
-        hs_row1.pack(fill=tk.X, padx=14, pady=(1, 1))
-        ctk.CTkLabel(hs_row1, text="热点名称", width=70, anchor="w",
-                     font=ctk.CTkFont(family="Segoe UI", size=13), text_color=self.TEXT_PRIMARY).pack(side=tk.LEFT)
+        # 热点凭据
+        hs_row = ctk.CTkFrame(svc_card, fg_color="transparent")
+        hs_row.pack(fill=tk.X, padx=14, pady=(6, 2))
+        ctk.CTkLabel(hs_row, text="热点名称", font=ctk.CTkFont(family="Segoe UI", size=13),
+                     text_color=self.TEXT_PRIMARY).pack(side=tk.LEFT)
         self.hotspot_ssid_var = tk.StringVar(value=app_state.config.hotspot_ssid)
         self.hotspot_ssid_entry = ctk.CTkEntry(
-            hs_row1, width=200, height=28, corner_radius=4,
-            textvariable=self.hotspot_ssid_var, font=ctk.CTkFont(family="Segoe UI", size=13))
-        self.hotspot_ssid_entry.pack(side=tk.LEFT, padx=8)
+            hs_row, width=140, height=28, corner_radius=4,
+            textvariable=self.hotspot_ssid_var, font=ctk.CTkFont(family="Segoe UI", size=12))
+        self.hotspot_ssid_entry.pack(side=tk.LEFT, padx=(6, 14))
         self.hotspot_ssid_entry.bind("<KeyRelease>", lambda e: self._on_hotspot_credentials_changed())
         self.hotspot_ssid_entry.bind("<FocusOut>", lambda e: self._on_hotspot_credentials_changed())
 
-        hs_row2 = ctk.CTkFrame(settings_card, fg_color="transparent")
-        hs_row2.pack(fill=tk.X, padx=14, pady=(1, 1))
-        ctk.CTkLabel(hs_row2, text="热点密码", width=70, anchor="w",
-                     font=ctk.CTkFont(family="Segoe UI", size=13), text_color=self.TEXT_PRIMARY).pack(side=tk.LEFT)
+        ctk.CTkLabel(hs_row, text="热点密码", font=ctk.CTkFont(family="Segoe UI", size=13),
+                     text_color=self.TEXT_PRIMARY).pack(side=tk.LEFT)
         self.hotspot_pwd_var = tk.StringVar(value=app_state.config.hotspot_password)
         self.hotspot_pwd_entry = ctk.CTkEntry(
-            hs_row2, width=200, height=28, corner_radius=4,
-            textvariable=self.hotspot_pwd_var, show="*", font=ctk.CTkFont(family="Segoe UI", size=13))
-        self.hotspot_pwd_entry.pack(side=tk.LEFT, padx=8)
+            hs_row, width=130, height=28, corner_radius=4,
+            textvariable=self.hotspot_pwd_var, show="*", font=ctk.CTkFont(family="Segoe UI", size=12))
+        self.hotspot_pwd_entry.pack(side=tk.LEFT, padx=(6, 2))
         self.hotspot_pwd_entry.bind("<KeyRelease>", lambda e: self._on_hotspot_credentials_changed())
         self.hotspot_pwd_entry.bind("<FocusOut>", lambda e: self._on_hotspot_credentials_changed())
-        self.hotspot_show_var = tk.BooleanVar(value=False)
-        ctk.CTkCheckBox(hs_row2, text="显示密码", variable=self.hotspot_show_var,
-                        command=self._toggle_hotspot_pwd_visibility, width=24,
-                        checkbox_width=16, checkbox_height=16,
-                        font=ctk.CTkFont(family="Segoe UI", size=11)).pack(side=tk.LEFT, padx=(8, 0))
-        _cred_tip = "名称 1-32 个字符，密码 8-63 个字符。首次启用会自动生成默认凭据，可在此修改；服务运行中修改会在下次开启热点时生效。"
-        self._bind_tooltip(self.hotspot_ssid_entry, _cred_tip)
-        self._bind_tooltip(self.hotspot_pwd_entry, _cred_tip)
 
-        _section("服务端口")
-        port_row = ctk.CTkFrame(settings_card, fg_color="transparent")
-        port_row.pack(fill=tk.X, padx=14, pady=(0, 4))
-        ctk.CTkLabel(port_row, text="固定端口", width=110, anchor="w",
+        self.hotspot_show_var = tk.BooleanVar(value=False)
+        self.hotspot_pwd_toggle = ctk.CTkLabel(
+            hs_row, text="显示", cursor="hand2", width=36,
+            font=ctk.CTkFont(family="Segoe UI", size=12),
+            text_color=self.ACCENT_COLOR)
+        self.hotspot_pwd_toggle.pack(side=tk.LEFT)
+        self.hotspot_pwd_toggle.bind("<Button-1>", lambda e: self._toggle_hotspot_pwd_visibility())
+
+        _divider(svc_card)
+
+        # 端口
+        port_row = ctk.CTkFrame(svc_card, fg_color="transparent")
+        port_row.pack(fill=tk.X, padx=14, pady=(0, 2))
+        ctk.CTkLabel(port_row, text="固定端口", width=54, anchor="w",
                      font=ctk.CTkFont(family="Segoe UI", size=13),
                      text_color=self.TEXT_PRIMARY).pack(side=tk.LEFT)
         self.port_enabled_var = tk.BooleanVar(value=app_state.config.fixed_port_enabled)
         ctk.CTkCheckBox(port_row, text="", variable=self.port_enabled_var,
                         command=self._on_port_changed, width=24,
                         checkbox_width=18, checkbox_height=18).pack(side=tk.LEFT)
-        self.port_entry = ctk.CTkEntry(port_row, width=90, height=28, corner_radius=4,
-                                       font=ctk.CTkFont(family="Segoe UI", size=13))
+        self.port_entry = ctk.CTkEntry(port_row, width=100, height=28, corner_radius=4,
+                                       font=ctk.CTkFont(family="Segoe UI", size=12))
         self.port_entry.pack(side=tk.LEFT, padx=8)
         self.port_entry.insert(0, str(app_state.config.fixed_port))
         self.port_entry.bind("<KeyRelease>", lambda e: self._on_port_changed())
         self.port_entry.bind("<FocusOut>", lambda e: self._on_port_changed())
         self._toggle_port_input()
-        self._bind_tooltip(port_row, "启用后服务将使用固定端口，否则自动分配空闲端口")
+        self._bind_tooltip(port_row, "启用后使用固定端口，否则自动分配空闲端口")
 
-        _section("传输限制")
-        limit_row = ctk.CTkFrame(settings_card, fg_color="transparent")
-        limit_row.pack(fill=tk.X, padx=14, pady=(0, 1))
-        ctk.CTkLabel(limit_row, text="单个文件大小上限", anchor="w", font=ctk.CTkFont(family="Segoe UI", size=13), text_color=self.TEXT_PRIMARY).pack(side=tk.LEFT, fill=tk.X, expand=True)
+        _divider(svc_card)
+
+        # 传输限制
+        limit_row = ctk.CTkFrame(svc_card, fg_color="transparent")
+        limit_row.pack(fill=tk.X, padx=14, pady=(0, 8))
+        ctk.CTkLabel(limit_row, text="单文件上限", width=54, anchor="w",
+                     font=ctk.CTkFont(family="Segoe UI", size=13),
+                     text_color=self.TEXT_PRIMARY).pack(side=tk.LEFT)
         self.max_size_var = tk.StringVar(value=str(app_state.config.max_file_size_mb))
         self.max_size_spin = ctk.CTkEntry(
-            limit_row, width=90, height=28, corner_radius=4,
-            textvariable=self.max_size_var, font=ctk.CTkFont(family="Segoe UI", size=13))
-        self.max_size_spin.pack(side=tk.LEFT, padx=(8, 6))
+            limit_row, width=100, height=28, corner_radius=4,
+            textvariable=self.max_size_var, font=ctk.CTkFont(family="Segoe UI", size=12))
+        self.max_size_spin.pack(side=tk.LEFT, padx=(0, 6))
         self.max_size_spin.bind("<KeyRelease>", lambda e: self._on_max_size_changed())
         self.max_size_spin.bind("<FocusOut>", lambda e: self._on_max_size_focus_out())
-        ctk.CTkLabel(limit_row, text="MB", anchor="w", font=ctk.CTkFont(family="Segoe UI", size=13), text_color=self.TEXT_SECONDARY).pack(side=tk.LEFT)
+        ctk.CTkLabel(limit_row, text="MB", anchor="w",
+                     font=ctk.CTkFont(family="Segoe UI", size=13),
+                     text_color=self.TEXT_SECONDARY).pack(side=tk.LEFT)
         self._bind_tooltip(self.max_size_spin, f"超过该上限的文件将被拒绝上传（1-{MAX_FILE_SIZE_MB_LIMIT}MB）")
 
-        _section("启动")
-        self.auto_start_var = tk.BooleanVar(value=app_state.config.auto_start_server)
-        self.auto_start_check = ctk.CTkCheckBox(
-            settings_card,
-            text="打开软件时自动启动服务",
-            variable=self.auto_start_var,
-            command=self._on_auto_start_toggle,
-            font=ctk.CTkFont(family="Segoe UI", size=13),
-            checkbox_width=18,
-            checkbox_height=18,
-        )
-        self.auto_start_check.pack(fill=tk.X, padx=14, pady=(0, 2))
+        # ---------- 卡片2：启动与窗口 ----------
+        start_card = self._make_card(page, "启动与窗口")
 
         if sys.platform == "win32":
             self.auto_start_windows_var = tk.BooleanVar(value=is_auto_start_enabled())
-            self.auto_start_windows_check = ctk.CTkCheckBox(
-                settings_card,
-                text="开机自启动软件",
-                variable=self.auto_start_windows_var,
-                command=self._on_auto_start_windows_toggle,
+            ctk.CTkCheckBox(
+                start_card, text="开机自启动软件",
+                variable=self.auto_start_windows_var, command=self._on_auto_start_windows_toggle,
                 font=ctk.CTkFont(family="Segoe UI", size=13),
-                checkbox_width=18,
-                checkbox_height=18,
-            )
-            self.auto_start_windows_check.pack(fill=tk.X, padx=14, pady=(1, 2))
+                checkbox_width=18, checkbox_height=18,
+            ).pack(fill=tk.X, padx=14, pady=(6, 2))
 
-        self.show_main_window_var = tk.BooleanVar(value=app_state.config.show_main_window_on_start)
-        self.show_main_window_check = ctk.CTkCheckBox(
-            settings_card,
-            text="启动时显示主窗口",
-            variable=self.show_main_window_var,
-            command=self._on_show_main_window_toggle,
+        self.hotspot_enabled_var = tk.BooleanVar(value=app_state.config.hotspot_enabled)
+        hotspot_cb = ctk.CTkCheckBox(
+            start_card, text="启动服务前自动启动热点",
+            variable=self.hotspot_enabled_var, command=self._on_hotspot_toggle,
             font=ctk.CTkFont(family="Segoe UI", size=13),
-            checkbox_width=18,
-            checkbox_height=18,
+            checkbox_width=18, checkbox_height=18,
         )
-        self.show_main_window_check.pack(fill=tk.X, padx=14, pady=(1, 2))
-        self._bind_tooltip(self.show_main_window_check, "关闭后软件启动时将直接隐藏到系统托盘，可通过托盘图标菜单恢复窗口")
+        hotspot_cb.pack(fill=tk.X, padx=14, pady=(1, 2))
+        self._bind_tooltip(hotspot_cb, "启动后其他设备可直接连接本机热点（仅 Windows 10/11）")
 
-        _section("窗口行为")
-        close_row = ctk.CTkFrame(settings_card, fg_color="transparent")
-        close_row.pack(fill=tk.X, padx=14, pady=(0, 2))
-        ctk.CTkLabel(close_row, text="点击关闭按钮时", width=110, anchor="w",
+        self.auto_start_var = tk.BooleanVar(value=app_state.config.auto_start_server)
+        ctk.CTkCheckBox(
+            start_card, text="打开软件时自动启动服务",
+            variable=self.auto_start_var, command=self._on_auto_start_toggle,
+            font=ctk.CTkFont(family="Segoe UI", size=13),
+            checkbox_width=18, checkbox_height=18,
+        ).pack(fill=tk.X, padx=14, pady=(1, 2))
+
+        self.hide_main_window_var = tk.BooleanVar(value=app_state.config.hide_main_window_on_start)
+        ctk.CTkCheckBox(
+            start_card, text="启动时隐藏主窗口（直接进入系统托盘）",
+            variable=self.hide_main_window_var, command=self._on_hide_main_window_toggle,
+            font=ctk.CTkFont(family="Segoe UI", size=13),
+            checkbox_width=18, checkbox_height=18,
+        ).pack(fill=tk.X, padx=14, pady=(1, 4))
+
+        _divider(start_card)
+
+        close_row = ctk.CTkFrame(start_card, fg_color="transparent")
+        close_row.pack(fill=tk.X, padx=14, pady=(0, 8))
+        ctk.CTkLabel(close_row, text="点击“关闭窗口”后：", width=90, anchor="w",
                      font=ctk.CTkFont(family="Segoe UI", size=13),
                      text_color=self.TEXT_PRIMARY).pack(side=tk.LEFT)
-
         self.close_action_var = tk.BooleanVar(value=app_state.config.minimize_to_tray_on_close)
-        close_radio_frame = ctk.CTkFrame(close_row, fg_color="transparent")
-        close_radio_frame.pack(side=tk.LEFT, padx=4)
         ctk.CTkRadioButton(
-            close_radio_frame, text="最小化到托盘",
+            close_row, text="最小化到托盘",
             variable=self.close_action_var, value=True,
-                command=lambda: self._on_close_action_toggle(True),
-                font=ctk.CTkFont(family="Segoe UI", size=13),
-                radiobutton_width=18, radiobutton_height=18,
-            ).pack(side=tk.LEFT, padx=(0, 12))
+            command=lambda: self._on_close_action_toggle(True),
+            font=ctk.CTkFont(family="Segoe UI", size=13),
+            radiobutton_width=18, radiobutton_height=18,
+        ).pack(side=tk.LEFT, padx=(0, 14))
         ctk.CTkRadioButton(
-            close_radio_frame, text="直接退出程序",
+            close_row, text="直接退出程序",
             variable=self.close_action_var, value=False,
             command=lambda: self._on_close_action_toggle(False),
             font=ctk.CTkFont(family="Segoe UI", size=13),
             radiobutton_width=18, radiobutton_height=18,
         ).pack(side=tk.LEFT)
-        self._bind_tooltip(close_row, "最小化到托盘后可通过托盘图标菜单恢复窗口或退出程序")
 
-        _section("自动更新")
-        self.auto_update_var = tk.BooleanVar(value=app_state.config.auto_update_enabled)
-        upd_row = ctk.CTkFrame(settings_card, fg_color="transparent")
-        upd_row.pack(fill=tk.X, padx=14, pady=(0, 1))
-        self.auto_update_check = ctk.CTkCheckBox(
-            upd_row,
-            text="启动时自动检查更新",
-            variable=self.auto_update_var,
-            command=self._on_auto_update_toggle,
-            font=ctk.CTkFont(family="Segoe UI", size=13),
-            checkbox_width=18,
-            checkbox_height=18,
+        # ---------- 卡片3：外观 ----------
+        look_card = self._make_card(page, "外观")
+
+        font_row = ctk.CTkFrame(look_card, fg_color="transparent")
+        font_row.pack(fill=tk.X, padx=14, pady=(6, 2))
+        ctk.CTkLabel(font_row, text="界面字体", width=70, anchor="w",
+                     font=ctk.CTkFont(family="Segoe UI", size=13),
+                     text_color=self.TEXT_PRIMARY).pack(side=tk.LEFT)
+
+        try:
+            import tkinter.font as tkfont
+            _installed = set(tkfont.families())
+        except Exception:
+            _installed = set()
+
+        _PRIORITY_FONTS = [
+            "Segoe UI", "Segoe UI Variable",
+            "Microsoft YaHei UI", "Microsoft YaHei", "微软雅黑",
+            "PingFang SC", "思源黑体", "Source Han Sans SC", "Noto Sans SC",
+            "HarmonyOS Sans SC", "HarmonyOS Sans",
+            "Arial", "Helvetica", "Calibri", "Calibri Light", "Tahoma", "Verdana",
+            "Consolas", "Courier New",
+            "SimSun", "宋体", "SimHei", "黑体", "KaiTi", "楷体", "FangSong", "仿宋",
+            "DengXian", "等线", "YouYuan", "幼圆",
+        ]
+        _available_fonts = [f for f in _PRIORITY_FONTS if f in _installed]
+        _seen = set(_available_fonts)
+        for f in sorted(_installed):
+            if f and not f.startswith("@") and f not in _seen:
+                _available_fonts.append(f)
+
+        current_font = app_state.config.ui_font_family
+        if current_font not in _available_fonts:
+            _available_fonts = [current_font] + _available_fonts
+
+        self._font_family_var = tk.StringVar(value=current_font)
+        font_menu = ctk.CTkOptionMenu(
+            font_row, variable=self._font_family_var,
+            values=_available_fonts, height=32, width=200, corner_radius=4,
+            font=ctk.CTkFont(family="Segoe UI", size=12),
         )
-        self.auto_update_check.pack(side=tk.LEFT)
-        self.check_update_btn = ctk.CTkButton(upd_row, text="立即检查更新", command=self._check_update_async, height=28, corner_radius=4, font=ctk.CTkFont(family="Segoe UI", size=12), fg_color=self.ACCENT_COLOR, hover_color=self.ACCENT_HOVER)
+        font_menu.pack(side=tk.LEFT, padx=(0, 12))
+
+        ctk.CTkLabel(font_row, text="字号", font=ctk.CTkFont(family="Segoe UI", size=13),
+                     text_color=self.TEXT_PRIMARY).pack(side=tk.LEFT)
+        self._font_size_var = tk.StringVar(value=str(app_state.config.ui_font_size))
+        size_menu = ctk.CTkOptionMenu(
+            font_row, variable=self._font_size_var,
+            values=[str(i) for i in range(9, 25)], height=32, width=70, corner_radius=4,
+            font=ctk.CTkFont(family="Segoe UI", size=12),
+        )
+        size_menu.pack(side=tk.LEFT, padx=(6, 0))
+
+        self._font_family_var.trace_add("write", lambda *a: self._on_font_changed())
+        self._font_size_var.trace_add("write", lambda *a: self._on_font_changed())
+
+        # ---------- 卡片4：关于与更新 ----------
+        about_card = self._make_card(page, "关于与更新")
+
+        ver_row = ctk.CTkFrame(about_card, fg_color="transparent")
+        ver_row.pack(fill=tk.X, padx=14, pady=(6, 2))
+        ctk.CTkLabel(ver_row, text=f"版本 {APP_VERSION}", anchor="w",
+                     font=ctk.CTkFont(family="Segoe UI", size=13, weight="bold"),
+                     text_color=self.TEXT_PRIMARY).pack(side=tk.LEFT)
+        self.check_update_btn = ctk.CTkButton(
+            ver_row, text="立即检查更新", command=self._check_update_async,
+            height=28, corner_radius=4, width=100,
+            font=ctk.CTkFont(family="Segoe UI", size=12),
+            fg_color=self.ACCENT_COLOR, hover_color=self.ACCENT_HOVER,
+        )
         self.check_update_btn.pack(side=tk.LEFT, padx=(12, 0))
-        self._bind_tooltip(self.check_update_btn, f"当前版本: {APP_VERSION}")
+
         last_check = app_state.config.update_last_check
         last_label_text = f"上次检查: {last_check}" if last_check else "上次检查: 从未"
-        self.update_last_check_label = ctk.CTkLabel(upd_row, text=last_label_text, text_color=self.TEXT_SECONDARY, font=ctk.CTkFont(family="Segoe UI", size=11))
+        self.update_last_check_label = ctk.CTkLabel(
+            ver_row, text=last_label_text, text_color=self.TEXT_SECONDARY,
+            font=ctk.CTkFont(family="Segoe UI", size=11))
         self.update_last_check_label.pack(side=tk.RIGHT)
-        link_row = ctk.CTkFrame(settings_card, fg_color="transparent")
-        link_row.pack(fill=tk.X, padx=14, pady=(4, 8))
-        repo_link = ctk.CTkLabel(link_row, text="查看项目主页 →", text_color=self.ACCENT_COLOR, cursor="hand2", font=ctk.CTkFont(family="Segoe UI", size=12, underline=True))
+
+        self.auto_update_var = tk.BooleanVar(value=app_state.config.auto_update_enabled)
+        ctk.CTkCheckBox(
+            about_card, text="启动时自动检查更新",
+            variable=self.auto_update_var, command=self._on_auto_update_toggle,
+            font=ctk.CTkFont(family="Segoe UI", size=13),
+            checkbox_width=18, checkbox_height=18,
+        ).pack(fill=tk.X, padx=14, pady=(2, 2))
+
+        link_row = ctk.CTkFrame(about_card, fg_color="transparent")
+        link_row.pack(fill=tk.X, padx=14, pady=(2, 8))
+        repo_link = ctk.CTkLabel(
+            link_row, text="查看项目主页", text_color=self.ACCENT_COLOR,
+            cursor="hand2", font=ctk.CTkFont(family="Segoe UI", size=12, underline=True))
         repo_link.pack(side=tk.LEFT)
         repo_link.bind("<Button-1>", lambda e: webbrowser.open(GITEE_REPO_URL))
 
+    def _on_font_changed(self):
+        new_family = self._font_family_var.get()
+        try:
+            new_size = int(self._font_size_var.get())
+        except ValueError:
+            return
+
+        old_family = app_state.config.ui_font_family
+        old_size = app_state.config.ui_font_size
+
+        if new_family == old_family and new_size == old_size:
+            return
+
+        app_state.config.ui_font_family = new_family
+        app_state.config.ui_font_size = new_size
+
+        result = messagebox.askyesnocancel(
+            "重启应用",
+            f"字体已修改为「{new_family} {new_size}」，\n"
+            f"新设置需要重启应用才能生效。\n\n"
+            f"点击「是」立即重启，「否」保存设置下次启动时生效，「取消」放弃修改。",
+        )
+        if result is True:
+            self._restart_app()
+        elif result is False:
+            pass
+        else:
+            app_state.config.ui_font_family = old_family
+            app_state.config.ui_font_size = old_size
+            self._font_family_var.set(old_family)
+            self._font_size_var.set(str(old_size))
+
+    def _restart_app(self):
+        import subprocess
+        try:
+            subprocess.Popen([sys.executable] + sys.argv)
+        except Exception:
+            pass
+        self.root.destroy()
+
     def create_log_area(self):
-        self._add_nav_item("log", "日志", "📄")
+        self._add_nav_item("log", "日志", "")
         page = ctk.CTkFrame(self.page_container, fg_color="transparent")
         self._pages["log"] = page
+
+        toolbar = ctk.CTkFrame(page, fg_color=self.BG_CARD, corner_radius=6, border_width=1, border_color=("#e5e5e5", "#404040"))
+        toolbar.pack(fill=tk.X, pady=(0, 8))
+
+        search_var = ctk.StringVar(value="")
+        search_entry = ctk.CTkEntry(
+            toolbar, textvariable=search_var, placeholder_text="搜索日志内容...",
+            height=32, font=ctk.CTkFont(family="Segoe UI", size=12),
+            corner_radius=4, border_width=1,
+        )
+        search_entry.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(10, 8), pady=8)
+
+        def _on_search(*args):
+            logger.set_filter_keyword(search_var.get())
+        search_var.trace_add("write", _on_search)
+
+        filter_var = ctk.StringVar(value="全部")
+        level_map = {"全部": "ALL", "INFO": "INFO", "SUCCESS": "SUCCESS", "WARN": "WARN", "ERROR": "ERROR"}
+        filter_menu = ctk.CTkOptionMenu(
+            toolbar, variable=filter_var,
+            values=["全部", "INFO", "SUCCESS", "WARN", "ERROR"],
+            height=32, width=90, corner_radius=4,
+            font=ctk.CTkFont(family="Segoe UI", size=12),
+        )
+        filter_menu.pack(side=tk.LEFT, padx=(0, 4), pady=8)
+        filter_var.trace_add("write", lambda *a: logger.set_filter_level(level_map.get(filter_var.get(), "ALL")))
+
+        self._log_paused = False
+        pause_btn = ctk.CTkButton(
+            toolbar, text="暂停", width=80, height=32, corner_radius=4,
+            font=ctk.CTkFont(family="Segoe UI", size=12),
+            fg_color=("#f0f0f0", "#333333"), hover_color=("#e0e0e0", "#444444"),
+            text_color=self.TEXT_PRIMARY,
+        )
+        pause_btn.pack(side=tk.LEFT, padx=4, pady=8)
+
+        def _toggle_pause():
+            self._log_paused = not self._log_paused
+            if self._log_paused:
+                pause_btn.configure(text="继续")
+            else:
+                pause_btn.configure(text="暂停")
+            logger.set_paused(self._log_paused)
+        pause_btn.configure(command=_toggle_pause)
+
+        export_btn = ctk.CTkButton(
+            toolbar, text="导出", width=70, height=32, corner_radius=4,
+            font=ctk.CTkFont(family="Segoe UI", size=12),
+            fg_color=("#f0f0f0", "#333333"), hover_color=("#e0e0e0", "#444444"),
+            text_color=self.TEXT_PRIMARY,
+            command=self._export_log,
+        )
+        export_btn.pack(side=tk.LEFT, padx=4, pady=8)
+
+        clear_btn = ctk.CTkButton(
+            toolbar, text="清空", width=70, height=32, corner_radius=4,
+            font=ctk.CTkFont(family="Segoe UI", size=12),
+            fg_color=("#f0f0f0", "#333333"), hover_color=("#e0e0e0", "#444444"),
+            text_color=self.TEXT_PRIMARY,
+            command=self._clear_log,
+        )
+        clear_btn.pack(side=tk.LEFT, padx=(4, 10), pady=8)
 
         self.log_text = ctk.CTkTextbox(page, wrap="word",
                                 state="disabled",
@@ -3130,6 +3735,25 @@ class ServerUI:
         self.log_text._textbox.tag_configure("TIME", foreground="#6a9955")
 
         logger.set_ui(self.root, self.log_text, None)
+
+    def _export_log(self):
+        from tkinter import filedialog
+        path = filedialog.asksaveasfilename(
+            defaultextension=".log",
+            filetypes=[("日志文件", "*.log"), ("文本文件", "*.txt"), ("所有文件", "*.*")],
+            title="导出日志",
+            initialfile=f"log_{time.strftime('%Y%m%d_%H%M%S')}.log",
+        )
+        if path:
+            try:
+                logger.export(path)
+                logger.append(f"日志已导出到: {path}", "SUCCESS")
+            except Exception as e:
+                messagebox.showerror("导出失败", f"导出日志失败:\n{e}")
+
+    def _clear_log(self):
+        if messagebox.askyesno("清空日志", "确定要清空所有日志吗？"):
+            logger.clear()
     
     def create_status_bar(self):
         status_frame = ctk.CTkFrame(self.root, height=28, corner_radius=0, fg_color=("#e5e5e5", "#1a1a1a"), border_width=1, border_color=("#d0d0d0", "#333333"))
@@ -3258,14 +3882,28 @@ class ServerUI:
             self.hotspot_pwd_entry.configure(state="normal")
 
     def _on_hotspot_toggle(self):
-        app_state.config.hotspot_enabled = self.hotspot_enabled_var.get()
+        enabled = self.hotspot_enabled_var.get()
+        app_state.config.hotspot_enabled = enabled
         self._refresh_hotspot_input_state()
         self._refresh_main_hotspot_display()
-        if self.hotspot_enabled_var.get() and not HotspotManager.SUPPORTED:
+        if enabled and not HotspotManager.SUPPORTED:
             messagebox.showwarning("热点模式", "热点功能仅支持 Windows 10/11 系统，当前系统不可用")
+        if getattr(self, "server_running", False):
+            if enabled and HotspotManager.SUPPORTED:
+                ok, _ = self._try_start_hotspot()
+                if not ok:
+                    self.hotspot_enabled_var.set(False)
+                    app_state.config.hotspot_enabled = False
+            elif not enabled:
+                self._cleanup_hotspot()
+            self._refresh_url_display()
 
     def _toggle_hotspot_pwd_visibility(self):
-        self.hotspot_pwd_entry.configure(show="" if self.hotspot_show_var.get() else "*")
+        self.hotspot_show_var.set(not self.hotspot_show_var.get())
+        show = "" if self.hotspot_show_var.get() else "*"
+        self.hotspot_pwd_entry.configure(show=show)
+        if hasattr(self, "hotspot_pwd_toggle"):
+            self.hotspot_pwd_toggle.configure(text="隐藏" if self.hotspot_show_var.get() else "显示")
 
     def _update_main_pwd_label(self):
         if not hasattr(self, "hotspot_main_pwd_var"):
@@ -3353,18 +3991,13 @@ class ServerUI:
         else:
             port = find_available_port()
         
-        if self.hotspot_enabled_var.get():
+        hotspot_ip = ""
+        if app_state.config.hotspot_enabled:
             ok, hotspot_ip = self._try_start_hotspot()
-            if ok and hotspot_ip:
-                local_ips = [hotspot_ip]
-            else:
-                local_ips = get_all_local_ips()
-                if not local_ips:
-                    local_ips = [get_local_ip()]
-        else:
-            local_ips = get_all_local_ips()
-            if not local_ips:
-                local_ips = [get_local_ip()]
+            if not (ok and hotspot_ip):
+                hotspot_ip = ""
+                logger.append("热点启动失败，回退到普通局域网模式", "WARN")
+        local_ips = self._build_display_ips(hotspot_ip)
         self.urls = [f"http://{ip}:{port}" for ip in local_ips]
         self.url = self.urls[0]
         self.current_port = port
@@ -3423,31 +4056,56 @@ class ServerUI:
     def stop_server(self):
         if not self.server_running:
             return
-        
+
         logger.append("正在停止服务...", "WARN")
-        
+        self.server_running = False
+        self.start_button.configure(state="disabled")
+        self.stop_button.configure(state="disabled")
+        self.status_text.configure(text="正在停止...", text_color=self.TEXT_SECONDARY)
+
         if self._server is not None:
             try:
                 self._server.should_exit = True
             except Exception:
                 pass
-        
-        if self.server_thread is not None:
-            self.server_thread.join(timeout=3)
-        
+
+        _server_ref = self._server
+        _thread_ref = self.server_thread
+        self._server = None
+        self.server_thread = None
+
+        def _do_join_and_cleanup():
+            try:
+                if _thread_ref is not None:
+                    _thread_ref.join(timeout=3)
+            except Exception:
+                pass
+            try:
+                self._cleanup_hotspot()
+            except Exception:
+                pass
+            self.root.after(0, self._finish_stop_server)
+
+        import threading
+        threading.Thread(target=_do_join_and_cleanup, daemon=True).start()
+
+    def _signal_server_stop(self):
+        if self._server is not None:
+            try:
+                self._server.should_exit = True
+            except Exception:
+                pass
         self._server = None
         self.server_thread = None
         self.server_running = False
+
+    def _finish_stop_server(self):
         self.start_button.configure(state="normal")
         self.stop_button.configure(state="disabled")
         self.status_text.configure(text="已停止", text_color="#e74c3c")
         self._show_url_placeholder()
         self._show_qr_placeholder()
-
-        self._cleanup_hotspot()
-
         logger.append("服务已停止", "INFO")
-
         self._tray.update_menu()
         self._tray.update_tooltip()
     
@@ -3456,6 +4114,41 @@ class ServerUI:
             w.destroy()
         ctk.CTkLabel(self.url_list_box, text="点击「启动服务」开始", font=ctk.CTkFont(family="Segoe UI", size=14, weight="bold"), text_color=self.ACCENT_COLOR, anchor="w").pack(anchor="w")
     
+    def _build_display_ips(self, hotspot_ip: str = "") -> list[str]:
+        """根据 config.hotspot_enabled 构造应展示的本机 IP 列表。
+        - 启用热点：hotspot_ip 置于列表首位（调用方在启动成功后传入）。
+        - 未启用：即便系统中正运行/残留着热点，其地址也会被排除，不展示。"""
+        if not hotspot_ip and not app_state.config.hotspot_enabled and HotspotManager.SUPPORTED:
+            detected = self.hotspot_manager.get_ip()
+            if detected:
+                hotspot_ip = detected
+        local_ips: list[str] = []
+        if app_state.config.hotspot_enabled and hotspot_ip:
+            local_ips.append(hotspot_ip)
+        for ip in get_all_local_ips():
+            if not app_state.config.hotspot_enabled and hotspot_ip and ip == hotspot_ip:
+                continue
+            if ip not in local_ips:
+                local_ips.append(ip)
+        if not local_ips:
+            local_ips.append(get_local_ip())
+        return local_ips
+
+    def _refresh_url_display(self):
+        """服务运行中依据当前配置刷新地址列表与二维码（不重启服务）。"""
+        if not getattr(self, "server_running", False) or not getattr(self, "current_port", None):
+            return
+        hotspot_ip = ""
+        if app_state.config.hotspot_enabled and HotspotManager.SUPPORTED:
+            hotspot_ip = self.hotspot_manager.get_ip() or ""
+        local_ips = self._build_display_ips(hotspot_ip)
+        self.urls = [f"http://{ip}:{self.current_port}" for ip in local_ips]
+        self.url = self.urls[0] if self.urls else ""
+        self._show_url_list(self.urls)
+        self._show_qr_codes(self.urls)
+        self._tray.update_menu()
+        self._tray.update_tooltip()
+
     def _show_url_list(self, urls: list[str]):
         for w in self.url_list_box.winfo_children():
             w.destroy()
@@ -3515,8 +4208,8 @@ class ServerUI:
             self.auto_start_windows_var.set(not enabled)
             messagebox.showerror("设置失败", "无法设置开机自启动，请检查系统权限")
 
-    def _on_show_main_window_toggle(self):
-        app_state.config.show_main_window_on_start = self.show_main_window_var.get()
+    def _on_hide_main_window_toggle(self):
+        app_state.config.hide_main_window_on_start = self.hide_main_window_var.get()
 
     def _on_close_action_toggle(self, value):
         app_state.config.minimize_to_tray_on_close = value
@@ -3535,21 +4228,22 @@ class ServerUI:
         if not (app_state.config.minimize_to_tray_on_close and self._tray._running):
             return
         try:
-            if self.root.state() == "iconic":
+            if self.root.state() == "iconic" and not getattr(self, '_tray_transitioning', False):
+                self._tray_transitioning = True
                 self.root.after(0, self._minimize_to_tray)
         except Exception:
             pass
 
     def _minimize_to_tray(self):
         try:
-            self.root.deiconify()
-            self.root.update_idletasks()
             self.root.withdraw()
             self._tray.update_menu()
             self._tray.update_tooltip()
             self._tray.show_notification()
         except Exception:
             pass
+        finally:
+            self.root.after(500, lambda: setattr(self, '_tray_transitioning', False))
 
     def _hide_to_tray(self):
         try:
@@ -3560,9 +4254,7 @@ class ServerUI:
             pass
 
     def _force_quit_from_tray(self):
-        if self.server_running:
-            self.stop_server()
-        self._cleanup_hotspot()
+        self._signal_server_stop()
         self._tray.stop()
         try:
             self.root.destroy()
@@ -3609,17 +4301,28 @@ class ServerUI:
         except Exception:
             return None
     
-    def _fetch_latest_commit_message(self):
+    def _fetch_latest_commit_messages(self, count=3):
         try:
-            resp = requests.get(GITEE_COMMITS_API, params={"per_page": 1}, timeout=15)
+            resp = requests.get(GITEE_COMMITS_API, params={"per_page": count}, timeout=15)
             if resp.status_code == 404:
                 return ""
             resp.raise_for_status()
             commits = resp.json()
             if not commits:
                 return ""
-            message = (commits[0].get("commit", {}).get("message") or "").strip()
-            return message
+            lines = []
+            for c in commits:
+                commit_info = c.get("commit", {})
+                msg = (commit_info.get("message") or "").strip()
+                if not msg:
+                    continue
+                first_line = msg.split("\n")[0].strip()
+                author = commit_info.get("author", {}).get("date", "")[:10]
+                if author:
+                    lines.append(f"  · {first_line}  ({author})")
+                else:
+                    lines.append(f"  · {first_line}")
+            return "\n".join(lines)
         except Exception:
             return ""
     
@@ -3673,10 +4376,10 @@ class ServerUI:
             if remote_date is not None and remote_date > local_date:
                 self.update_available = True
                 self.latest_release_data = data
-                commit_message = self._fetch_latest_commit_message()
+                commit_messages = self._fetch_latest_commit_messages(3)
                 remote_date_str = remote_date.strftime("%Y%m%d")
                 local_date_str = local_date.strftime("%Y%m%d")
-                self.root.after(0, lambda: self._prompt_update(data, exe_asset, asset_type, local_date_str, remote_date_str, commit_message))
+                self.root.after(0, lambda: self._prompt_update(data, exe_asset, asset_type, local_date_str, remote_date_str, commit_messages))
             elif manual:
                 local_date_str = local_date.strftime("%Y%m%d")
                 remote_date_str = remote_date.strftime("%Y%m%d") if remote_date else "未知"
@@ -3691,8 +4394,8 @@ class ServerUI:
         except Exception as e:
             self.root.after(0, lambda: messagebox.showerror("检查更新失败", f"检查更新时出错:\n{e}"))
     
-    def _prompt_update(self, data, exe_asset, asset_type, local_date_str, remote_date_str, commit_message=""):
-        body = commit_message.strip() or data.get("body", "").strip()
+    def _prompt_update(self, data, exe_asset, asset_type, local_date_str, remote_date_str, commit_messages=""):
+        body = commit_messages.strip() or data.get("body", "").strip()
         created_at = data.get("created_at", "")[:10]
         exe_filename = exe_asset.get("name", "")
         message = "发现新版本！\n\n"
@@ -3703,7 +4406,9 @@ class ServerUI:
             clean_body = body.replace("\r\n", "\n").replace("\r", "\n")
             if len(clean_body) > 500:
                 clean_body = clean_body[:500] + "..."
-            message += f"更新内容:\n{clean_body}\n\n"
+            if commit_messages.strip():
+                message += "最近提交记录:\n"
+            message += f"{clean_body}\n\n"
         message += "是否立即下载更新？"
         result = messagebox.askyesno("发现新版本", message, icon="info")
         if result:
@@ -3994,12 +4699,10 @@ class ServerUI:
 
         if self.server_running:
             if messagebox.askokcancel("确认", "服务正在运行，确定要退出吗？"):
-                self.stop_server()
-                self._cleanup_hotspot()
+                self._signal_server_stop()
                 self._tray.stop()
                 self.root.destroy()
         else:
-            self._cleanup_hotspot()
             self._tray.stop()
             self.root.destroy()
 
