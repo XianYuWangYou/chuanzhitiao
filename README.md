@@ -1,9 +1,10 @@
 # 局域网文件传输
 
-电脑启动服务，手机扫描二维码即可在同一局域网内快速上传/下载文件。
+主机启动服务，其他设备扫描二维码或浏览器打开网址即可在同一局域网内快速上传/下载文件。
 
 ![预览](pic/pic1.PNG)
 ![预览](pic/pic2.PNG)
+![预览](pic/pic3.PNG)
 
 ## 使用
 
@@ -13,12 +14,11 @@ pip install -r requirements.txt
 python filetransfer.py
 ```
 
-**打包运行：** 下载 [Releases](https://gitee.com/xianyuwangyou/file-transfer/releases) 中的可执行文件。
+**直接运行：** 下载 [Releases](https://gitee.com/xianyuwangyou/file-transfer/releases) 中的可执行文件。
 
 ## 特性
 
 - FastAPI + uvicorn，低延迟
-- ASGI 中间件零临时拷贝直传，边收边落盘
 - 桌面 GUI 实时日志，支持拖拽/批量上传、打包下载
 - 手机端仅需浏览器，扫码即连
 

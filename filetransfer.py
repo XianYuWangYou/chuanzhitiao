@@ -35,6 +35,9 @@ import aiofiles
 import qrcode
 from PIL import Image
 
+import pystray
+import winreg
+
 MAX_FILE_SIZE_MB_DEFAULT = 500
 MAX_FILE_SIZE_MB_LIMIT = 10240
 APP_VERSION = "20261121"
@@ -155,7 +158,10 @@ class ConfigManager:
             "auto_start_server": False,
             "hotspot_enabled": False,
             "hotspot_ssid": "",
-            "hotspot_password": ""
+            "hotspot_password": "",
+            "minimize_to_tray_on_close": True,
+            "auto_start_windows": False,
+            "show_main_window_on_start": True
         }
 
     _VALID_VIEW_MODES = ("large", "medium", "small", "details")
@@ -299,6 +305,33 @@ class ConfigManager:
         if 8 <= len(value) <= 63:
             self.config["hotspot_password"] = value
             self.save()
+
+    @property
+    def minimize_to_tray_on_close(self) -> bool:
+        return self.config.get("minimize_to_tray_on_close", True)
+
+    @minimize_to_tray_on_close.setter
+    def minimize_to_tray_on_close(self, value: bool):
+        self.config["minimize_to_tray_on_close"] = bool(value)
+        self.save()
+
+    @property
+    def auto_start_windows(self) -> bool:
+        return self.config.get("auto_start_windows", False)
+
+    @auto_start_windows.setter
+    def auto_start_windows(self, value: bool):
+        self.config["auto_start_windows"] = bool(value)
+        self.save()
+
+    @property
+    def show_main_window_on_start(self) -> bool:
+        return self.config.get("show_main_window_on_start", True)
+
+    @show_main_window_on_start.setter
+    def show_main_window_on_start(self, value: bool):
+        self.config["show_main_window_on_start"] = bool(value)
+        self.save()
 
 # ============================================================
 # 全局状态管理
@@ -1789,10 +1822,11 @@ async def shutdown(request: Request):
 async def _delayed_shutdown():
     """延迟关闭服务"""
     await asyncio.sleep(0.5)
-    if sys.platform == 'win32':
-        os._exit(0)
-    else:
-        os.kill(os.getpid(), signal.SIGTERM)
+    try:
+        loop = asyncio.get_event_loop()
+        loop.stop()
+    except Exception:
+        pass
 
 @app.get("/api/status")
 async def get_status():
@@ -2198,6 +2232,382 @@ class HotspotManager:
         return r["ip"] if r["ok"] else ""
 
 # ============================================================
+# 开机自启管理（Windows 注册表）
+# ============================================================
+
+_RUN_KEY_PATH = r"Software\Microsoft\Windows\CurrentVersion\Run"
+_REG_VALUE_NAME = APP_NAME
+
+def _get_startup_command() -> str:
+    """获取开机自启时运行的命令行"""
+    if getattr(sys, 'frozen', False):
+        return f'"{sys.executable}"'
+    return f'"{sys.executable}" "{os.path.abspath(__file__)}"'
+
+def is_auto_start_enabled() -> bool:
+    if sys.platform != "win32":
+        return False
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, _RUN_KEY_PATH, 0, winreg.KEY_READ) as key:
+            winreg.QueryValueEx(key, _REG_VALUE_NAME)
+            return True
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return False
+
+def set_auto_start(enabled: bool) -> bool:
+    if sys.platform != "win32":
+        return False
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, _RUN_KEY_PATH, 0, winreg.KEY_SET_VALUE) as key:
+            if enabled:
+                winreg.SetValueEx(key, _REG_VALUE_NAME, 0, winreg.REG_SZ, _get_startup_command())
+            else:
+                try:
+                    winreg.DeleteValue(key, _REG_VALUE_NAME)
+                except FileNotFoundError:
+                    pass
+        return True
+    except OSError as e:
+        logger.append(f"设置开机自启失败: {e}", "ERROR")
+        return False
+
+# ============================================================
+# 系统托盘
+# ============================================================
+
+def _resolve_app_icon_path():
+    """查找应用图标文件路径，兼容开发环境与 PyInstaller 打包环境"""
+    candidates = []
+    if getattr(sys, 'frozen', False):
+        meipass = getattr(sys, '_MEIPASS', None)
+        if meipass:
+            candidates.append(os.path.join(meipass, 'app_icon.ico'))
+        try:
+            candidates.append(os.path.join(os.path.dirname(sys.executable), 'app_icon.ico'))
+        except Exception:
+            pass
+    try:
+        candidates.append(os.path.join(os.path.dirname(os.path.abspath(__file__)), 'app_icon.ico'))
+    except Exception:
+        pass
+    for path in candidates:
+        if path and os.path.exists(path):
+            return path
+    return None
+
+
+class TrayIcon:
+    """系统托盘图标管理"""
+
+    def __init__(self, ui):
+        self.ui = ui
+        self.icon = None
+        self._thread = None
+        self._running = False
+        self._menu = None
+        self._qr_window = None
+        self._qr_index = 0
+        self._qr_img_label = None
+        self._qr_url_label = None
+        self._qr_prev_btn = None
+        self._qr_next_btn = None
+
+    def _create_icon_image(self):
+        size = 64
+        icon_path = _resolve_app_icon_path()
+        if icon_path:
+            try:
+                img = Image.open(icon_path)
+                img = img.convert("RGBA")
+                if img.size != (size, size):
+                    img = img.resize((size, size), Image.LANCZOS)
+                return img
+            except Exception:
+                pass
+        img = Image.new("RGBA", (size, size), (0, 0, 0, 0))
+        from PIL import ImageDraw
+        draw = ImageDraw.Draw(img)
+        draw.ellipse((4, 4, size - 4, size - 4), fill=(0x00, 0x78, 0xd7))
+        draw.rectangle((20, 14, 44, 20), fill="white")
+        draw.rectangle((16, 18, 48, 48), fill="white")
+        draw.rectangle((24, 26, 40, 38), fill=(0x00, 0x78, 0xd7))
+        return img
+
+    def _make_menu(self):
+        is_running = self.ui.server_running
+        status_text = "运行中" if is_running else "未启动"
+
+        items = []
+        items.append(pystray.MenuItem(
+            lambda item: f"状态: {status_text}",
+            None, enabled=False,
+        ))
+        if is_running and self.ui.urls:
+            for url in self.ui.urls:
+                items.append(pystray.MenuItem(
+                    lambda item, u=url: f"  {u}",
+                    (lambda u: lambda icon, item: self.ui.root.after(
+                        0, lambda: self._tray_copy_url(u)))(url),
+                ))
+        items.append(pystray.Menu.SEPARATOR)
+        items.append(pystray.MenuItem("显示二维码", self._on_show_qr))
+        items.append(pystray.MenuItem("显示主窗口", self._on_show_window, default=True))
+        items.append(pystray.MenuItem(
+            lambda item: "停止服务" if is_running else "启动服务",
+            self._on_toggle_server,
+        ))
+        items.append(pystray.MenuItem("打开保存目录", self._on_open_dir))
+        items.append(pystray.MenuItem("设置保存目录", self._on_set_dir))
+        items.append(pystray.MenuItem("设置", self._on_settings))
+        items.append(pystray.Menu.SEPARATOR)
+        items.append(pystray.MenuItem("退出", self._on_quit))
+
+        return pystray.Menu(*items)
+
+    def _tray_copy_url(self, url):
+        try:
+            self.ui.copy_url(url)
+            self.notify(f"已复制: {url}", APP_NAME)
+        except Exception:
+            pass
+
+    def update_menu(self):
+        if not self.icon:
+            return
+        try:
+            self.icon.menu = self._make_menu()
+        except Exception as e:
+            logger.append(f"更新托盘菜单失败: {e}", "ERROR")
+
+    def update_tooltip(self):
+        if not self.icon:
+            return
+        try:
+            if self.ui.server_running and self.ui.url:
+                self.icon.title = f"{APP_NAME} - 运行中: {self.ui.url}"
+            else:
+                self.icon.title = f"{APP_NAME} - 未启动"
+        except Exception:
+            pass
+
+    def start(self):
+        if self._running:
+            return
+        try:
+            image = self._create_icon_image()
+            self.icon = pystray.Icon(APP_NAME, image, f"{APP_NAME} - 未启动", self._make_menu())
+            self._running = True
+            self._thread = threading.Thread(target=self.icon.run, daemon=True)
+            self._thread.start()
+            logger.append("系统托盘已启动", "INFO")
+        except Exception as e:
+            logger.append(f"启动托盘失败: {e}", "ERROR")
+            self._running = False
+            self.icon = None
+
+    def stop(self):
+        if self.icon:
+            try:
+                self.icon.stop()
+            except Exception:
+                pass
+        self._running = False
+        self.icon = None
+
+    def _on_show_window(self, icon=None, item=None):
+        self.ui.root.after(0, self._restore_window)
+
+    def _restore_window(self):
+        try:
+            self.ui.root.attributes('-alpha', 1.0)
+            self.ui.root.deiconify()
+            self.ui.root.lift()
+            self.ui.root.focus_force()
+            self.ui.root.attributes('-topmost', True)
+            self.ui.root.after(200, lambda: self.ui.root.attributes('-topmost', False))
+        except Exception:
+            pass
+
+    def _on_toggle_server(self, icon=None, item=None):
+        self.ui.root.after(0, self._do_toggle_server)
+
+    def _do_toggle_server(self):
+        if self.ui.server_running:
+            self.ui.stop_server()
+        else:
+            self.ui.start_server()
+        if self._qr_window and self._qr_window.winfo_exists():
+            self._refresh_qr_window()
+
+    def _on_open_dir(self, icon=None, item=None):
+        self.ui.root.after(0, self.ui.open_directory)
+
+    def _on_set_dir(self, icon=None, item=None):
+        self.ui.root.after(0, self.ui.browse_directory)
+
+    def _on_settings(self, icon=None, item=None):
+        self.ui.root.after(0, self._open_settings)
+
+    def _open_settings(self):
+        self._restore_window()
+        self.ui._show_page("settings")
+
+    def _on_show_qr(self, icon=None, item=None):
+        self.ui.root.after(0, self._show_or_refresh_qr)
+
+    def _show_or_refresh_qr(self):
+        if self._qr_window and self._qr_window.winfo_exists():
+            self._qr_window.lift()
+            self._qr_window.focus_force()
+            self._refresh_qr_window()
+        else:
+            self._show_qr_popup()
+
+    def _show_qr_popup(self):
+        win = ctk.CTkToplevel(self.ui.root)
+        self._qr_window = win
+        win.title(f"{APP_NAME}")
+        win.resizable(False, False)
+        win.attributes('-topmost', True)
+        win.transient(self.ui.root)
+
+        qr_size = 160
+        btn_size = 28
+        outer_pad = 4
+        gap = 2
+        url_h = 28
+        w = outer_pad * 2 + btn_size * 2 + qr_size + gap * 2 + 4
+        h = outer_pad * 2 + qr_size + url_h + 4
+        win.geometry(f"{w}x{h}")
+        win.minsize(w, h)
+
+        win.update_idletasks()
+        sw = win.winfo_screenwidth()
+        sh = win.winfo_screenheight()
+        x = sw - w - 16
+        y = sh - h - 60
+        if x < 0:
+            x = (sw - w) // 2
+        win.geometry(f"+{x}+{y}")
+
+        self._qr_prev_btn = ctk.CTkButton(
+            win, text="‹", width=btn_size, height=btn_size,
+            font=ctk.CTkFont(family="Segoe UI", size=20, weight="bold"),
+            fg_color="transparent", hover_color=("#e0e0e0", "#3a3a3a"),
+            text_color=self.ui.TEXT_PRIMARY, corner_radius=btn_size // 2,
+            command=lambda: self._qr_go(-1),
+        )
+        self._qr_prev_btn.grid(row=0, column=0, padx=(outer_pad, gap), pady=(outer_pad, 0), sticky="w")
+
+        qr_box = ctk.CTkFrame(win, width=qr_size, height=qr_size, corner_radius=6,
+                              fg_color=("#f5f5f5", "#2e2e2e"))
+        qr_box.grid(row=0, column=1, padx=gap, pady=(outer_pad, 0))
+        qr_box.grid_propagate(False)
+
+        self._qr_img_label = ctk.CTkLabel(qr_box, text="")
+        self._qr_img_label.pack(expand=True)
+
+        self._qr_next_btn = ctk.CTkButton(
+            win, text="›", width=btn_size, height=btn_size,
+            font=ctk.CTkFont(family="Segoe UI", size=20, weight="bold"),
+            fg_color="transparent", hover_color=("#e0e0e0", "#3a3a3a"),
+            text_color=self.ui.TEXT_PRIMARY, corner_radius=btn_size // 2,
+            command=lambda: self._qr_go(1),
+        )
+        self._qr_next_btn.grid(row=0, column=2, padx=(gap, outer_pad), pady=(outer_pad, 0), sticky="e")
+
+        self._qr_url_label = ctk.CTkLabel(
+            win, text="", anchor="center", justify="center",
+            font=ctk.CTkFont(family="Segoe UI", size=12, weight="bold"),
+            text_color=self.ui.ACCENT_COLOR, cursor="hand2", wraplength=qr_size,
+        )
+        self._qr_url_label.grid(row=1, column=0, columnspan=3, sticky="ew",
+                                padx=outer_pad, pady=(outer_pad, outer_pad))
+        self._qr_url_label.bind("<Button-1>", lambda e: self._qr_copy_url())
+
+        win.grid_columnconfigure(0, weight=0)
+        win.grid_columnconfigure(1, weight=0)
+        win.grid_columnconfigure(2, weight=0)
+
+        win.protocol("WM_DELETE_WINDOW", lambda: win.destroy())
+
+        self._qr_index = 0
+        self._refresh_qr_window()
+
+    def _qr_go(self, delta):
+        urls = self.ui.urls if self.ui.server_running else []
+        if not urls:
+            return
+        self._qr_index = (self._qr_index + delta) % len(urls)
+        self._refresh_qr_content()
+
+    def _qr_copy_url(self):
+        urls = self.ui.urls if self.ui.server_running else []
+        if urls and 0 <= self._qr_index < len(urls):
+            self.ui.copy_url(urls[self._qr_index])
+            orig = self._qr_url_label.cget("text_color")
+            self._qr_url_label.configure(text_color="#27ae60")
+            self._qr_window.after(1200, lambda: self._qr_url_label.configure(text_color=orig))
+
+    def _refresh_qr_window(self):
+        if not (self._qr_window and self._qr_window.winfo_exists()):
+            return
+        self._refresh_qr_content()
+
+    def _refresh_qr_content(self):
+        if not (self._qr_window and self._qr_window.winfo_exists()):
+            return
+
+        is_running = self.ui.server_running
+        urls = self.ui.urls if is_running else []
+        total = len(urls)
+
+        if is_running and total > 0:
+            if self._qr_index >= total:
+                self._qr_index = 0
+
+            url = urls[self._qr_index]
+
+            try:
+                qr_img = get_qr_image(url).resize((160, 160))
+                qr_ctk = ctk.CTkImage(light_image=qr_img, dark_image=qr_img, size=(160, 160))
+                self._qr_img_label.configure(image=qr_ctk, text="")
+                self._qr_img_label.image = qr_ctk
+            except Exception:
+                self._qr_img_label.configure(image=None, text="二维码\n生成失败",
+                                             text_color=self.ui.TEXT_SECONDARY)
+
+            self._qr_url_label.configure(text=url)
+            self._qr_prev_btn.configure(state="normal" if total > 1 else "disabled")
+            self._qr_next_btn.configure(state="normal" if total > 1 else "disabled")
+        else:
+            self._qr_img_label.configure(image=None, text="服务未启动",
+                                         text_color=self.ui.TEXT_SECONDARY,
+                                         font=ctk.CTkFont(family="Segoe UI", size=12))
+            self._qr_url_label.configure(text="")
+            self._qr_prev_btn.configure(state="disabled")
+            self._qr_next_btn.configure(state="disabled")
+
+    def _on_quit(self, icon=None, item=None):
+        self.ui.root.after(0, self.ui._force_quit_from_tray)
+
+    def notify(self, message, title=None):
+        if not self.icon or not self._running:
+            return
+        try:
+            self.icon.notify(message, title or APP_NAME)
+        except Exception:
+            pass
+
+    def show_notification(self):
+        if self.ui.server_running and self.ui.url:
+            self.notify("已最小化到托盘，服务继续运行", f"{APP_NAME} - 运行中")
+        else:
+            self.notify("已最小化到托盘", APP_NAME)
+
+# ============================================================
 # Tkinter UI
 # ============================================================
 
@@ -2224,14 +2634,14 @@ class ServerUI:
         self.root.minsize(680, 560)
 
         try:
-            root_dir = os.path.dirname(os.path.abspath(__file__))
-            icon_path = os.path.join(root_dir, 'app_icon.ico')
-            if os.path.exists(icon_path):
+            icon_path = _resolve_app_icon_path()
+            if icon_path:
                 self.root.iconbitmap(icon_path)
         except Exception:
             pass
 
         self.server_thread = None
+        self._server = None
         self.server_running = False
         self.url = ""
         self.urls: list[str] = []
@@ -2247,6 +2657,8 @@ class ServerUI:
         self.hotspot_manager = HotspotManager()
         self.hotspot_started_by_us = False
 
+        self._tray = TrayIcon(self)
+
         self._build_layout()
 
         self.create_service_page()
@@ -2257,12 +2669,18 @@ class ServerUI:
         self._show_page("service")
 
         self.center_window()
-        self.root.attributes('-alpha', 1.0)
 
+        self.root.protocol("WM_DELETE_WINDOW", self.on_close)
+        self.root.bind("<Unmap>", self._on_window_minimized)
+
+        self.root.after(100, self._maybe_start_tray)
         self.root.after(500, self._start_update_check)
         self.root.after(800, self._maybe_auto_start_server)
 
-        self.root.protocol("WM_DELETE_WINDOW", self.on_close)
+        if app_state.config.show_main_window_on_start:
+            self.root.attributes('-alpha', 1.0)
+        else:
+            self.root.after(150, self._start_hidden_to_tray)
 
     def _build_layout(self):
         self.root.configure(fg_color=self.BG_CONTENT)
@@ -2466,18 +2884,6 @@ class ServerUI:
         ctk.CTkButton(row1, text="浏览", command=self.browse_directory, width=60, height=26, corner_radius=4, font=ctk.CTkFont(family="Segoe UI", size=12), fg_color=("#f0f0f0", "#3a3a3a"), hover_color=self.BG_NAV_HOVER, text_color=self.TEXT_PRIMARY).pack(side=tk.RIGHT, padx=(4, 0))
         ctk.CTkButton(row1, text="打开", command=self.open_directory, width=60, height=26, corner_radius=4, font=ctk.CTkFont(family="Segoe UI", size=12), fg_color=self.ACCENT_COLOR, hover_color=self.ACCENT_HOVER).pack(side=tk.RIGHT)
 
-        row2 = ctk.CTkFrame(config_card, fg_color="transparent")
-        row2.pack(fill=tk.X, padx=14, pady=(4, 8))
-        ctk.CTkLabel(row2, text="固定端口", width=80, anchor="w", font=ctk.CTkFont(family="Segoe UI", size=13), text_color=self.TEXT_PRIMARY).pack(side=tk.LEFT)
-        self.port_enabled_var = tk.BooleanVar(value=app_state.config.fixed_port_enabled)
-        ctk.CTkCheckBox(row2, text="", variable=self.port_enabled_var, command=self._on_port_changed, width=24, checkbox_width=18, checkbox_height=18).pack(side=tk.LEFT)
-        self.port_entry = ctk.CTkEntry(row2, width=90, height=28, corner_radius=4, font=ctk.CTkFont(family="Segoe UI", size=13))
-        self.port_entry.pack(side=tk.LEFT, padx=8)
-        self.port_entry.insert(0, str(app_state.config.fixed_port))
-        self.port_entry.bind("<KeyRelease>", lambda e: self._on_port_changed())
-        self.port_entry.bind("<FocusOut>", lambda e: self._on_port_changed())
-        self._toggle_port_input()
-
         hotspot_card = self._make_card(page, "热点模式")
 
         self.hotspot_disabled_frame = ctk.CTkFrame(hotspot_card, fg_color="transparent")
@@ -2577,6 +2983,25 @@ class ServerUI:
         self._bind_tooltip(self.hotspot_ssid_entry, _cred_tip)
         self._bind_tooltip(self.hotspot_pwd_entry, _cred_tip)
 
+        _section("服务端口")
+        port_row = ctk.CTkFrame(settings_card, fg_color="transparent")
+        port_row.pack(fill=tk.X, padx=14, pady=(0, 4))
+        ctk.CTkLabel(port_row, text="固定端口", width=110, anchor="w",
+                     font=ctk.CTkFont(family="Segoe UI", size=13),
+                     text_color=self.TEXT_PRIMARY).pack(side=tk.LEFT)
+        self.port_enabled_var = tk.BooleanVar(value=app_state.config.fixed_port_enabled)
+        ctk.CTkCheckBox(port_row, text="", variable=self.port_enabled_var,
+                        command=self._on_port_changed, width=24,
+                        checkbox_width=18, checkbox_height=18).pack(side=tk.LEFT)
+        self.port_entry = ctk.CTkEntry(port_row, width=90, height=28, corner_radius=4,
+                                       font=ctk.CTkFont(family="Segoe UI", size=13))
+        self.port_entry.pack(side=tk.LEFT, padx=8)
+        self.port_entry.insert(0, str(app_state.config.fixed_port))
+        self.port_entry.bind("<KeyRelease>", lambda e: self._on_port_changed())
+        self.port_entry.bind("<FocusOut>", lambda e: self._on_port_changed())
+        self._toggle_port_input()
+        self._bind_tooltip(port_row, "启用后服务将使用固定端口，否则自动分配空闲端口")
+
         _section("传输限制")
         limit_row = ctk.CTkFrame(settings_card, fg_color="transparent")
         limit_row.pack(fill=tk.X, padx=14, pady=(0, 1))
@@ -2603,6 +3028,58 @@ class ServerUI:
             checkbox_height=18,
         )
         self.auto_start_check.pack(fill=tk.X, padx=14, pady=(0, 2))
+
+        if sys.platform == "win32":
+            self.auto_start_windows_var = tk.BooleanVar(value=is_auto_start_enabled())
+            self.auto_start_windows_check = ctk.CTkCheckBox(
+                settings_card,
+                text="开机自启动软件",
+                variable=self.auto_start_windows_var,
+                command=self._on_auto_start_windows_toggle,
+                font=ctk.CTkFont(family="Segoe UI", size=13),
+                checkbox_width=18,
+                checkbox_height=18,
+            )
+            self.auto_start_windows_check.pack(fill=tk.X, padx=14, pady=(1, 2))
+
+        self.show_main_window_var = tk.BooleanVar(value=app_state.config.show_main_window_on_start)
+        self.show_main_window_check = ctk.CTkCheckBox(
+            settings_card,
+            text="启动时显示主窗口",
+            variable=self.show_main_window_var,
+            command=self._on_show_main_window_toggle,
+            font=ctk.CTkFont(family="Segoe UI", size=13),
+            checkbox_width=18,
+            checkbox_height=18,
+        )
+        self.show_main_window_check.pack(fill=tk.X, padx=14, pady=(1, 2))
+        self._bind_tooltip(self.show_main_window_check, "关闭后软件启动时将直接隐藏到系统托盘，可通过托盘图标菜单恢复窗口")
+
+        _section("窗口行为")
+        close_row = ctk.CTkFrame(settings_card, fg_color="transparent")
+        close_row.pack(fill=tk.X, padx=14, pady=(0, 2))
+        ctk.CTkLabel(close_row, text="点击关闭按钮时", width=110, anchor="w",
+                     font=ctk.CTkFont(family="Segoe UI", size=13),
+                     text_color=self.TEXT_PRIMARY).pack(side=tk.LEFT)
+
+        self.close_action_var = tk.BooleanVar(value=app_state.config.minimize_to_tray_on_close)
+        close_radio_frame = ctk.CTkFrame(close_row, fg_color="transparent")
+        close_radio_frame.pack(side=tk.LEFT, padx=4)
+        ctk.CTkRadioButton(
+            close_radio_frame, text="最小化到托盘",
+            variable=self.close_action_var, value=True,
+                command=lambda: self._on_close_action_toggle(True),
+                font=ctk.CTkFont(family="Segoe UI", size=13),
+                radiobutton_width=18, radiobutton_height=18,
+            ).pack(side=tk.LEFT, padx=(0, 12))
+        ctk.CTkRadioButton(
+            close_radio_frame, text="直接退出程序",
+            variable=self.close_action_var, value=False,
+            command=lambda: self._on_close_action_toggle(False),
+            font=ctk.CTkFont(family="Segoe UI", size=13),
+            radiobutton_width=18, radiobutton_height=18,
+        ).pack(side=tk.LEFT)
+        self._bind_tooltip(close_row, "最小化到托盘后可通过托盘图标菜单恢复窗口或退出程序")
 
         _section("自动更新")
         self.auto_update_var = tk.BooleanVar(value=app_state.config.auto_update_enabled)
@@ -2903,6 +3380,7 @@ class ServerUI:
         
         logger.append(f"正在启动服务: {'  '.join(self.urls)}", "INFO")
         
+        self._server = None
         self.server_thread = threading.Thread(target=self._run_server, args=(port,), daemon=True)
         self.server_thread.start()
         
@@ -2912,16 +3390,22 @@ class ServerUI:
         self.server_running = True
         
         self._show_qr_codes(self.urls)
+
+        self._tray.update_menu()
+        self._tray.update_tooltip()
     
     def _run_server(self, port):
         try:
-            uvicorn.run(
+            config = uvicorn.Config(
                 app,
                 host="0.0.0.0",
                 port=port,
                 log_level="warning",
-                log_config=None
+                log_config=None,
             )
+            server = uvicorn.Server(config)
+            self._server = server
+            server.run()
         except Exception as e:
             logger.append(f"服务异常: {e}", "ERROR")
             self.root.after(0, self._on_server_error)
@@ -2933,6 +3417,8 @@ class ServerUI:
         self.status_text.configure(text="已停止", text_color="#e74c3c")
         self._show_url_placeholder()
         self._show_qr_placeholder()
+        self._tray.update_menu()
+        self._tray.update_tooltip()
     
     def stop_server(self):
         if not self.server_running:
@@ -2940,12 +3426,17 @@ class ServerUI:
         
         logger.append("正在停止服务...", "WARN")
         
-        import urllib.request
-        try:
-            urllib.request.urlopen(f"http://127.0.0.1:{self.current_port}/shutdown", timeout=1)
-        except Exception:
-            pass
+        if self._server is not None:
+            try:
+                self._server.should_exit = True
+            except Exception:
+                pass
         
+        if self.server_thread is not None:
+            self.server_thread.join(timeout=3)
+        
+        self._server = None
+        self.server_thread = None
         self.server_running = False
         self.start_button.configure(state="normal")
         self.stop_button.configure(state="disabled")
@@ -2956,6 +3447,9 @@ class ServerUI:
         self._cleanup_hotspot()
 
         logger.append("服务已停止", "INFO")
+
+        self._tray.update_menu()
+        self._tray.update_tooltip()
     
     def _show_url_placeholder(self):
         for w in self.url_list_box.winfo_children():
@@ -3010,7 +3504,71 @@ class ServerUI:
     
     def _on_auto_start_toggle(self):
         app_state.config.auto_start_server = self.auto_start_var.get()
-    
+
+    def _on_auto_start_windows_toggle(self):
+        enabled = self.auto_start_windows_var.get()
+        ok = set_auto_start(enabled)
+        if ok:
+            app_state.config.auto_start_windows = enabled
+            logger.append(f"开机自启动已{'开启' if enabled else '关闭'}", "INFO")
+        else:
+            self.auto_start_windows_var.set(not enabled)
+            messagebox.showerror("设置失败", "无法设置开机自启动，请检查系统权限")
+
+    def _on_show_main_window_toggle(self):
+        app_state.config.show_main_window_on_start = self.show_main_window_var.get()
+
+    def _on_close_action_toggle(self, value):
+        app_state.config.minimize_to_tray_on_close = value
+
+    def _maybe_start_tray(self):
+        self._tray.start()
+
+    def _start_hidden_to_tray(self):
+        """启动时将主窗口隐藏到系统托盘（仅在托盘可用时）"""
+        if self._tray._running:
+            self._hide_to_tray()
+        else:
+            self.root.attributes('-alpha', 1.0)
+
+    def _on_window_minimized(self, event):
+        if not (app_state.config.minimize_to_tray_on_close and self._tray._running):
+            return
+        try:
+            if self.root.state() == "iconic":
+                self.root.after(0, self._minimize_to_tray)
+        except Exception:
+            pass
+
+    def _minimize_to_tray(self):
+        try:
+            self.root.deiconify()
+            self.root.update_idletasks()
+            self.root.withdraw()
+            self._tray.update_menu()
+            self._tray.update_tooltip()
+            self._tray.show_notification()
+        except Exception:
+            pass
+
+    def _hide_to_tray(self):
+        try:
+            self.root.withdraw()
+            self._tray.update_menu()
+            self._tray.update_tooltip()
+        except Exception:
+            pass
+
+    def _force_quit_from_tray(self):
+        if self.server_running:
+            self.stop_server()
+        self._cleanup_hotspot()
+        self._tray.stop()
+        try:
+            self.root.destroy()
+        except Exception:
+            pass
+
     def _should_check_update(self):
         last_check = app_state.config.update_last_check
         if not last_check:
@@ -3430,13 +3988,19 @@ class ServerUI:
         return bat_path
     
     def on_close(self):
+        if app_state.config.minimize_to_tray_on_close and self._tray and self._tray._running:
+            self._hide_to_tray()
+            return
+
         if self.server_running:
             if messagebox.askokcancel("确认", "服务正在运行，确定要退出吗？"):
                 self.stop_server()
                 self._cleanup_hotspot()
+                self._tray.stop()
                 self.root.destroy()
         else:
             self._cleanup_hotspot()
+            self._tray.stop()
             self.root.destroy()
 
 
