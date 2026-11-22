@@ -41,29 +41,70 @@ import winreg
 MAX_FILE_SIZE_MB_DEFAULT = 500
 MAX_FILE_SIZE_MB_LIMIT = 10240
 APP_VERSION = "20261122"
-APP_NAME = "FileTransfer"
+APP_NAME = "传纸条"
+APP_SUBTITLE = "局域网快传"
+APP_FULL_NAME = f"{APP_NAME} · {APP_SUBTITLE}"
+APP_ID = "FileTransfer"
+APP_AUTHOR = "咸鱼网友"
 GITEE_OWNER = "xianyuwangyou"
 GITEE_REPO = "file-transfer"
 GITEE_RELEASE_API = f"https://gitee.com/api/v5/repos/{GITEE_OWNER}/{GITEE_REPO}/releases/latest"
 GITEE_COMMITS_API = f"https://gitee.com/api/v5/repos/{GITEE_OWNER}/{GITEE_REPO}/commits"
 GITEE_REPO_URL = f"https://gitee.com/{GITEE_OWNER}/{GITEE_REPO}"
+GITEE_AUTHOR_URL = f"https://gitee.com/{GITEE_OWNER}"
 
 
-def _extract_date_from_filename(filename):
-    match = re.search(r'(\d{8})', os.path.basename(filename))
-    if not match:
+_VERSION_DATE_RE = re.compile(r'(\d{8})(?:[-._]([0-9]+))?')
+_VERSION_SEMVER_RE = re.compile(r'v?(\d+(?:\.\d+){1,3})', re.IGNORECASE)
+
+
+def _parse_version(text):
+    """解析版本号，返回 (kind, parts)。日期版本 kind=0，语义化版本 kind=1，无法识别返回 None。
+    日期版本支持 20261122 及同日修订 20261122-1 形式；语义化版本支持 v1.2.3 形式。"""
+    if not text:
         return None
-    try:
-        return datetime.strptime(match.group(1), "%Y%m%d").date()
-    except ValueError:
-        return None
+    name = os.path.basename(str(text))
+    for match in _VERSION_DATE_RE.finditer(name):
+        try:
+            d = datetime.strptime(match.group(1), "%Y%m%d").date()
+        except ValueError:
+            continue
+        rev = int(match.group(2)) if match.group(2) else 0
+        return (0, (d.year, d.month, d.day, rev))
+    match = _VERSION_SEMVER_RE.search(name)
+    if match:
+        return (1, tuple(int(p) for p in match.group(1).split(".")))
+    return None
 
 
-def _get_current_version_date():
-    try:
-        return datetime.strptime(APP_VERSION, "%Y%m%d").date()
-    except ValueError:
-        return datetime.now().date()
+def _is_version_newer(remote, local):
+    """判断远程版本是否比本地新。跨方案比较时语义化版本优先于日期版本。"""
+    if remote is None:
+        return False
+    if local is None:
+        return True
+    if remote[0] != local[0]:
+        return remote[0] > local[0]
+    return remote[1] > local[1]
+
+
+def _format_version(ver):
+    """把解析后的版本格式化为可读文本。"""
+    if not ver:
+        return "未知"
+    if ver[0] == 0:
+        year, month, day, rev = ver[1]
+        base = f"{year}-{month:02d}-{day:02d}"
+        return f"{base}.{rev}" if rev else base
+    return ".".join(str(p) for p in ver[1])
+
+
+def _get_current_version():
+    ver = _parse_version(APP_VERSION)
+    if ver is not None:
+        return ver
+    today = datetime.now().date()
+    return (0, (today.year, today.month, today.day, 0))
 
 
 # ============================================================
@@ -158,7 +199,7 @@ class Logger:
     def export(self, filepath):
         from datetime import datetime
         with open(filepath, "w", encoding="utf-8") as f:
-            f.write(f"# 文件传输工具 - 日志导出\n")
+            f.write(f"# {APP_FULL_NAME} - 日志导出\n")
             f.write(f"# 导出时间: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}\n")
             f.write(f"# 共 {len(self.log_lines)} 条记录\n\n")
             for timestamp, level, message in self.log_lines:
@@ -202,7 +243,7 @@ class ConfigManager:
     
     def _default_config(self) -> dict:
         return {
-            "save_directory": str(Path.home() / "Downloads" / "FileTransfer"),
+            "save_directory": str(Path.home() / "Downloads" / APP_NAME),
             "fixed_port_enabled": False,
             "fixed_port": 8000,
             "auto_update_enabled": True,
@@ -232,7 +273,7 @@ class ConfigManager:
     
     @property
     def save_directory(self) -> str:
-        return self.config.get("save_directory", str(Path.home() / "Downloads" / "FileTransfer"))
+        return self.config.get("save_directory", str(Path.home() / "Downloads" / APP_NAME))
     
     @save_directory.setter
     def save_directory(self, value: str):
@@ -334,7 +375,7 @@ class ConfigManager:
         v = self.config.get("hotspot_ssid", "") or ""
         if not v:
             suffix = "".join(random.choices(string.ascii_uppercase + string.digits, k=4))
-            v = f"FileTransfer-{suffix}"
+            v = f"{APP_NAME}-{suffix}"
             self.config["hotspot_ssid"] = v
             self.save()
         return v
@@ -460,12 +501,12 @@ class AppState:
             logger.append(f"工作目录已就绪: {save_dir}", "INFO")
         except PermissionError:
             logger.append(f"工作目录 {save_dir} 没有写入权限，使用默认目录", "WARN")
-            fallback_dir = str(Path.home() / "Downloads" / "FileTransfer")
+            fallback_dir = str(Path.home() / "Downloads" / APP_NAME)
             self.config.save_directory = fallback_dir
             os.makedirs(fallback_dir, exist_ok=True)
         except Exception as e:
             logger.append(f"创建工作目录失败: {e}，使用默认目录", "ERROR")
-            fallback_dir = str(Path.home() / "FileTransfer")
+            fallback_dir = str(Path.home() / APP_NAME)
             self.config.save_directory = fallback_dir
             os.makedirs(fallback_dir, exist_ok=True)
     
@@ -618,16 +659,16 @@ def _make_upload_middleware(app):
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     """应用生命周期管理"""
-    logger.append("文件传输服务启动", "SUCCESS")
+    logger.append(f"{APP_SUBTITLE}服务启动", "SUCCESS")
     logger.append(f"工作目录: {app_state.save_directory}", "INFO")
     
     yield
     
-    logger.append("文件传输服务关闭", "INFO")
+    logger.append(f"{APP_SUBTITLE}服务关闭", "INFO")
 
 app = FastAPI(
-    title="局域网文件传输",
-    description="简单的局域网文件传输工具",
+    title=APP_FULL_NAME,
+    description="扫码即传的局域网文件传输工具，手机与电脑之间快速互传",
     version="2.0.0",
     lifespan=lifespan
 )
@@ -642,7 +683,7 @@ MAIN_HTML = r"""
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>文件传输</title>
+    <title>传纸条 · 局域网快传</title>
     <style>
         :root {
             --accent: #0078d7;
@@ -1350,8 +1391,8 @@ MAIN_HTML = r"""
         <div class="header">
             <div class="header-icon">📁</div>
             <div class="header-text">
-                <h1>FileTransfer</h1>
-                <p>局域网设备间文件传输工具</p>
+                <h1>传纸条</h1>
+                <p>局域网快传 · 同网设备间快速互传</p>
             </div>
         </div>
         
@@ -2699,7 +2740,7 @@ class HotspotManager:
     def _ensure_script(self) -> str:
         if self._script_path and os.path.exists(self._script_path):
             return self._script_path
-        path = os.path.join(tempfile.gettempdir(), f"{APP_NAME}_hotspot.ps1")
+        path = os.path.join(tempfile.gettempdir(), f"{APP_ID}_hotspot.ps1")
         # 以带 BOM 的 UTF-8 写入，避免 PowerShell 5.1 在中文系统上按 GBK 解码导致乱码
         with open(path, "w", encoding="utf-8-sig") as f:
             f.write(HOTSPOT_PS_SCRIPT)
@@ -2794,7 +2835,7 @@ class HotspotManager:
 # ============================================================
 
 _RUN_KEY_PATH = r"Software\Microsoft\Windows\CurrentVersion\Run"
-_REG_VALUE_NAME = APP_NAME
+_REG_VALUE_NAME = APP_ID
 
 def _get_startup_command() -> str:
     """获取开机自启时运行的命令行"""
@@ -3037,7 +3078,7 @@ class TrayIcon:
     def _show_qr_popup(self):
         win = ctk.CTkToplevel(self.ui.root)
         self._qr_window = win
-        win.title(f"{APP_NAME}")
+        win.title(f"{APP_FULL_NAME}")
         win.resizable(False, False)
         win.attributes('-topmost', True)
         win.transient(self.ui.root)
@@ -3199,7 +3240,7 @@ class ServerUI:
 
         self.root = ctk.CTk()
         self.root.attributes('-alpha', 0.0)
-        self.root.title(f"{APP_NAME} v{APP_VERSION}")
+        self.root.title(f"{APP_FULL_NAME} v{APP_VERSION}")
         self.root.geometry("760x680")
         self.root.minsize(680, 560)
 
@@ -3218,7 +3259,7 @@ class ServerUI:
         self.current_port = 0
         self.update_available = False
         self.latest_release_data = None
-        self.current_version_date = _get_current_version_date()
+        self.current_version = _get_current_version()
 
         self._nav_buttons = {}
         self._pages = {}
@@ -3276,9 +3317,15 @@ class ServerUI:
         brand.pack(fill=tk.X, pady=(10, 4))
         ctk.CTkLabel(
             brand,
-            text="FileTransfer",
+            text=APP_NAME,
             font=ctk.CTkFont(family="Segoe UI", size=15, weight="bold"),
             text_color=self.TEXT_PRIMARY,
+        ).pack(anchor="w", padx=18)
+        ctk.CTkLabel(
+            brand,
+            text=APP_SUBTITLE,
+            font=ctk.CTkFont(family="Segoe UI", size=11),
+            text_color=self.TEXT_SECONDARY,
         ).pack(anchor="w", padx=18)
 
         self.nav_container = ctk.CTkFrame(self.sidebar, fg_color="transparent")
@@ -3725,8 +3772,30 @@ class ServerUI:
         # ---------- 卡片4：关于与更新 ----------
         about_card = self._make_card(page, "关于与更新")
 
+        name_row = ctk.CTkFrame(about_card, fg_color="transparent")
+        name_row.pack(fill=tk.X, padx=14, pady=(5, 2))
+        ctk.CTkLabel(
+            name_row, text=APP_FULL_NAME, anchor="w",
+            font=ctk.CTkFont(family="Segoe UI", size=14, weight="bold"),
+            text_color=self.TEXT_PRIMARY,
+        ).pack(side=tk.LEFT)
+
+        author_row = ctk.CTkFrame(about_card, fg_color="transparent")
+        author_row.pack(fill=tk.X, padx=14, pady=(0, 4))
+        ctk.CTkLabel(
+            author_row, text=f"作者：{APP_AUTHOR}", anchor="w",
+            font=ctk.CTkFont(family="Segoe UI", size=12),
+            text_color=self.TEXT_SECONDARY,
+        ).pack(side=tk.LEFT)
+        author_link = ctk.CTkLabel(
+            author_row, text=GITEE_OWNER, text_color=self.ACCENT_COLOR,
+            cursor="hand2", font=ctk.CTkFont(family="Segoe UI", size=12, underline=True))
+        author_link.pack(side=tk.LEFT, padx=(6, 0))
+        author_link.bind("<Button-1>", lambda e: webbrowser.open(GITEE_AUTHOR_URL))
+        self._bind_tooltip(author_link, "打开作者主页")
+
         ver_row = ctk.CTkFrame(about_card, fg_color="transparent")
-        ver_row.pack(fill=tk.X, padx=14, pady=(5, 2))
+        ver_row.pack(fill=tk.X, padx=14, pady=(0, 2))
         ctk.CTkLabel(ver_row, text=f"版本 {APP_VERSION}", anchor="w",
                      font=ctk.CTkFont(family="Segoe UI", size=13, weight="bold"),
                      text_color=self.TEXT_PRIMARY).pack(side=tk.LEFT)
@@ -4641,15 +4710,28 @@ class ServerUI:
     
     def _find_update_asset(self, data):
         assets = data.get("assets", [])
-        for asset in assets:
-            asset_name = asset.get("name", "").lower()
-            if asset_name.endswith(".exe"):
-                return asset, "exe"
+        exe_assets = [a for a in assets if a.get("name", "").lower().endswith(".exe")]
+        if exe_assets:
+            best = max(exe_assets, key=lambda a: _parse_version(a.get("name", "")) or (-1, ()))
+            return best, "exe"
         for asset in assets:
             asset_name = asset.get("name", "").lower()
             if asset_name.endswith(".zip") and "source" not in asset_name:
                 return asset, "zip"
         return None, None
+
+    def _extract_release_version(self, data, asset):
+        """按优先级从资源文件名、tag、发布标题中提取版本号。"""
+        candidates = []
+        if asset:
+            candidates.append(asset.get("name", ""))
+        candidates.append(data.get("tag_name", ""))
+        candidates.append(data.get("name", ""))
+        for text in candidates:
+            ver = _parse_version(text)
+            if ver is not None:
+                return ver
+        return None
 
     def _extract_exe_from_zip(self, zip_path, dest_dir):
         try:
@@ -4683,22 +4765,22 @@ class ServerUI:
                     self.root.after(0, lambda: messagebox.showinfo("检查更新", "未找到发布的可执行文件"))
                 return
             
-            remote_date = _extract_date_from_filename(exe_asset.get("name", ""))
-            local_date = self.current_version_date
+            remote_version = self._extract_release_version(data, exe_asset)
+            local_version = self.current_version
             
-            if remote_date is not None and remote_date > local_date:
+            if _is_version_newer(remote_version, local_version):
                 self.update_available = True
                 self.latest_release_data = data
                 commit_messages = self._fetch_latest_commit_messages(3)
-                remote_date_str = remote_date.strftime("%Y%m%d")
-                local_date_str = local_date.strftime("%Y%m%d")
-                self.root.after(0, lambda: self._prompt_update(data, exe_asset, asset_type, local_date_str, remote_date_str, commit_messages))
+                local_ver_str = _format_version(local_version)
+                remote_ver_str = _format_version(remote_version)
+                self.root.after(0, lambda: self._prompt_update(data, exe_asset, asset_type, local_ver_str, remote_ver_str, commit_messages))
             elif manual:
-                local_date_str = local_date.strftime("%Y%m%d")
-                remote_date_str = remote_date.strftime("%Y%m%d") if remote_date else "未知"
+                local_ver_str = _format_version(local_version)
+                remote_ver_str = _format_version(remote_version)
                 self.root.after(0, lambda: messagebox.showinfo(
                     "检查更新",
-                    f"当前已是最新版本！\n\n当前版本: {local_date_str}\n最新版本: {remote_date_str}"
+                    f"当前已是最新版本！\n\n当前版本: {local_ver_str}\n最新版本: {remote_ver_str}"
                 ))
         except requests.exceptions.ConnectionError:
             self.root.after(0, lambda: messagebox.showwarning("检查更新", "无法连接到服务器，请检查网络连接"))
@@ -4707,13 +4789,13 @@ class ServerUI:
         except Exception as e:
             self.root.after(0, lambda: messagebox.showerror("检查更新失败", f"检查更新时出错:\n{e}"))
     
-    def _prompt_update(self, data, exe_asset, asset_type, local_date_str, remote_date_str, commit_messages=""):
+    def _prompt_update(self, data, exe_asset, asset_type, local_ver_str, remote_ver_str, commit_messages=""):
         body = commit_messages.strip() or data.get("body", "").strip()
         created_at = data.get("created_at", "")[:10]
         exe_filename = exe_asset.get("name", "")
         message = "发现新版本！\n\n"
-        message += f"当前版本: {local_date_str}\n"
-        message += f"最新版本: {remote_date_str}\n"
+        message += f"当前版本: {local_ver_str}\n"
+        message += f"最新版本: {remote_ver_str}\n"
         message += "\n"
         if body:
             clean_body = body.replace("\r\n", "\n").replace("\r", "\n")
@@ -4730,12 +4812,12 @@ class ServerUI:
     def _do_update(self, exe_asset, asset_type="exe"):
         try:
             download_url = exe_asset.get("browser_download_url", "")
-            file_name = exe_asset.get("name", f"{APP_NAME}.exe")
+            file_name = exe_asset.get("name", f"{APP_ID}.exe")
             if not download_url:
                 messagebox.showerror("下载失败", "获取下载链接失败")
                 return
-            remote_date = _extract_date_from_filename(file_name)
-            remote_label = remote_date.strftime("%Y-%m-%d") if remote_date else file_name
+            remote_version = _parse_version(file_name)
+            remote_label = _format_version(remote_version) if remote_version else file_name
             self._download_and_replace(download_url, file_name, remote_label, asset_type)
         except Exception as e:
             messagebox.showerror("更新失败", f"更新过程中出错:\n{e}")
@@ -4803,7 +4885,7 @@ class ServerUI:
                 else:
                     msg = "下载完成！(脚本模式)\n\n"
                     msg += f"新文件已下载到:\n{final_exe_path}\n\n"
-                    msg += f"请手动替换 {APP_NAME}.exe"
+                    msg += f"请手动替换 {APP_ID}.exe"
                     self.root.after(0, lambda: messagebox.showinfo("下载完成", msg))
             except requests.exceptions.ConnectionError:
                 self.root.after(0, lambda: messagebox.showerror("下载失败", "无法连接到服务器，请检查网络连接"))
@@ -4964,11 +5046,11 @@ class ServerUI:
         dir_path = os.path.dirname(os.path.abspath(current_exe))
         old_name = os.path.basename(current_exe)
         temp_old_name = "__update_old__" + old_name
-        bat_path = os.path.join(dir_path, f"__update_script__{APP_NAME}.bat")
+        bat_path = os.path.join(dir_path, f"__update_script__{APP_ID}.bat")
         script_lines = [
             '@echo off',
             'chcp 65001 >nul',
-            'echo 正在更新 ' + self._bat_escape(APP_NAME) + ' ...',
+            'echo 正在更新 ' + self._bat_escape(APP_FULL_NAME) + ' ...',
             'echo.',
             '',
             'set "PID=' + str(current_pid) + '"',
@@ -5026,7 +5108,7 @@ app = _make_upload_middleware(app)
 
 def main():
     """主函数"""
-    parser = argparse.ArgumentParser(description='局域网文件传输工具')
+    parser = argparse.ArgumentParser(description='传纸条 · 局域网快传')
     parser.add_argument('--dir', type=str, help='文件工作目录')
     parser.add_argument('--port', type=int, help='服务端口')
     args = parser.parse_args()
