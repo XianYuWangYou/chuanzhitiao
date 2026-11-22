@@ -4,7 +4,6 @@ import re
 import random
 import string
 import shutil
-import signal
 import socket
 import tempfile
 import zipfile
@@ -30,10 +29,11 @@ import customtkinter as ctk
 import requests
 import uvicorn
 from fastapi import FastAPI, UploadFile, File, HTTPException, Request, BackgroundTasks
+from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import HTMLResponse, FileResponse, Response
 import aiofiles
 import qrcode
-from PIL import Image
+from PIL import Image, ImageOps
 
 import pystray
 import winreg
@@ -44,7 +44,8 @@ APP_VERSION = "20261122"
 APP_NAME = "传纸条"
 APP_SUBTITLE = "局域网快传"
 APP_FULL_NAME = f"{APP_NAME} · {APP_SUBTITLE}"
-APP_ID = "FileTransfer"
+APP_ID = "ChuanZhiTiao"
+APP_ID_LEGACY = ("FileTransfer",)
 APP_AUTHOR = "咸鱼网友"
 GITEE_OWNER = "xianyuwangyou"
 GITEE_REPO = "file-transfer"
@@ -162,6 +163,9 @@ class Logger:
         self.log_text.insert("end", f"[{timestamp}] ", "TIME")
         self.log_text.insert("end", f"[{level}] ", level)
         self.log_text.insert("end", f"{message}\n", level)
+        total_lines = int(self.log_text.index("end-1c").split(".")[0])
+        if total_lines > self.MAX_LOG_LINES * 2:
+            self.log_text.delete("1.0", f"{total_lines - self.MAX_LOG_LINES}.0")
         if not self._paused:
             self.log_text.see("end")
         self.log_text.configure(state="disabled")
@@ -472,6 +476,8 @@ class AppState:
     
     def __init__(self):
         self.config = ConfigManager()
+        self.server = None
+        self.on_shutdown_request = None
         self._ensure_save_directory()
     
     @property
@@ -509,15 +515,6 @@ class AppState:
             fallback_dir = str(Path.home() / APP_NAME)
             self.config.save_directory = fallback_dir
             os.makedirs(fallback_dir, exist_ok=True)
-    
-    def clear_files(self):
-        """清空工作目录中的所有文件"""
-        save_dir = self.save_directory
-        if os.path.exists(save_dir):
-            for f in os.listdir(save_dir):
-                filepath = os.path.join(save_dir, f)
-                if os.path.isfile(filepath) and not f.startswith('.'):
-                    os.remove(filepath)
 
 # ============================================================
 # FastAPI 应用
@@ -563,11 +560,32 @@ def _make_upload_middleware(app):
         qs = scope.get("query_string", b"").decode("utf-8")
         params = dict(urllib.parse.parse_qsl(qs))
         filename_raw = params.get("filename", "")
-        total_size = int(params.get("size", "0"))
+        try:
+            total_size = int(params.get("size", "0") or 0)
+        except (TypeError, ValueError):
+            total_size = 0
         
         if not filename_raw:
             await _json_response(send, 400, {"detail": "缺少 filename 参数"})
             return
+        
+        try:
+            declared_length = int(headers.get("content-length", "0") or 0)
+        except ValueError:
+            declared_length = 0
+        
+        if declared_length > max_size:
+            logger.append(f"文件过大已拒绝 ({filename_raw})", "ERROR")
+            await _json_response(send, 413, {"detail": f"文件大小超过限制 ({app_state.config.max_file_size_mb}MB)"})
+            return
+        
+        try:
+            free_bytes = shutil.disk_usage(save_dir).free
+            if free_bytes - declared_length < 100 * 1024 * 1024:
+                await _json_response(send, 507, {"detail": f"磁盘空间不足（剩余 {free_bytes // 1024 // 1024}MB）"})
+                return
+        except Exception:
+            pass
         
         filename = _sanitize_filename(filename_raw)
         filepath = os.path.realpath(os.path.join(save_dir, filename))
@@ -591,17 +609,26 @@ def _make_upload_middleware(app):
         received = 0
         last_log_mb = [0]
         first_chunk = True
+        aborted = False
+        oversized = False
         
         try:
             async with aiofiles.open(filepath, "wb") as out_f:
                 while True:
                     message = await receive()
-                    if message.get("type") != "http.request":
-                        continue
+                    msg_type = message.get("type")
+                    if msg_type == "http.disconnect":
+                        aborted = True
+                        break
+                    if msg_type != "http.request":
+                        break
                     
                     body = message.get("body", b"")
                     if body:
                         received += len(body)
+                        if received > max_size:
+                            oversized = True
+                            break
                         await out_f.write(body)
                         
                         if first_chunk:
@@ -620,7 +647,13 @@ def _make_upload_middleware(app):
                     if not message.get("more_body", False):
                         break
             
-            if received > max_size:
+            if aborted:
+                if os.path.exists(filepath):
+                    os.remove(filepath)
+                logger.append(f"上传中断，已清理: {filename}", "WARN")
+                return
+            
+            if oversized:
                 if os.path.exists(filepath):
                     os.remove(filepath)
                 logger.append(f"文件过大已拒绝 ({filename})", "ERROR")
@@ -668,8 +701,8 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(
     title=APP_FULL_NAME,
-    description="扫码即传的局域网文件传输工具，手机与电脑之间快速互传",
-    version="2.0.0",
+    description="扫码即传的局域网快传工具，手机与电脑之间快速互传",
+    version=APP_VERSION,
     lifespan=lifespan
 )
 
@@ -1532,7 +1565,7 @@ MAIN_HTML = r"""
                     
                     xhr.addEventListener('load', () => {
                         if (xhr.status === 200) {
-                            status.innerHTML = `<div class="alert alert-success">已上传 ${file.name}（${i + 1}/${files.length}）</div>`;
+                            status.innerHTML = `<div class="alert alert-success">已上传 ${escapeHtml(file.name)}（${i + 1}/${files.length}）</div>`;
                             if (i === files.length - 1) {
                                 setTimeout(() => {
                                     progressBar.style.display = 'none';
@@ -1543,16 +1576,16 @@ MAIN_HTML = r"""
                         } else {
                             try {
                                 const data = JSON.parse(xhr.responseText);
-                                status.innerHTML = `<div class="alert alert-warning">${file.name}: ${data.detail || '传输失败'}</div>`;
+                                status.innerHTML = `<div class="alert alert-warning">${escapeHtml(file.name)}: ${escapeHtml(data.detail || '传输失败')}</div>`;
                             } catch {
-                                status.innerHTML = `<div class="alert alert-warning">${file.name}: 传输失败</div>`;
+                                status.innerHTML = `<div class="alert alert-warning">${escapeHtml(file.name)}: 传输失败</div>`;
                             }
                         }
                         resolve();
                     });
                     
                     xhr.addEventListener('error', () => {
-                        status.innerHTML = `<div class="alert alert-warning">${file.name}: 网络错误</div>`;
+                        status.innerHTML = `<div class="alert alert-warning">${escapeHtml(file.name)}: 网络错误</div>`;
                         resolve();
                     });
                     
@@ -1579,43 +1612,49 @@ MAIN_HTML = r"""
             renderFileList();
         }
 
+        const EXT = {
+            image: ['jpg', 'jpeg', 'png', 'gif', 'bmp', 'webp', 'svg', 'ico', 'avif'],
+            imageWide: ['jpg', 'jpeg', 'png', 'gif', 'bmp', 'webp', 'svg', 'ico', 'avif', 'heic', 'heif', 'raw', 'psd', 'ai', 'eps'],
+            pdf: ['pdf'],
+            html: ['html', 'htm'],
+            text: ['txt', 'md', 'markdown', 'json', 'csv', 'tsv', 'log', 'xml', 'css', 'scss', 'sass', 'less', 'js', 'jsx', 'ts', 'tsx', 'mjs', 'cjs', 'py', 'pyi', 'java', 'kt', 'kts', 'go', 'rs', 'rb', 'php', 'swift', 'lua', 'pl', 'r', 'scala', 'dart', 'ex', 'exs', 'cs', 'fs', 'vb', 'c', 'cpp', 'h', 'hpp', 'hh', 'sh', 'bash', 'zsh', 'fish', 'bat', 'cmd', 'ps1', 'psm1', 'ini', 'conf', 'config', 'cfg', 'yml', 'yaml', 'toml', 'sql', 'rtf', 'rst', 'adoc', 'asciidoc', 'tex', 'latex', 'diff', 'patch', 'http', 'properties', 'env', 'editorconfig', 'gitignore', 'gitattributes', 'dockerignore', 'makefile', 'cmake', 'gradle', 'npmrc', 'yarnrc'],
+            audio: ['mp3', 'wav', 'ogg', 'm4a', 'aac', 'flac', 'opus', 'weba'],
+            audioWide: ['mp3', 'wav', 'ogg', 'm4a', 'aac', 'flac', 'opus', 'weba', 'aiff', 'alac', 'wma'],
+            video: ['mp4', 'webm', 'mov', 'm4v', 'ogv'],
+            videoWide: ['mp4', 'webm', 'mov', 'm4v', 'ogv', 'ogg', 'avi', 'mkv', 'flv', 'wmv', '3gp'],
+            font: ['woff', 'woff2', 'ttf', 'otf'],
+            fontWide: ['woff', 'woff2', 'ttf', 'otf', 'eot'],
+            archive: ['zip', 'rar', '7z', 'tar', 'gz', 'bz2', 'xz', 'tgz', 'tbz2', 'lz', 'lzma', 'zst', 'iso'],
+            doc: ['doc', 'docx', 'xls', 'xlsx', 'ppt', 'pptx', 'vsd', 'vsdx', 'odt', 'ods', 'odp', 'odg'],
+            ebook: ['epub', 'mobi', 'azw3', 'fb2'],
+            data: ['json', 'xml', 'yaml', 'yml', 'toml', 'ini', 'csv', 'tsv', 'sql', 'db', 'sqlite', 'sqlite3', 'parquet', 'avro'],
+            design: ['psd', 'ai', 'sketch', 'fig', 'xd', 'cdr', 'eps'],
+            web: ['html', 'htm', 'css', 'scss', 'sass', 'less', 'js', 'jsx', 'ts', 'tsx', 'vue', 'svelte'],
+            exe: ['exe', 'msi', 'dmg', 'pkg', 'deb', 'rpm', 'appimage', 'apk', 'ipa', 'bin', 'dll', 'so', 'dylib']
+        };
+
         function getFileIcon(name) {
             const ext = name.split('.').pop().toLowerCase();
-            const imageExts = ['jpg', 'jpeg', 'png', 'gif', 'bmp', 'webp', 'svg', 'ico', 'avif', 'heic', 'heif', 'raw', 'psd', 'ai', 'eps'];
-            const pdfExts = ['pdf'];
-            const htmlExts = ['html', 'htm'];
-            const textExts = ['txt', 'md', 'markdown', 'json', 'csv', 'tsv', 'log', 'xml', 'css', 'scss', 'sass', 'less', 'js', 'jsx', 'ts', 'tsx', 'mjs', 'cjs', 'py', 'pyi', 'java', 'kt', 'kts', 'go', 'rs', 'rb', 'php', 'swift', 'lua', 'pl', 'r', 'scala', 'dart', 'ex', 'exs', 'cs', 'fs', 'vb', 'c', 'cpp', 'h', 'hpp', 'hh', 'sh', 'bash', 'zsh', 'fish', 'bat', 'cmd', 'ps1', 'psm1', 'ini', 'conf', 'config', 'cfg', 'yml', 'yaml', 'toml', 'sql', 'rtf', 'rst', 'adoc', 'asciidoc', 'tex', 'latex', 'diff', 'patch', 'http', 'properties', 'env', 'editorconfig', 'gitignore', 'gitattributes', 'dockerignore', 'makefile', 'cmake', 'gradle', 'npmrc', 'yarnrc'];
-            const audioExts = ['mp3', 'wav', 'ogg', 'm4a', 'aac', 'flac', 'opus', 'weba', 'aiff', 'alac', 'wma'];
-            const videoExts = ['mp4', 'webm', 'mov', 'm4v', 'ogv', 'avi', 'mkv', 'flv', 'wmv', '3gp'];
-            const fontExts = ['woff', 'woff2', 'ttf', 'otf', 'eot'];
-            const archiveExts = ['zip', 'rar', '7z', 'tar', 'gz', 'bz2', 'xz', 'tgz', 'tbz2', 'lz', 'lzma', 'zst', 'iso'];
-            const docExts = ['doc', 'docx', 'xls', 'xlsx', 'ppt', 'pptx', 'vsd', 'vsdx', 'odt', 'ods', 'odp', 'odg'];
-            const ebookExts = ['epub', 'mobi', 'azw3', 'fb2'];
-            const codeExts = ['py', 'java', 'go', 'rs', 'rb', 'php', 'ts', 'tsx', 'js', 'jsx', 'cs', 'cpp', 'c', 'h', 'hpp', 'kt', 'kts', 'swift', 'lua', 'dart', 'scala', 'r', 'pl', 'ex', 'exs', 'sh', 'bash', 'zsh', 'bat', 'ps1'];
-            const dataExts = ['json', 'xml', 'yaml', 'yml', 'toml', 'ini', 'csv', 'tsv', 'sql', 'db', 'sqlite', 'sqlite3', 'parquet', 'avro'];
-            const designExts = ['psd', 'ai', 'sketch', 'fig', 'xd', 'cdr', 'eps'];
-            const webExts = ['html', 'htm', 'css', 'scss', 'sass', 'less', 'js', 'jsx', 'ts', 'tsx', 'vue', 'svelte'];
-            const exeExts = ['exe', 'msi', 'dmg', 'pkg', 'deb', 'rpm', 'appimage', 'apk', 'ipa', 'bin', 'dll', 'so', 'dylib'];
 
-            if (imageExts.includes(ext)) return '🖼️';
-            if (pdfExts.includes(ext)) return '📕';
-            if (ebookExts.includes(ext)) return '📖';
-            if (docExts.includes(ext)) return '📄';
-            if (designExts.includes(ext)) return '🎨';
-            if (htmlExts.includes(ext) || webExts.includes(ext)) return '🌐';
-            if (textExts.includes(ext) || codeExts.includes(ext)) return '💻';
-            if (dataExts.includes(ext)) return '📊';
-            if (audioExts.includes(ext)) return '🎵';
-            if (videoExts.includes(ext)) return '🎬';
-            if (fontExts.includes(ext)) return '🔤';
-            if (archiveExts.includes(ext)) return '🗜️';
-            if (exeExts.includes(ext)) return '⚙️';
+            if (EXT.imageWide.includes(ext)) return '🖼️';
+            if (EXT.pdf.includes(ext)) return '📕';
+            if (EXT.ebook.includes(ext)) return '📖';
+            if (EXT.doc.includes(ext)) return '📄';
+            if (EXT.design.includes(ext)) return '🎨';
+            if (EXT.html.includes(ext) || EXT.web.includes(ext)) return '🌐';
+            if (EXT.text.includes(ext)) return '💻';
+            if (EXT.data.includes(ext)) return '📊';
+            if (EXT.audioWide.includes(ext)) return '🎵';
+            if (EXT.videoWide.includes(ext)) return '🎬';
+            if (EXT.fontWide.includes(ext)) return '🔤';
+            if (EXT.archive.includes(ext)) return '🗜️';
+            if (EXT.exe.includes(ext)) return '⚙️';
             return '📎';
         }
 
         function isImageFile(name) {
             const ext = name.split('.').pop().toLowerCase();
-            return ['jpg', 'jpeg', 'png', 'gif', 'bmp', 'webp', 'svg', 'ico', 'avif'].includes(ext);
+            return EXT.image.includes(ext);
         }
 
         function formatDate(timestamp) {
@@ -1658,7 +1697,7 @@ MAIN_HTML = r"""
 
         function isVideoFile(name) {
             const ext = name.split('.').pop().toLowerCase();
-            return ['mp4', 'webm', 'ogg', 'mov', 'm4v', 'ogv', 'avi', 'mkv', 'flv', 'wmv', '3gp'].includes(ext);
+            return EXT.videoWide.includes(ext);
         }
 
         async function generatePdfThumb(url, imgEl) {
@@ -1735,19 +1774,22 @@ MAIN_HTML = r"""
         }
 
         function getThumbHtml(file) {
-            const safeName = file.name.replace(/'/g, "\\'");
             const previewUrl = file.preview_link || `/preview/${encodeURIComponent(file.name)}`;
             const thumbUrl = file.thumbnail_link || previewUrl;
+            const attrUrl = escapeHtml(thumbUrl);
+            const attrPreview = escapeHtml(previewUrl);
+            const altText = escapeHtml(file.name);
+            const icon = getFileIcon(file.name);
             if (file.is_image) {
-                return `<img src="${thumbUrl}" alt="${file.name}" loading="lazy" onerror="this.parentNode.innerHTML='<span class=\\'emoji-icon\\'>${getFileIcon(file.name)}</span>'">`;
+                return `<img src="${attrUrl}" alt="${altText}" loading="lazy" onerror="this.parentNode.innerHTML='<span class=\\'emoji-icon\\'>${icon}</span>'">`;
             }
             if (isPdfFile(file.name)) {
-                return `<img data-thumb-type="pdf" data-thumb-url="${previewUrl}" alt="${file.name}" loading="lazy" onerror="this.style.display='none';this.parentNode.insertAdjacentHTML('beforeend','<span class=\\'emoji-icon\\'>${getFileIcon(file.name)}</span>')">`;
+                return `<img data-thumb-type="pdf" data-thumb-url="${attrPreview}" alt="${altText}" loading="lazy" onerror="this.style.display='none';this.parentNode.insertAdjacentHTML('beforeend','<span class=\\'emoji-icon\\'>${icon}</span>')">`;
             }
             if (isVideoFile(file.name)) {
-                return `<img data-thumb-type="video" data-thumb-url="${previewUrl}" alt="${file.name}" loading="lazy" onerror="this.style.display='none';this.parentNode.insertAdjacentHTML('beforeend','<span class=\\'emoji-icon\\'>${getFileIcon(file.name)}</span>')">`;
+                return `<img data-thumb-type="video" data-thumb-url="${attrPreview}" alt="${altText}" loading="lazy" onerror="this.style.display='none';this.parentNode.insertAdjacentHTML('beforeend','<span class=\\'emoji-icon\\'>${icon}</span>')">`;
             }
-            return `<span class="emoji-icon">${getFileIcon(file.name)}</span>`;
+            return `<span class="emoji-icon">${icon}</span>`;
         }
 
         function renderFileList() {
@@ -1769,17 +1811,20 @@ MAIN_HTML = r"""
                 ` + cachedFiles.map(file => {
                     const size = formatFileSize(file.size);
                     const date = formatDate(file.mtime);
-                    const safeName = file.name.replace(/'/g, "\\'");
                     const previewUrl = file.preview_link || `/preview/${encodeURIComponent(file.name)}`;
+                    const argName = jsStr(file.name);
+                    const argPreview = jsStr(previewUrl);
+                    const dispName = escapeHtml(file.name);
+                    const dlLink = escapeHtml(file.download_link);
                     const thumb = getThumbHtml(file);
                     return `<li>
-                        <div class="file-thumb" onclick="previewFile('${safeName}', '${previewUrl}')" title="${file.name}">${thumb}</div>
-                        <span class="file-name" onclick="previewFile('${safeName}', '${previewUrl}')" title="${file.name}">${file.name}</span>
+                        <div class="file-thumb" onclick="previewFile('${argName}', '${argPreview}')" title="${dispName}">${thumb}</div>
+                        <span class="file-name" onclick="previewFile('${argName}', '${argPreview}')" title="${dispName}">${dispName}</span>
                         <span class="file-size">${size}</span>
                         <span class="file-date">${date}</span>
                         <span class="file-actions">
-                            <a href="${file.download_link}" download="${file.name}" class="icon-download">下载</a>
-                            <button class="btn-delete" onclick="deleteFile('${safeName}')" title="删除">删除</button>
+                            <a href="${dlLink}" download="${dispName}" class="icon-download">下载</a>
+                            <button class="btn-delete" onclick="deleteFile('${argName}')" title="删除">删除</button>
                         </span>
                     </li>`;
                 }).join('');
@@ -1791,16 +1836,19 @@ MAIN_HTML = r"""
             const delText = '删除';
             fileList.innerHTML = cachedFiles.map(file => {
                 const size = formatFileSize(file.size);
-                const safeName = file.name.replace(/'/g, "\\'");
                 const previewUrl = file.preview_link || `/preview/${encodeURIComponent(file.name)}`;
+                const argName = jsStr(file.name);
+                const argPreview = jsStr(previewUrl);
+                const dispName = escapeHtml(file.name);
+                const dlLink = escapeHtml(file.download_link);
                 const thumb = getThumbHtml(file);
-                return `<li onclick="previewFile('${safeName}', '${previewUrl}')" title="${file.name}">
+                return `<li onclick="previewFile('${argName}', '${argPreview}')" title="${dispName}">
                     <div class="file-thumb">${thumb}</div>
-                    <span class="file-name">${file.name}</span>
+                    <span class="file-name">${dispName}</span>
                     <span class="file-meta">${size}</span>
                     <span class="file-actions" onclick="event.stopPropagation()">
-                        <a href="${file.download_link}" download="${file.name}" class="icon-download" title="下载">${dlText}</a>
-                        <button class="btn-delete" onclick="deleteFile('${safeName}')" title="删除">${delText}</button>
+                        <a href="${dlLink}" download="${dispName}" class="icon-download" title="下载">${dlText}</a>
+                        <button class="btn-delete" onclick="deleteFile('${argName}')" title="删除">${delText}</button>
                     </span>
                 </li>`;
             }).join('');
@@ -1817,21 +1865,14 @@ MAIN_HTML = r"""
 
         function getFileType(name) {
             const ext = name.split('.').pop().toLowerCase();
-            const imageExts = ['jpg', 'jpeg', 'png', 'gif', 'bmp', 'webp', 'svg', 'ico', 'avif'];
-            const pdfExts = ['pdf'];
-            const textExts = ['txt', 'md', 'markdown', 'json', 'csv', 'tsv', 'log', 'xml', 'css', 'js', 'jsx', 'ts', 'tsx', 'py', 'java', 'c', 'cpp', 'cs', 'h', 'hpp', 'sh', 'bash', 'zsh', 'bat', 'ps1', 'ini', 'conf', 'config', 'yml', 'yaml', 'toml', 'sql', 'rtf', 'rst', 'adoc', 'tex', 'diff', 'patch', 'http', 'properties', 'env', 'editorconfig'];
-            const htmlExts = ['html', 'htm'];
-            const audioExts = ['mp3', 'wav', 'ogg', 'm4a', 'aac', 'flac', 'opus', 'weba'];
-            const videoExts = ['mp4', 'webm', 'mov', 'm4v', 'ogv'];
-            const fontExts = ['woff', 'woff2', 'ttf', 'otf'];
 
-            if (imageExts.includes(ext)) return 'image';
-            if (pdfExts.includes(ext)) return 'pdf';
-            if (htmlExts.includes(ext)) return 'html';
-            if (textExts.includes(ext)) return 'text';
-            if (audioExts.includes(ext)) return 'audio';
-            if (videoExts.includes(ext)) return 'video';
-            if (fontExts.includes(ext)) return 'font';
+            if (EXT.image.includes(ext)) return 'image';
+            if (EXT.pdf.includes(ext)) return 'pdf';
+            if (EXT.html.includes(ext)) return 'html';
+            if (EXT.text.includes(ext)) return 'text';
+            if (EXT.audio.includes(ext)) return 'audio';
+            if (EXT.video.includes(ext)) return 'video';
+            if (EXT.font.includes(ext)) return 'font';
             return 'unsupported';
         }
 
@@ -1846,19 +1887,21 @@ MAIN_HTML = r"""
 
             currentPreviewIndex = cachedFiles.findIndex(f => f.name === name);
             const fileSize = cachedFiles[currentPreviewIndex]?.size || 0;
+            const safeUrl = escapeHtml(url);
+            const safeAlt = escapeHtml(name);
             title.textContent = name;
             content.innerHTML = '<div class="preview-loading">加载中...</div>';
             modal.classList.add('active');
             currentRotation = 0;
 
             if (type === 'image') {
-                content.innerHTML = `<img src="${url}" alt="${name}" onerror="previewError()">`;
+                content.innerHTML = `<img src="${safeUrl}" alt="${safeAlt}" onerror="previewError()">`;
             } else if (type === 'pdf') {
-                content.innerHTML = `<iframe src="${url}"></iframe>`;
+                content.innerHTML = `<iframe src="${safeUrl}"></iframe>`;
             } else if (type === 'audio') {
-                content.innerHTML = `<audio controls src="${url}"></audio>`;
+                content.innerHTML = `<audio controls src="${safeUrl}"></audio>`;
             } else if (type === 'video') {
-                content.innerHTML = `<video controls src="${url}"></video>`;
+                content.innerHTML = `<video controls src="${safeUrl}"></video>`;
             } else if (type === 'html') {
                 try {
                     const resp = await fetch(url);
@@ -1872,7 +1915,7 @@ MAIN_HTML = r"""
             } else if (type === 'font') {
                 content.innerHTML = `
                     <style>
-                        @font-face { font-family: "preview-font"; src: url("${url}") format("${name.split('.').pop()}"); }
+                        @font-face { font-family: "preview-font"; src: url("${safeUrl}") format("${escapeHtml(name.split('.').pop())}"); }
                         .font-preview { font-family: "preview-font", sans-serif; text-align: center; padding: 40px 20px; }
                         .font-preview .sample-large { font-size: 72px; line-height: 1.3; margin-bottom: 20px; word-break: break-all; }
                         .font-preview .sample-medium { font-size: 36px; margin-bottom: 16px; }
@@ -1884,6 +1927,15 @@ MAIN_HTML = r"""
                         <div class="sample-small">Aa Bb Cc Dd Ee Ff Gg Hh Ii Jj Kk Ll Mm Nn Oo Pp Qq Rr Ss Tt Uu Vv Ww Xx Yy Zz</div>
                     </div>`;
             } else if (type === 'text') {
+                if (fileSize > 2097152) {
+                    content.innerHTML = `
+                        <div class="preview-unsupported">
+                            <div class="icon">📄</div>
+                            <p>文件较大（${formatFileSize(fileSize)}），无法在线预览</p>
+                            <p style="margin-top:8px;color:#999;font-size:13px;">请点击「下载」查看文件内容</p>
+                        </div>`;
+                    return;
+                }
                 try {
                     const resp = await fetch(url);
                     if (!resp.ok) throw new Error('加载失败');
@@ -1941,9 +1993,20 @@ MAIN_HTML = r"""
         }
 
         function escapeHtml(str) {
-            const div = document.createElement('div');
-            div.textContent = str;
-            return div.innerHTML;
+            return String(str)
+                .replace(/&/g, '&amp;')
+                .replace(/</g, '&lt;')
+                .replace(/>/g, '&gt;')
+                .replace(/"/g, '&quot;')
+                .replace(/'/g, '&#39;');
+        }
+
+        function jsStr(str) {
+            return String(str)
+                .replace(/\\/g, '\\\\')
+                .replace(/'/g, "\\'")
+                .replace(/\r/g, '\\r')
+                .replace(/\n/g, '\\n');
         }
 
         function prevPreview() {
@@ -2156,6 +2219,8 @@ async def delete_file(filename: str):
 
     try:
         os.remove(real_filepath)
+        for key in [k for k in _thumbnail_cache if k[0] == real_filepath]:
+            _thumbnail_cache.pop(key, None)
         logger.append(f"已删除文件: {filename}", "WARN")
         return {"status": "success", "message": f"已删除 {filename}"}
     except PermissionError:
@@ -2211,6 +2276,18 @@ async def preview_file(filename: str):
 
 _thumbnail_cache = {}
 _THUMBNAIL_MAX_SIZE = 256
+_THUMBNAIL_CACHE_LIMIT = 200
+
+def _render_thumbnail(real_filepath: str) -> bytes:
+    """在线程池中解码并缩放图片，避免阻塞事件循环"""
+    with Image.open(real_filepath) as img:
+        img = ImageOps.exif_transpose(img)
+        img.thumbnail((_THUMBNAIL_MAX_SIZE, _THUMBNAIL_MAX_SIZE))
+        if img.mode not in ("RGB", "L"):
+            img = img.convert("RGB")
+        buf = io.BytesIO()
+        img.save(buf, format="JPEG", quality=80)
+        return buf.getvalue()
 
 @app.get("/thumbnail/{filename}")
 async def thumbnail_file(filename: str):
@@ -2233,25 +2310,53 @@ async def thumbnail_file(filename: str):
 
     try:
         stat = os.stat(real_filepath)
-        cache_key = (real_filepath, stat.st_mtime, stat.st_size)
-        cached = _thumbnail_cache.get(cache_key)
-        if cached is not None:
-            return Response(content=cached, media_type="image/jpeg")
+    except OSError:
+        raise HTTPException(status_code=404, detail="文件不存在")
 
-        with Image.open(real_filepath) as img:
-            img.thumbnail((_THUMBNAIL_MAX_SIZE, _THUMBNAIL_MAX_SIZE))
-            if img.mode in ("RGBA", "P", "LA"):
-                img = img.convert("RGB")
-            buf = io.BytesIO()
-            img.save(buf, format="JPEG", quality=80)
-            data = buf.getvalue()
+    cache_key = (real_filepath, stat.st_mtime, stat.st_size)
+    cached = _thumbnail_cache.get(cache_key)
+    if cached is not None:
+        return Response(content=cached, media_type="image/jpeg")
 
-        if len(_thumbnail_cache) > 200:
-            _thumbnail_cache.pop(next(iter(_thumbnail_cache)))
-        _thumbnail_cache[cache_key] = data
-        return Response(content=data, media_type="image/jpeg")
+    try:
+        data = await run_in_threadpool(_render_thumbnail, real_filepath)
     except Exception:
         raise HTTPException(status_code=500, detail="缩略图生成失败")
+
+    if len(_thumbnail_cache) >= _THUMBNAIL_CACHE_LIMIT:
+        _thumbnail_cache.pop(next(iter(_thumbnail_cache)))
+    _thumbnail_cache[cache_key] = data
+    return Response(content=data, media_type="image/jpeg")
+
+_ZIP_STORED_EXTS = {
+    '.jpg', '.jpeg', '.png', '.gif', '.webp', '.avif', '.ico',
+    '.mp4', '.webm', '.mov', '.m4v', '.ogv', '.mkv', '.avi',
+    '.mp3', '.m4a', '.aac', '.ogg', '.opus', '.flac', '.wav',
+    '.zip', '.gz', '.bz2', '.xz', '.rar', '.7z', '.apk', '.jar',
+    '.docx', '.xlsx', '.pptx', '.pdf', '.woff', '.woff2', '.ttf', '.otf',
+}
+
+def _zip_compress_type(filename: str) -> int:
+    """已压缩过的格式直接存储，避免白白消耗 CPU 且体积几乎不降"""
+    return zipfile.ZIP_STORED if Path(filename).suffix.lower() in _ZIP_STORED_EXTS else zipfile.ZIP_DEFLATED
+
+def _build_zip(save_dir: str, filenames: list[str]) -> str:
+    """在独立线程中构建 ZIP，避免阻塞事件循环"""
+    zip_fd, zip_path = tempfile.mkstemp(suffix='.zip')
+    os.close(zip_fd)
+    try:
+        with zipfile.ZipFile(zip_path, 'w', zipfile.ZIP_DEFLATED, allowZip64=True) as zipf:
+            for filename in filenames:
+                filepath = os.path.join(save_dir, filename)
+                zipf.write(filepath, filename, compress_type=_zip_compress_type(filename))
+        return zip_path
+    except Exception:
+        if os.path.exists(zip_path):
+            try:
+                os.unlink(zip_path)
+            except OSError:
+                pass
+        raise
 
 @app.get("/download_all")
 async def download_all(background_tasks: BackgroundTasks):
@@ -2266,34 +2371,25 @@ async def download_all(background_tasks: BackgroundTasks):
     if not files_to_zip:
         raise HTTPException(status_code=404, detail="没有可下载的文件")
     
-    # 创建临时ZIP文件
-    zip_fd, zip_path = tempfile.mkstemp(suffix='.zip')
-    os.close(zip_fd)
-    
     try:
-        with zipfile.ZipFile(zip_path, 'w', zipfile.ZIP_DEFLATED, allowZip64=True) as zipf:
-            for filename in files_to_zip:
-                filepath = os.path.join(save_dir, filename)
-                zipf.write(filepath, filename)
-        
-        timestamp = datetime.now().strftime('%Y%m%d_%H%M%S')
-        
-        # 使用BackgroundTasks正确清理临时文件
-        def cleanup_temp_file():
-            if os.path.exists(zip_path):
-                os.unlink(zip_path)
-        
-        background_tasks.add_task(cleanup_temp_file)
-        
-        return FileResponse(
-            zip_path,
-            filename=f"files_{timestamp}.zip",
-            media_type='application/zip'
-        )
+        zip_path = await run_in_threadpool(_build_zip, save_dir, files_to_zip)
     except Exception as e:
+        raise HTTPException(status_code=500, detail=f"打包失败: {str(e)}")
+    
+    timestamp = datetime.now().strftime('%Y%m%d_%H%M%S')
+    
+    # 使用BackgroundTasks正确清理临时文件
+    def cleanup_temp_file():
         if os.path.exists(zip_path):
             os.unlink(zip_path)
-        raise HTTPException(status_code=500, detail=f"打包失败: {str(e)}")
+    
+    background_tasks.add_task(cleanup_temp_file)
+    
+    return FileResponse(
+        zip_path,
+        filename=f"files_{timestamp}.zip",
+        media_type='application/zip'
+    )
 
 @app.post("/shutdown")
 async def shutdown(request: Request):
@@ -2302,16 +2398,19 @@ async def shutdown(request: Request):
     if client_ip not in ("127.0.0.1", "::1", "localhost"):
         raise HTTPException(status_code=403, detail="仅允许本地访问")
     logger.append("收到关闭服务请求", "WARN")
-    # 延迟关闭，让响应先返回
-    asyncio.create_task(_delayed_shutdown())
+    if app_state.on_shutdown_request is not None:
+        app_state.on_shutdown_request()
+    elif app_state.server is not None:
+        asyncio.create_task(_delayed_shutdown(app_state.server))
+    else:
+        raise HTTPException(status_code=503, detail="服务未运行")
     return {"status": "shutting down"}
 
-async def _delayed_shutdown():
-    """延迟关闭服务"""
+async def _delayed_shutdown(server):
+    """延迟关闭服务，让响应先返回"""
     await asyncio.sleep(0.5)
     try:
-        loop = asyncio.get_event_loop()
-        loop.stop()
+        server.should_exit = True
     except Exception:
         pass
 
@@ -2388,6 +2487,7 @@ def list_save_directory_files(save_dir: str) -> list[dict]:
                 entry["thumbnail_link"] = f"/thumbnail/{quote(filename)}"
             files.append(entry)
     
+    files.sort(key=lambda item: item["mtime"], reverse=True)
     return files
 
 def get_qr_image(url: str):
@@ -2616,6 +2716,15 @@ def find_available_port() -> int:
         s.bind(("0.0.0.0", 0))
         return s.getsockname()[1]
 
+def is_port_available(port: int) -> bool:
+    """检测端口是否可以被监听（Windows 下 SO_REUSEADDR 会误判，故不加该选项）"""
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        try:
+            s.bind(("0.0.0.0", port))
+            return True
+        except OSError:
+            return False
+
 # ============================================================
 # 移动热点管理（Windows 10/11 原生 API，无需管理员权限）
 # ============================================================
@@ -2745,6 +2854,13 @@ class HotspotManager:
         with open(path, "w", encoding="utf-8-sig") as f:
             f.write(HOTSPOT_PS_SCRIPT)
         self._script_path = path
+        for legacy_id in APP_ID_LEGACY:
+            legacy = os.path.join(tempfile.gettempdir(), f"{legacy_id}_hotspot.ps1")
+            try:
+                if os.path.exists(legacy):
+                    os.remove(legacy)
+            except Exception:
+                pass
         return path
 
     def _run(self, mode: str, ssid: str = "", passphrase: str = "", timeout: int = 45) -> dict:
@@ -2843,15 +2959,52 @@ def _get_startup_command() -> str:
         return f'"{sys.executable}"'
     return f'"{sys.executable}" "{os.path.abspath(__file__)}"'
 
+def _delete_reg_value(key, name):
+    try:
+        winreg.DeleteValue(key, name)
+    except FileNotFoundError:
+        pass
+
+def _cleanup_legacy_auto_start():
+    """删除旧标识留下的开机自启项，避免新旧两条记录导致登录时重复启动"""
+    for legacy_id in APP_ID_LEGACY:
+        try:
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, _RUN_KEY_PATH, 0, winreg.KEY_SET_VALUE) as key:
+                _delete_reg_value(key, legacy_id)
+        except OSError:
+            pass
+
+def _migrate_legacy_auto_start() -> bool:
+    """把旧标识写入的开机自启项迁移到新标识，返回迁移后是否处于开启状态"""
+    for legacy_id in APP_ID_LEGACY:
+        try:
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, _RUN_KEY_PATH, 0, winreg.KEY_READ) as key:
+                winreg.QueryValueEx(key, legacy_id)
+        except FileNotFoundError:
+            continue
+        except OSError:
+            return False
+        try:
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, _RUN_KEY_PATH, 0, winreg.KEY_SET_VALUE) as key:
+                winreg.SetValueEx(key, _REG_VALUE_NAME, 0, winreg.REG_SZ, _get_startup_command())
+                _delete_reg_value(key, legacy_id)
+            logger.append(f"开机自启项已从旧标识 {legacy_id} 迁移到 {APP_ID}", "INFO")
+            return True
+        except OSError as e:
+            logger.append(f"迁移开机自启项失败: {e}", "WARN")
+            return False
+    return False
+
 def is_auto_start_enabled() -> bool:
     if sys.platform != "win32":
         return False
     try:
         with winreg.OpenKey(winreg.HKEY_CURRENT_USER, _RUN_KEY_PATH, 0, winreg.KEY_READ) as key:
             winreg.QueryValueEx(key, _REG_VALUE_NAME)
-            return True
+        _cleanup_legacy_auto_start()
+        return True
     except FileNotFoundError:
-        return False
+        return _migrate_legacy_auto_start()
     except OSError:
         return False
 
@@ -2863,10 +3016,9 @@ def set_auto_start(enabled: bool) -> bool:
             if enabled:
                 winreg.SetValueEx(key, _REG_VALUE_NAME, 0, winreg.REG_SZ, _get_startup_command())
             else:
-                try:
-                    winreg.DeleteValue(key, _REG_VALUE_NAME)
-                except FileNotFoundError:
-                    pass
+                _delete_reg_value(key, _REG_VALUE_NAME)
+            for legacy_id in APP_ID_LEGACY:
+                _delete_reg_value(key, legacy_id)
         return True
     except OSError as e:
         logger.append(f"设置开机自启失败: {e}", "ERROR")
@@ -3592,8 +3744,8 @@ class ServerUI:
                                        font=ctk.CTkFont(family="Segoe UI", size=12))
         self.port_entry.pack(side=tk.LEFT, padx=8)
         self.port_entry.insert(0, str(app_state.config.fixed_port))
-        self.port_entry.bind("<KeyRelease>", lambda e: self._on_port_changed())
-        self.port_entry.bind("<FocusOut>", lambda e: self._on_port_changed())
+        self.port_entry.bind("<KeyRelease>", lambda e: self._debounce("port", self._on_port_changed))
+        self.port_entry.bind("<FocusOut>", lambda e: self._flush_debounce("port", self._on_port_changed))
         self._toggle_port_input()
         self._bind_tooltip(port_row, "启用后使用固定端口，否则自动分配空闲端口")
 
@@ -3610,8 +3762,8 @@ class ServerUI:
             limit_row, width=100, height=28, corner_radius=4,
             textvariable=self.max_size_var, font=ctk.CTkFont(family="Segoe UI", size=12))
         self.max_size_spin.pack(side=tk.LEFT, padx=(0, 6))
-        self.max_size_spin.bind("<KeyRelease>", lambda e: self._on_max_size_changed())
-        self.max_size_spin.bind("<FocusOut>", lambda e: self._on_max_size_focus_out())
+        self.max_size_spin.bind("<KeyRelease>", lambda e: self._debounce("max_size", self._on_max_size_changed))
+        self.max_size_spin.bind("<FocusOut>", lambda e: self._flush_debounce("max_size", self._on_max_size_focus_out))
         ctk.CTkLabel(limit_row, text="MB", anchor="w",
                      font=ctk.CTkFont(family="Segoe UI", size=13),
                      text_color=self.TEXT_SECONDARY).pack(side=tk.LEFT)
@@ -3630,8 +3782,8 @@ class ServerUI:
             hs_row, width=120, height=28, corner_radius=4,
             textvariable=self.hotspot_ssid_var, font=ctk.CTkFont(family="Segoe UI", size=12))
         self.hotspot_ssid_entry.pack(side=tk.LEFT, padx=(0, 10))
-        self.hotspot_ssid_entry.bind("<KeyRelease>", lambda e: self._on_hotspot_credentials_changed())
-        self.hotspot_ssid_entry.bind("<FocusOut>", lambda e: self._on_hotspot_credentials_changed())
+        self.hotspot_ssid_entry.bind("<KeyRelease>", lambda e: self._debounce("hotspot", self._on_hotspot_credentials_changed))
+        self.hotspot_ssid_entry.bind("<FocusOut>", lambda e: self._flush_debounce("hotspot", self._on_hotspot_credentials_changed))
 
         ctk.CTkLabel(hs_row, text="密码", font=ctk.CTkFont(family="Segoe UI", size=13),
                      text_color=self.TEXT_PRIMARY).pack(side=tk.LEFT)
@@ -3640,8 +3792,8 @@ class ServerUI:
             hs_row, width=100, height=28, corner_radius=4,
             textvariable=self.hotspot_pwd_var, show="*", font=ctk.CTkFont(family="Segoe UI", size=12))
         self.hotspot_pwd_entry.pack(side=tk.LEFT, padx=(6, 2))
-        self.hotspot_pwd_entry.bind("<KeyRelease>", lambda e: self._on_hotspot_credentials_changed())
-        self.hotspot_pwd_entry.bind("<FocusOut>", lambda e: self._on_hotspot_credentials_changed())
+        self.hotspot_pwd_entry.bind("<KeyRelease>", lambda e: self._debounce("hotspot", self._on_hotspot_credentials_changed))
+        self.hotspot_pwd_entry.bind("<FocusOut>", lambda e: self._flush_debounce("hotspot", self._on_hotspot_credentials_changed))
 
         self.hotspot_show_var = tk.BooleanVar(value=False)
         self.hotspot_pwd_toggle = ctk.CTkLabel(
@@ -3676,7 +3828,7 @@ class ServerUI:
             checkbox_width=18, checkbox_height=18,
         )
         self._auto_start_cb.pack(fill=tk.X, padx=14, pady=(1, 2))
-        self._bind_tooltip(self._auto_start_cb, "程序启动后自动开启文件传输服务，无需手动点击")
+        self._bind_tooltip(self._auto_start_cb, "程序启动后自动开启局域网快传服务，无需手动点击")
 
         self.hide_main_window_var = tk.BooleanVar(value=app_state.config.hide_main_window_on_start)
         self._hide_window_cb = ctk.CTkCheckBox(
@@ -3865,7 +4017,6 @@ class ServerUI:
             self._font_size_var.set(str(old_size))
 
     def _restart_app(self):
-        import subprocess
         try:
             if getattr(sys, "frozen", False):
                 cmd = [sys.executable] + sys.argv[1:]
@@ -4044,7 +4195,33 @@ class ServerUI:
             self.port_entry.configure(state="normal")
         else:
             self.port_entry.configure(state="disabled")
-    
+
+    def _debounce(self, key, func, delay=400):
+        """输入框按键触发时延迟执行，避免每敲一个键就写一次配置"""
+        jobs = getattr(self, "_debounce_jobs", None)
+        if jobs is None:
+            jobs = self._debounce_jobs = {}
+        job = jobs.pop(key, None)
+        if job is not None:
+            try:
+                self.root.after_cancel(job)
+            except Exception:
+                pass
+        jobs[key] = self.root.after(delay, lambda: (jobs.pop(key, None), func()))
+
+    def _flush_debounce(self, key, func):
+        """失焦等场景立即执行，并取消尚未触发的延迟任务"""
+        jobs = getattr(self, "_debounce_jobs", None)
+        if jobs:
+            job = jobs.pop(key, None)
+            if job is not None:
+                try:
+                    self.root.after_cancel(job)
+                except Exception:
+                    pass
+        func()
+
+
     def _on_port_changed(self):
         self._toggle_port_input()
         app_state.config.fixed_port_enabled = self.port_enabled_var.get()
@@ -4315,6 +4492,10 @@ class ServerUI:
             except ValueError:
                 messagebox.showerror("错误", "端口必须在 1-65535 范围内")
                 return
+            if not is_port_available(port):
+                fallback = find_available_port()
+                logger.append(f"端口 {port} 已被占用，已改用 {fallback}", "WARN")
+                port = fallback
         else:
             port = find_available_port()
 
@@ -4343,6 +4524,8 @@ class ServerUI:
         logger.append(f"正在启动服务: {'  '.join(self.urls)}", "INFO")
         
         self._server = None
+        app_state.server = None
+        app_state.on_shutdown_request = lambda: self.root.after(0, self.stop_server)
         self.server_thread = threading.Thread(target=self._run_server, args=(port,), daemon=True)
         self.server_thread.start()
         
@@ -4367,13 +4550,21 @@ class ServerUI:
             )
             server = uvicorn.Server(config)
             self._server = server
-            server.run()
+            app_state.server = server
+            try:
+                server.run()
+            finally:
+                if app_state.server is server:
+                    app_state.server = None
         except Exception as e:
             logger.append(f"服务异常: {e}", "ERROR")
             self.root.after(0, self._on_server_error)
     
     def _on_server_error(self):
         self.server_running = False
+        self._server = None
+        app_state.server = None
+        app_state.on_shutdown_request = None
         self.start_button.configure(state="normal")
         self.stop_button.configure(state="disabled")
         self.status_text.configure(text="已停止", text_color="#e74c3c")
@@ -4400,6 +4591,8 @@ class ServerUI:
         _server_ref = self._server
         _thread_ref = self.server_thread
         self._server = None
+        app_state.server = None
+        app_state.on_shutdown_request = None
         self.server_thread = None
 
         def _do_join_and_cleanup():
@@ -4410,7 +4603,6 @@ class ServerUI:
                 pass
             self.root.after(0, self._finish_stop_server)
 
-        import threading
         threading.Thread(target=_do_join_and_cleanup, daemon=True).start()
 
     def _signal_server_stop(self):
@@ -4422,6 +4614,8 @@ class ServerUI:
             except Exception:
                 pass
         self._server = None
+        app_state.server = None
+        app_state.on_shutdown_request = None
         self.server_thread = None
         self.server_running = False
 
@@ -4885,7 +5079,7 @@ class ServerUI:
                 else:
                     msg = "下载完成！(脚本模式)\n\n"
                     msg += f"新文件已下载到:\n{final_exe_path}\n\n"
-                    msg += f"请手动替换 {APP_ID}.exe"
+                    msg += "请手动将新版本文件替换到程序目录"
                     self.root.after(0, lambda: messagebox.showinfo("下载完成", msg))
             except requests.exceptions.ConnectionError:
                 self.root.after(0, lambda: messagebox.showerror("下载失败", "无法连接到服务器，请检查网络连接"))

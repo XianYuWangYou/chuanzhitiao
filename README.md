@@ -1,6 +1,6 @@
 # 传纸条 · 局域网快传
 
-> 扫码即传的局域网文件传输工具 · 作者：咸鱼网友（xianyuwangyou）
+> 扫码即传的局域网快传工具 · 作者：咸鱼网友（xianyuwangyou）
 
 主机启动服务，其他设备扫描二维码或浏览器打开网址即可在同一局域网内快速上传/下载文件。
 
@@ -13,7 +13,7 @@
 **源码运行：**
 ```bash
 pip install -r requirements.txt
-python filetransfer.py
+python chuanzhitiao.py
 ```
 
 **直接运行：** 下载 [Releases](https://gitee.com/xianyuwangyou/file-transfer/releases) 中的可执行文件。
