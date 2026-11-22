@@ -40,7 +40,7 @@ import winreg
 
 MAX_FILE_SIZE_MB_DEFAULT = 500
 MAX_FILE_SIZE_MB_LIMIT = 10240
-APP_VERSION = "20261121"
+APP_VERSION = "20261122"
 APP_NAME = "FileTransfer"
 GITEE_OWNER = "xianyuwangyou"
 GITEE_REPO = "file-transfer"
@@ -2361,12 +2361,6 @@ def get_qr_image(url: str):
     qr.make(fit=True)
     return qr.make_image(fill_color="black", back_color="white").convert("RGB")
 
-def _circled_index(n: int) -> str:
-    """返回带圈数字序号（1→①），超过 20 回退为普通数字"""
-    if 1 <= n <= 20:
-        return chr(0x2460 + n - 1)
-    return str(n)
-
 def get_local_ip() -> str:
     """获取本机局域网IP（默认路由对应的主 IP）"""
     try:
@@ -2399,18 +2393,104 @@ def _is_valid_lan_ip(ip: str) -> bool:
         return False
     return True
 
+_HOTSPOT_ADAPTER_HINTS = (
+    "wi-fi direct", "hosted network", "direct virtual adapter",
+    "local area connection*", "本地连接*", "移动热点",
+)
+
+_VIRTUAL_ADAPTER_HINTS = (
+    "vethernet", "hyper-v", "vmware", "virtualbox", "virtual box",
+    "docker", "wsl", "loopback", "npcap", "tap-windows",
+    "bluetooth network connection", "蓝牙网络连接",
+)
+
+_ipconfig_lock = threading.Lock()
+_ipconfig_cache: tuple[float, list[tuple[str, str]]] = (0.0, [])
+_IPCONFIG_CACHE_TTL = 1.5
+_NET_WATCH_INTERVAL = 4.0
+
+
+def _classify_adapter(name: str) -> str:
+    """按网卡名归类：hotspot（移动热点）、virtual（虚拟网卡）、lan（物理局域网）。"""
+    low = (name or "").lower()
+    if any(h in low for h in _HOTSPOT_ADAPTER_HINTS):
+        return "hotspot"
+    if any(h in low for h in _VIRTUAL_ADAPTER_HINTS):
+        return "virtual"
+    return "lan"
+
+
+def _parse_ipconfig() -> list[tuple[str, str]]:
+    """解析 ipconfig 输出，返回 [(ip, 网卡类别)]。
+    按适配器分块判断，热点网卡名为「Local Area Connection*」/「Wi-Fi Direct 虚拟适配器」，
+    虚拟网卡如 Hyper-V「vEthernet (Default Switch)」等无法被其它设备访问。"""
+    entries: list[tuple[str, str]] = []
+    ip_re = re.compile(r"(\d{1,3}(?:\.\d{1,3}){3})")
+    try:
+        creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        out = subprocess.run(["ipconfig"], capture_output=True, text=True,
+                             timeout=5, creationflags=creationflags).stdout
+    except Exception:
+        return entries
+    kind = "lan"
+    for line in out.splitlines():
+        if not line.strip():
+            continue
+        low = line.lower()
+        if not line[:1].isspace():
+            kind = _classify_adapter(line)
+            continue
+        if "ipv4" in low:
+            m = ip_re.search(line)
+            if m and _is_valid_lan_ip(m.group(1)):
+                entries.append((m.group(1), kind))
+    return entries
+
+
+def _scan_win_adapters(ttl: float = None) -> list[tuple[str, str]]:
+    """带短缓存的 Windows 网卡扫描，避免同一次操作重复调用 ipconfig。"""
+    global _ipconfig_cache
+    if sys.platform != "win32":
+        return []
+    ttl = _IPCONFIG_CACHE_TTL if ttl is None else ttl
+    now = time.monotonic()
+    with _ipconfig_lock:
+        ts, cached = _ipconfig_cache
+        if cached and now - ts < ttl:
+            return list(cached)
+    entries = _parse_ipconfig()
+    with _ipconfig_lock:
+        _ipconfig_cache = (now, entries)
+    return entries
+
+
+def _get_hotspot_ips_from_adapters() -> list[str]:
+    """从网卡信息中识别热点地址，不依赖 PowerShell，用于快速判定。"""
+    ips: list[str] = []
+    for ip, kind in _scan_win_adapters():
+        if kind == "hotspot" and ip not in ips:
+            ips.append(ip)
+    return ips
+
+
+def _get_virtual_ips_from_adapters() -> list[str]:
+    """获取虚拟网卡（Hyper-V/VMware/VirtualBox/Docker 等）的地址。"""
+    ips: list[str] = []
+    for ip, kind in _scan_win_adapters():
+        if kind == "virtual" and ip not in ips:
+            ips.append(ip)
+    return ips
+
+
 def _get_ips_from_platform_cmd() -> list[str]:
-    """通过解析平台命令输出补充获取本机 IP（多网卡场景）"""
+    """通过解析平台命令输出补充获取本机 IP（多网卡场景，已排除虚拟网卡）"""
     ips: list[str] = []
     ip_re = re.compile(r"(\d{1,3}(?:\.\d{1,3}){3})")
     try:
         if sys.platform == "win32":
-            out = subprocess.run(["ipconfig"], capture_output=True, text=True, timeout=3).stdout
-            for line in out.splitlines():
-                if "IPv4" in line:
-                    m = ip_re.search(line)
-                    if m and _is_valid_lan_ip(m.group(1)):
-                        ips.append(m.group(1))
+            for ip, kind in _scan_win_adapters():
+                if kind != "virtual" and ip not in ips:
+                    ips.append(ip)
         elif sys.platform == "darwin":
             out = subprocess.run(["ifconfig"], capture_output=True, text=True, timeout=3).stdout
             for line in out.splitlines():
@@ -2432,8 +2512,10 @@ def _get_ips_from_platform_cmd() -> list[str]:
 
 def get_all_local_ips() -> list[str]:
     """获取本机所有局域网 IPv4 地址（支持多网卡）。
-    去重后返回，默认路由对应的主 IP 排在最前。"""
+    去重后返回，默认路由对应的主 IP 排在最前；虚拟网卡（Hyper-V/VMware/Docker 等）
+    地址无法被其它设备访问，默认排除，仅在没有任何可用地址时才作为兜底返回。"""
     primary = get_local_ip()
+    virtual_ips = set(_get_virtual_ips_from_adapters())
     found: list[str] = []
 
     try:
@@ -2450,7 +2532,13 @@ def get_all_local_ips() -> list[str]:
     if not found:
         try:
             import psutil  # type: ignore
-            for addrs in psutil.net_if_addrs().values():
+            stats = psutil.net_if_stats()
+            for name, addrs in psutil.net_if_addrs().items():
+                st = stats.get(name)
+                if st is not None and not st.isup:
+                    continue
+                if _classify_adapter(name) == "virtual":
+                    continue
                 for a in addrs:
                     if a.family == socket.AF_INET and _is_valid_lan_ip(a.address):
                         found.append(a.address)
@@ -2469,10 +2557,16 @@ def get_all_local_ips() -> list[str]:
 
     seen: set[str] = set()
     result: list[str] = []
+    skipped_virtual: list[str] = []
     for ip in [primary] + found:
         if ip and ip not in seen and _is_valid_lan_ip(ip):
             seen.add(ip)
+            if ip in virtual_ips:
+                skipped_virtual.append(ip)
+                continue
             result.append(ip)
+    if not result:
+        result = skipped_virtual
     return result
 
 def find_available_port() -> int:
@@ -2677,6 +2771,24 @@ class HotspotManager:
         r = self._run("ip", timeout=15)
         return r["ip"] if r["ok"] else ""
 
+    def stop_async(self):
+        """触发关闭热点但不等待，用于程序退出等不能阻塞的场景。"""
+        if not self.SUPPORTED:
+            return
+        try:
+            script = self._ensure_script()
+        except Exception:
+            return
+        try:
+            subprocess.Popen(
+                ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass",
+                 "-File", script, "-Mode", "stop"],
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            )
+        except Exception:
+            pass
+
 # ============================================================
 # 开机自启管理（Windows 注册表）
 # ============================================================
@@ -2804,6 +2916,11 @@ class TrayIcon:
             lambda item: "停止服务" if is_running else "启动服务",
             self._on_toggle_server,
         ))
+        items.append(pystray.MenuItem(
+            lambda item: "关闭热点" if app_state.config.hotspot_enabled else "开启热点",
+            self._on_toggle_hotspot,
+            enabled=HotspotManager.SUPPORTED,
+        ))
         items.append(pystray.Menu.SEPARATOR)
         items.append(pystray.MenuItem("打开工作目录", self._on_open_dir))
         items.append(pystray.MenuItem("设置工作目录", self._on_set_dir))
@@ -2869,6 +2986,7 @@ class TrayIcon:
     def _restore_window(self):
         try:
             setattr(self.ui, '_tray_transitioning', False)
+            self.ui._ui_visible = True
             self.ui.root.attributes('-alpha', 1.0)
             self.ui.root.deiconify()
             self.ui.root.lift()
@@ -2888,6 +3006,9 @@ class TrayIcon:
             self.ui.start_server()
         if self._qr_window and self._qr_window.winfo_exists():
             self._refresh_qr_window()
+
+    def _on_toggle_hotspot(self, icon=None, item=None):
+        self.ui.root.after(0, self.ui._tray_toggle_hotspot)
 
     def _on_open_dir(self, icon=None, item=None):
         self.ui.root.after(0, self.ui.open_directory)
@@ -3105,6 +3226,14 @@ class ServerUI:
 
         self.hotspot_manager = HotspotManager()
         self.hotspot_started_by_us = False
+        self._hotspot_gen = 0
+        self._hotspot_busy = False
+        self._display_hotspot_ip = ""
+
+        self._ui_visible = True
+        self._net_watch_sig = None
+        self._net_watch_stop = False
+        self._net_watch_started = False
 
         self._tray = TrayIcon(self)
 
@@ -3125,6 +3254,8 @@ class ServerUI:
         self.root.after(100, self._maybe_start_tray)
         self.root.after(500, self._start_update_check)
         self.root.after(800, self._maybe_auto_start_server)
+        self.root.after(1200, self._start_network_watch)
+        self.root.after(1500, self._restore_hotspot_if_enabled)
 
         if app_state.config.hide_main_window_on_start:
             self.root.after(150, self._start_hidden_to_tray)
@@ -3203,6 +3334,7 @@ class ServerUI:
         self._current_page = key
         if key == "service":
             self._refresh_main_hotspot_display()
+            self._refresh_url_display()
 
     def _make_card(self, parent, title=None):
         card = ctk.CTkFrame(parent, fg_color=self.BG_CARD, corner_radius=6, border_width=1, border_color=("#e5e5e5", "#404040"))
@@ -3259,11 +3391,15 @@ class ServerUI:
             self._tip["win"] = tw
 
         def _enter(event):
+            if getattr(event, "detail", "") == "NotifyInferior" and self._tip.get("win"):
+                return
             self._hide_tooltip()
             self._tip["text"] = text
             self._tip["after"] = self.root.after(350, _show)
 
         def _leave(event):
+            if getattr(event, "detail", "") == "NotifyInferior":
+                return
             self._hide_tooltip()
 
         widget.bind("<Enter>", _enter, add="+")
@@ -3299,15 +3435,9 @@ class ServerUI:
 
         self.qr_container = ctk.CTkFrame(qr_row, fg_color="transparent")
         self.qr_container.pack(side=tk.LEFT, padx=(0, 14))
-
-        url_col = ctk.CTkFrame(qr_row, fg_color="transparent")
-        url_col.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
-        self.url_list_box = ctk.CTkFrame(url_col, fg_color="transparent")
-        self.url_list_box.pack(fill=tk.X, anchor="w", pady=(4, 0))
-        self._bind_tooltip(qr_row, "扫描二维码，或在浏览器中打开网址")
+        self._bind_tooltip(qr_row, "扫描二维码访问，或点击下方地址复制到浏览器打开")
 
         self._show_qr_placeholder()
-        self._show_url_placeholder()
 
         control_card = self._make_card(page, "服务控制")
         ctrl_row = ctk.CTkFrame(control_card, fg_color="transparent")
@@ -3335,29 +3465,37 @@ class ServerUI:
 
         hotspot_card = self._make_card(page, "热点详情")
 
-        self.hotspot_disabled_frame = ctk.CTkFrame(hotspot_card, fg_color="transparent")
-        self.hotspot_disabled_frame.pack(fill=tk.X, padx=14, pady=(2, 8))
-        ctk.CTkLabel(self.hotspot_disabled_frame, text="未开启热点模式",
-                     text_color=self.TEXT_SECONDARY,
-                     font=ctk.CTkFont(family="Segoe UI", size=13), anchor="w").pack(anchor="w")
-        self._bind_tooltip(self.hotspot_disabled_frame, "可在「设置」页开启热点模式")
+        hs_switch_row = ctk.CTkFrame(hotspot_card, fg_color="transparent")
+        hs_switch_row.pack(fill=tk.X, padx=14, pady=(6, 2))
+        self.hotspot_enabled_var = tk.BooleanVar(value=app_state.config.hotspot_enabled)
+        self.hotspot_switch = ctk.CTkSwitch(
+            hs_switch_row, text="开启热点",
+            variable=self.hotspot_enabled_var, command=self._on_hotspot_toggle,
+            font=ctk.CTkFont(family="Segoe UI", size=13),
+            switch_width=40, switch_height=20,
+        )
+        self.hotspot_switch.pack(side=tk.LEFT)
+        self._bind_tooltip(self.hotspot_switch, "开启后立即创建本机热点，其他设备连接该热点即可访问服务（仅 Windows 10/11）")
+        if not HotspotManager.SUPPORTED:
+            self.hotspot_switch.configure(state="disabled")
+        self.hotspot_status_label = ctk.CTkLabel(
+            hs_switch_row, text="未开启", anchor="e",
+            font=ctk.CTkFont(family="Segoe UI", size=12, weight="bold"),
+            text_color=self.TEXT_SECONDARY)
+        self.hotspot_status_label.pack(side=tk.RIGHT, padx=(0, 2))
 
-        self.hotspot_enabled_frame = ctk.CTkFrame(hotspot_card, fg_color="transparent")
-        hs_row = ctk.CTkFrame(self.hotspot_enabled_frame, fg_color="transparent")
-        hs_row.pack(fill=tk.X, padx=14, pady=(2, 2))
+        ctk.CTkFrame(hotspot_card, height=1, fg_color=("#e5e5e5", "#404040")).pack(fill=tk.X, padx=14, pady=(4, 4))
+
+        hs_row = ctk.CTkFrame(hotspot_card, fg_color="transparent")
+        hs_row.pack(fill=tk.X, padx=14, pady=(0, 2))
         ctk.CTkLabel(hs_row, text="热点名称", width=70, anchor="w",
                      font=ctk.CTkFont(family="Segoe UI", size=13), text_color=self.TEXT_PRIMARY).pack(side=tk.LEFT)
         self.hotspot_main_ssid_label = ctk.CTkLabel(hs_row, text=app_state.config.hotspot_ssid, anchor="w",
                      font=ctk.CTkFont(family="Segoe UI", size=13, weight="bold"), text_color=self.TEXT_PRIMARY)
         self.hotspot_main_ssid_label.pack(side=tk.LEFT, padx=8)
-        self.hotspot_status_label = ctk.CTkLabel(
-            hs_row, text="未开启", text_color=self.TEXT_SECONDARY,
-            font=ctk.CTkFont(family="Segoe UI", size=12, weight="bold"),
-        )
-        self.hotspot_status_label.pack(side=tk.RIGHT)
 
-        hs_row2 = ctk.CTkFrame(self.hotspot_enabled_frame, fg_color="transparent")
-        hs_row2.pack(fill=tk.X, padx=14, pady=(0, 6))
+        hs_row2 = ctk.CTkFrame(hotspot_card, fg_color="transparent")
+        hs_row2.pack(fill=tk.X, padx=14, pady=(0, 2))
         ctk.CTkLabel(hs_row2, text="热点密码", width=70, anchor="w",
                      font=ctk.CTkFont(family="Segoe UI", size=13), text_color=self.TEXT_PRIMARY).pack(side=tk.LEFT)
         self.hotspot_main_pwd_var = tk.StringVar(value="••••••••")
@@ -3370,8 +3508,18 @@ class ServerUI:
                         checkbox_width=16, checkbox_height=16,
                         font=ctk.CTkFont(family="Segoe UI", size=11)).pack(side=tk.LEFT, padx=(8, 0))
 
+        hs_tip = ctk.CTkLabel(
+            hotspot_card, text="热点名称与密码可在「设置」页的「服务与热点」中修改",
+            anchor="w", text_color=self.TEXT_SECONDARY,
+            font=ctk.CTkFont(family="Segoe UI", size=11))
+        hs_tip.pack(fill=tk.X, padx=14, pady=(2, 8))
+
         self._refresh_main_hotspot_display()
-    
+        if not HotspotManager.SUPPORTED:
+            self._set_hotspot_status("当前系统不支持", "#e74c3c")
+        else:
+            self._set_hotspot_status("未开启", self.TEXT_SECONDARY)
+
     def create_settings_page(self):
         self._add_nav_item("settings", "设置", "")
         page = ctk.CTkScrollableFrame(self.page_container, fg_color="transparent", corner_radius=0)
@@ -3380,46 +3528,13 @@ class ServerUI:
         def _divider(parent):
             ctk.CTkFrame(parent, height=1, fg_color=("#e5e5e5", "#3a3a3a")).pack(fill=tk.X, padx=14, pady=6)
 
-        # ---------- 卡片1：服务参数 ----------
-        svc_card = self._make_card(page, "服务参数")
-
-        # 热点凭据
-        hs_row = ctk.CTkFrame(svc_card, fg_color="transparent")
-        hs_row.pack(fill=tk.X, padx=14, pady=(6, 2))
-        ctk.CTkLabel(hs_row, text="热点名称", font=ctk.CTkFont(family="Segoe UI", size=13),
-                     text_color=self.TEXT_PRIMARY).pack(side=tk.LEFT)
-        self.hotspot_ssid_var = tk.StringVar(value=app_state.config.hotspot_ssid)
-        self.hotspot_ssid_entry = ctk.CTkEntry(
-            hs_row, width=140, height=28, corner_radius=4,
-            textvariable=self.hotspot_ssid_var, font=ctk.CTkFont(family="Segoe UI", size=12))
-        self.hotspot_ssid_entry.pack(side=tk.LEFT, padx=(6, 14))
-        self.hotspot_ssid_entry.bind("<KeyRelease>", lambda e: self._on_hotspot_credentials_changed())
-        self.hotspot_ssid_entry.bind("<FocusOut>", lambda e: self._on_hotspot_credentials_changed())
-
-        ctk.CTkLabel(hs_row, text="热点密码", font=ctk.CTkFont(family="Segoe UI", size=13),
-                     text_color=self.TEXT_PRIMARY).pack(side=tk.LEFT)
-        self.hotspot_pwd_var = tk.StringVar(value=app_state.config.hotspot_password)
-        self.hotspot_pwd_entry = ctk.CTkEntry(
-            hs_row, width=130, height=28, corner_radius=4,
-            textvariable=self.hotspot_pwd_var, show="*", font=ctk.CTkFont(family="Segoe UI", size=12))
-        self.hotspot_pwd_entry.pack(side=tk.LEFT, padx=(6, 2))
-        self.hotspot_pwd_entry.bind("<KeyRelease>", lambda e: self._on_hotspot_credentials_changed())
-        self.hotspot_pwd_entry.bind("<FocusOut>", lambda e: self._on_hotspot_credentials_changed())
-
-        self.hotspot_show_var = tk.BooleanVar(value=False)
-        self.hotspot_pwd_toggle = ctk.CTkLabel(
-            hs_row, text="显示", cursor="hand2", width=36,
-            font=ctk.CTkFont(family="Segoe UI", size=12),
-            text_color=self.ACCENT_COLOR)
-        self.hotspot_pwd_toggle.pack(side=tk.LEFT)
-        self.hotspot_pwd_toggle.bind("<Button-1>", lambda e: self._toggle_hotspot_pwd_visibility())
-
-        _divider(svc_card)
+        # ---------- 卡片1：服务与热点 ----------
+        svc_card = self._make_card(page, "服务与热点")
 
         # 端口
         port_row = ctk.CTkFrame(svc_card, fg_color="transparent")
-        port_row.pack(fill=tk.X, padx=14, pady=(0, 2))
-        ctk.CTkLabel(port_row, text="固定端口", width=54, anchor="w",
+        port_row.pack(fill=tk.X, padx=14, pady=(5, 2))
+        ctk.CTkLabel(port_row, text="固定端口", width=72, anchor="w",
                      font=ctk.CTkFont(family="Segoe UI", size=13),
                      text_color=self.TEXT_PRIMARY).pack(side=tk.LEFT)
         self.port_enabled_var = tk.BooleanVar(value=app_state.config.fixed_port_enabled)
@@ -3439,8 +3554,8 @@ class ServerUI:
 
         # 传输限制
         limit_row = ctk.CTkFrame(svc_card, fg_color="transparent")
-        limit_row.pack(fill=tk.X, padx=14, pady=(0, 8))
-        ctk.CTkLabel(limit_row, text="单文件上限", width=54, anchor="w",
+        limit_row.pack(fill=tk.X, padx=14, pady=(0, 6))
+        ctk.CTkLabel(limit_row, text="单文件上限", width=72, anchor="w",
                      font=ctk.CTkFont(family="Segoe UI", size=13),
                      text_color=self.TEXT_PRIMARY).pack(side=tk.LEFT)
         self.max_size_var = tk.StringVar(value=str(app_state.config.max_file_size_mb))
@@ -3455,49 +3570,82 @@ class ServerUI:
                      text_color=self.TEXT_SECONDARY).pack(side=tk.LEFT)
         self._bind_tooltip(self.max_size_spin, f"超过该上限的文件将被拒绝上传（1-{MAX_FILE_SIZE_MB_LIMIT}MB）")
 
+        _divider(svc_card)
+
+        # 热点凭据
+        hs_row = ctk.CTkFrame(svc_card, fg_color="transparent")
+        hs_row.pack(fill=tk.X, padx=14, pady=(0, 6))
+        ctk.CTkLabel(hs_row, text="热点名称", width=72, anchor="w",
+                     font=ctk.CTkFont(family="Segoe UI", size=13),
+                     text_color=self.TEXT_PRIMARY).pack(side=tk.LEFT)
+        self.hotspot_ssid_var = tk.StringVar(value=app_state.config.hotspot_ssid)
+        self.hotspot_ssid_entry = ctk.CTkEntry(
+            hs_row, width=120, height=28, corner_radius=4,
+            textvariable=self.hotspot_ssid_var, font=ctk.CTkFont(family="Segoe UI", size=12))
+        self.hotspot_ssid_entry.pack(side=tk.LEFT, padx=(0, 10))
+        self.hotspot_ssid_entry.bind("<KeyRelease>", lambda e: self._on_hotspot_credentials_changed())
+        self.hotspot_ssid_entry.bind("<FocusOut>", lambda e: self._on_hotspot_credentials_changed())
+
+        ctk.CTkLabel(hs_row, text="密码", font=ctk.CTkFont(family="Segoe UI", size=13),
+                     text_color=self.TEXT_PRIMARY).pack(side=tk.LEFT)
+        self.hotspot_pwd_var = tk.StringVar(value=app_state.config.hotspot_password)
+        self.hotspot_pwd_entry = ctk.CTkEntry(
+            hs_row, width=100, height=28, corner_radius=4,
+            textvariable=self.hotspot_pwd_var, show="*", font=ctk.CTkFont(family="Segoe UI", size=12))
+        self.hotspot_pwd_entry.pack(side=tk.LEFT, padx=(6, 2))
+        self.hotspot_pwd_entry.bind("<KeyRelease>", lambda e: self._on_hotspot_credentials_changed())
+        self.hotspot_pwd_entry.bind("<FocusOut>", lambda e: self._on_hotspot_credentials_changed())
+
+        self.hotspot_show_var = tk.BooleanVar(value=False)
+        self.hotspot_pwd_toggle = ctk.CTkLabel(
+            hs_row, text="显示", cursor="hand2", width=32,
+            font=ctk.CTkFont(family="Segoe UI", size=12),
+            text_color=self.ACCENT_COLOR)
+        self.hotspot_pwd_toggle.pack(side=tk.LEFT)
+        self.hotspot_pwd_toggle.bind("<Button-1>", lambda e: self._toggle_hotspot_pwd_visibility())
+
+        self._bind_tooltip(hs_row, "热点名称不超过 32 个字符，密码 8-63 个字符；\n开启或关闭热点请在「服务」页的「热点详情」中操作")
+        self._refresh_hotspot_input_state()
+
         # ---------- 卡片2：启动与窗口 ----------
         start_card = self._make_card(page, "启动与窗口")
 
         if sys.platform == "win32":
             self.auto_start_windows_var = tk.BooleanVar(value=is_auto_start_enabled())
-            ctk.CTkCheckBox(
+            self._auto_start_windows_cb = ctk.CTkCheckBox(
                 start_card, text="开机自启动软件",
                 variable=self.auto_start_windows_var, command=self._on_auto_start_windows_toggle,
                 font=ctk.CTkFont(family="Segoe UI", size=13),
                 checkbox_width=18, checkbox_height=18,
-            ).pack(fill=tk.X, padx=14, pady=(6, 2))
-
-        self.hotspot_enabled_var = tk.BooleanVar(value=app_state.config.hotspot_enabled)
-        hotspot_cb = ctk.CTkCheckBox(
-            start_card, text="启动服务前自动启动热点",
-            variable=self.hotspot_enabled_var, command=self._on_hotspot_toggle,
-            font=ctk.CTkFont(family="Segoe UI", size=13),
-            checkbox_width=18, checkbox_height=18,
-        )
-        hotspot_cb.pack(fill=tk.X, padx=14, pady=(1, 2))
-        self._bind_tooltip(hotspot_cb, "启动后其他设备可直接连接本机热点（仅 Windows 10/11）")
+            )
+            self._auto_start_windows_cb.pack(fill=tk.X, padx=14, pady=(5, 2))
+            self._bind_tooltip(self._auto_start_windows_cb, "登录 Windows 后自动运行本程序")
 
         self.auto_start_var = tk.BooleanVar(value=app_state.config.auto_start_server)
-        ctk.CTkCheckBox(
-            start_card, text="打开软件时自动启动服务",
+        self._auto_start_cb = ctk.CTkCheckBox(
+            start_card, text="启动时自动开启服务",
             variable=self.auto_start_var, command=self._on_auto_start_toggle,
             font=ctk.CTkFont(family="Segoe UI", size=13),
             checkbox_width=18, checkbox_height=18,
-        ).pack(fill=tk.X, padx=14, pady=(1, 2))
+        )
+        self._auto_start_cb.pack(fill=tk.X, padx=14, pady=(1, 2))
+        self._bind_tooltip(self._auto_start_cb, "程序启动后自动开启文件传输服务，无需手动点击")
 
         self.hide_main_window_var = tk.BooleanVar(value=app_state.config.hide_main_window_on_start)
-        ctk.CTkCheckBox(
-            start_card, text="启动时隐藏主窗口（直接进入系统托盘）",
+        self._hide_window_cb = ctk.CTkCheckBox(
+            start_card, text="启动时隐藏主窗口",
             variable=self.hide_main_window_var, command=self._on_hide_main_window_toggle,
             font=ctk.CTkFont(family="Segoe UI", size=13),
             checkbox_width=18, checkbox_height=18,
-        ).pack(fill=tk.X, padx=14, pady=(1, 4))
+        )
+        self._hide_window_cb.pack(fill=tk.X, padx=14, pady=(1, 4))
+        self._bind_tooltip(self._hide_window_cb, "启动后不显示主窗口，直接进入系统托盘运行")
 
         _divider(start_card)
 
         close_row = ctk.CTkFrame(start_card, fg_color="transparent")
-        close_row.pack(fill=tk.X, padx=14, pady=(0, 8))
-        ctk.CTkLabel(close_row, text="点击“关闭窗口”后：", width=90, anchor="w",
+        close_row.pack(fill=tk.X, padx=14, pady=(0, 6))
+        ctk.CTkLabel(close_row, text="关闭窗口时", width=72, anchor="w",
                      font=ctk.CTkFont(family="Segoe UI", size=13),
                      text_color=self.TEXT_PRIMARY).pack(side=tk.LEFT)
         self.close_action_var = tk.BooleanVar(value=app_state.config.minimize_to_tray_on_close)
@@ -3515,13 +3663,14 @@ class ServerUI:
             font=ctk.CTkFont(family="Segoe UI", size=13),
             radiobutton_width=18, radiobutton_height=18,
         ).pack(side=tk.LEFT)
+        self._bind_tooltip(close_row, "点击窗口关闭按钮时的行为：最小化到托盘可让服务继续运行")
 
         # ---------- 卡片3：外观 ----------
         look_card = self._make_card(page, "外观")
 
         font_row = ctk.CTkFrame(look_card, fg_color="transparent")
-        font_row.pack(fill=tk.X, padx=14, pady=(6, 2))
-        ctk.CTkLabel(font_row, text="界面字体", width=70, anchor="w",
+        font_row.pack(fill=tk.X, padx=14, pady=(5, 6))
+        ctk.CTkLabel(font_row, text="界面字体", width=72, anchor="w",
                      font=ctk.CTkFont(family="Segoe UI", size=13),
                      text_color=self.TEXT_PRIMARY).pack(side=tk.LEFT)
 
@@ -3571,12 +3720,13 @@ class ServerUI:
 
         self._font_family_var.trace_add("write", lambda *a: self._on_font_changed())
         self._font_size_var.trace_add("write", lambda *a: self._on_font_changed())
+        self._bind_tooltip(font_row, "修改字体或字号后需重启应用才能生效")
 
         # ---------- 卡片4：关于与更新 ----------
         about_card = self._make_card(page, "关于与更新")
 
         ver_row = ctk.CTkFrame(about_card, fg_color="transparent")
-        ver_row.pack(fill=tk.X, padx=14, pady=(6, 2))
+        ver_row.pack(fill=tk.X, padx=14, pady=(5, 2))
         ctk.CTkLabel(ver_row, text=f"版本 {APP_VERSION}", anchor="w",
                      font=ctk.CTkFont(family="Segoe UI", size=13, weight="bold"),
                      text_color=self.TEXT_PRIMARY).pack(side=tk.LEFT)
@@ -3595,20 +3745,22 @@ class ServerUI:
             font=ctk.CTkFont(family="Segoe UI", size=11))
         self.update_last_check_label.pack(side=tk.RIGHT)
 
+        opt_row = ctk.CTkFrame(about_card, fg_color="transparent")
+        opt_row.pack(fill=tk.X, padx=14, pady=(2, 6))
         self.auto_update_var = tk.BooleanVar(value=app_state.config.auto_update_enabled)
-        ctk.CTkCheckBox(
-            about_card, text="启动时自动检查更新",
+        self._auto_update_cb = ctk.CTkCheckBox(
+            opt_row, text="启动时自动检查更新",
             variable=self.auto_update_var, command=self._on_auto_update_toggle,
             font=ctk.CTkFont(family="Segoe UI", size=13),
             checkbox_width=18, checkbox_height=18,
-        ).pack(fill=tk.X, padx=14, pady=(2, 2))
+        )
+        self._auto_update_cb.pack(side=tk.LEFT)
+        self._bind_tooltip(self._auto_update_cb, "启动时自动检查是否有新版本可用")
 
-        link_row = ctk.CTkFrame(about_card, fg_color="transparent")
-        link_row.pack(fill=tk.X, padx=14, pady=(2, 8))
         repo_link = ctk.CTkLabel(
-            link_row, text="查看项目主页", text_color=self.ACCENT_COLOR,
+            opt_row, text="查看项目主页", text_color=self.ACCENT_COLOR,
             cursor="hand2", font=ctk.CTkFont(family="Segoe UI", size=12, underline=True))
-        repo_link.pack(side=tk.LEFT)
+        repo_link.pack(side=tk.RIGHT)
         repo_link.bind("<Button-1>", lambda e: webbrowser.open(GITEE_REPO_URL))
 
     def _on_font_changed(self):
@@ -3646,7 +3798,19 @@ class ServerUI:
     def _restart_app(self):
         import subprocess
         try:
-            subprocess.Popen([sys.executable] + sys.argv)
+            if getattr(sys, "frozen", False):
+                cmd = [sys.executable] + sys.argv[1:]
+                subprocess.Popen(
+                    cmd, close_fds=True, env=self._clean_pyi_env(),
+                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                )
+            else:
+                subprocess.Popen([sys.executable] + sys.argv)
+        except Exception:
+            pass
+        try:
+            if self._tray:
+                self._tray.stop()
         except Exception:
             pass
         self.root.destroy()
@@ -3875,28 +4039,54 @@ class ServerUI:
         self.root.update()
         logger.append(f"地址已复制到剪贴板: {target}", "INFO")
 
+    def _set_hotspot_status(self, text: str, color):
+        if hasattr(self, "hotspot_status_label"):
+            self.hotspot_status_label.configure(text=text, text_color=color)
+
+    def _hotspot_alert(self, title: str, message: str):
+        if getattr(self, "_ui_visible", True):
+            messagebox.showerror(title, message)
+        else:
+            self._tray.notify(message, title)
+
     def _refresh_hotspot_input_state(self):
+        """同步凭据输入与开关的可用状态（凭据始终可编辑，仅系统不支持时禁用开关）。"""
         if hasattr(self, "hotspot_ssid_entry"):
             self.hotspot_ssid_entry.configure(state="normal")
         if hasattr(self, "hotspot_pwd_entry"):
             self.hotspot_pwd_entry.configure(state="normal")
+        if hasattr(self, "hotspot_pwd_toggle"):
+            self.hotspot_pwd_toggle.configure(text_color=self.ACCENT_COLOR)
+        if hasattr(self, "hotspot_switch") and not HotspotManager.SUPPORTED:
+            self.hotspot_switch.configure(state="disabled")
 
     def _on_hotspot_toggle(self):
-        enabled = self.hotspot_enabled_var.get()
-        app_state.config.hotspot_enabled = enabled
-        self._refresh_hotspot_input_state()
-        self._refresh_main_hotspot_display()
+        enabled = bool(self.hotspot_enabled_var.get())
         if enabled and not HotspotManager.SUPPORTED:
-            messagebox.showwarning("热点模式", "热点功能仅支持 Windows 10/11 系统，当前系统不可用")
-        if getattr(self, "server_running", False):
-            if enabled and HotspotManager.SUPPORTED:
-                ok, _ = self._try_start_hotspot()
-                if not ok:
-                    self.hotspot_enabled_var.set(False)
-                    app_state.config.hotspot_enabled = False
-            elif not enabled:
-                self._cleanup_hotspot()
-            self._refresh_url_display()
+            self.hotspot_enabled_var.set(False)
+            app_state.config.hotspot_enabled = False
+            self._set_hotspot_status("当前系统不支持", "#e74c3c")
+            self._hotspot_alert("热点模式", "热点功能仅支持 Windows 10/11 系统，当前系统不可用")
+            return
+        app_state.config.hotspot_enabled = enabled
+        self._refresh_main_hotspot_display()
+        self._tray.update_menu()
+        if enabled:
+            self._set_hotspot_status("开启中...", "#f39c12")
+            self._start_hotspot_async(
+                on_success=self._on_hotspot_started,
+                on_failure=self._on_hotspot_start_failed,
+            )
+        else:
+            self._set_hotspot_status("关闭中...", self.TEXT_SECONDARY)
+            self._stop_hotspot_async()
+
+    def _tray_toggle_hotspot(self):
+        if not HotspotManager.SUPPORTED:
+            self._tray.notify("当前系统不支持热点功能", APP_NAME)
+            return
+        self.hotspot_enabled_var.set(not bool(app_state.config.hotspot_enabled))
+        self._on_hotspot_toggle()
 
     def _toggle_hotspot_pwd_visibility(self):
         self.hotspot_show_var.set(not self.hotspot_show_var.get())
@@ -3917,16 +4107,10 @@ class ServerUI:
         self._update_main_pwd_label()
 
     def _refresh_main_hotspot_display(self):
-        if not hasattr(self, "hotspot_disabled_frame"):
+        if not hasattr(self, "hotspot_main_ssid_label"):
             return
-        if app_state.config.hotspot_enabled:
-            self.hotspot_disabled_frame.pack_forget()
-            self.hotspot_enabled_frame.pack(fill=tk.X)
-            self.hotspot_main_ssid_label.configure(text=app_state.config.hotspot_ssid)
-            self._update_main_pwd_label()
-        else:
-            self.hotspot_enabled_frame.pack_forget()
-            self.hotspot_disabled_frame.pack(fill=tk.X, padx=14, pady=(2, 8))
+        self.hotspot_main_ssid_label.configure(text=app_state.config.hotspot_ssid or "—")
+        self._update_main_pwd_label()
 
     def _on_hotspot_credentials_changed(self):
         ssid = self.hotspot_ssid_var.get().strip()
@@ -3936,45 +4120,119 @@ class ServerUI:
         if pwd and 8 <= len(pwd) <= 63:
             app_state.config.hotspot_password = pwd
         self._refresh_main_hotspot_display()
+        if getattr(self, "hotspot_started_by_us", False):
+            logger.append("热点配置已修改，重新开启热点后生效", "INFO")
 
-    def _try_start_hotspot(self):
-        """开启热点，返回 (是否成功, 成功时为热点 IP)。失败时回退到普通局域网模式。"""
+    def _validate_hotspot_credentials(self) -> tuple[str, str, str]:
         if not HotspotManager.SUPPORTED:
-            messagebox.showwarning("热点模式", "热点功能仅支持 Windows 10/11 系统，将使用普通局域网模式")
-            logger.append("当前系统不支持热点，使用普通局域网模式", "WARN")
-            return False, None
+            return "", "", "热点功能仅支持 Windows 10/11 系统，当前系统不可用"
         ssid = self.hotspot_ssid_var.get().strip()
         pwd = self.hotspot_pwd_var.get()
         if not ssid or len(ssid) > 32:
-            messagebox.showerror("错误", "热点名称不能为空且不超过 32 个字符")
-            return False, None
+            return "", "", "热点名称不能为空且不超过 32 个字符"
         if not pwd or len(pwd) < 8 or len(pwd) > 63:
-            messagebox.showerror("错误", "热点密码需为 8-63 个字符")
-            return False, None
+            return "", "", "热点密码需为 8-63 个字符"
+        return ssid, pwd, ""
+
+    def _start_hotspot_async(self, on_success, on_failure):
+        """后台开启热点，避免 PowerShell 调用阻塞 Tk 主线程。"""
+        ssid, pwd, err = self._validate_hotspot_credentials()
+        if err:
+            on_failure(err)
+            return
         app_state.config.hotspot_ssid = ssid
         app_state.config.hotspot_password = pwd
-        self.status_text.configure(text="正在开启热点...", text_color="#f39c12")
-        self.root.update()
-        ok, result = self.hotspot_manager.start(ssid, pwd)
-        if ok:
-            ip = result
-            self.hotspot_started_by_us = True
-            self.hotspot_status_label.configure(text=f"已开启 · {ssid}", text_color="#27ae60")
-            logger.append(f"热点已开启：{ssid}（{ip}）", "SUCCESS")
-            return True, ip
-        self.hotspot_status_label.configure(text="开启失败", text_color="#e74c3c")
-        messagebox.showerror("开启热点失败", result + "\n\n将自动回退到普通局域网模式（如有可用网络）。")
-        logger.append(f"开启热点失败：{result}", "ERROR")
-        return False, None
+        self._hotspot_busy = True
+        self._hotspot_gen += 1
+        gen = self._hotspot_gen
 
-    def _cleanup_hotspot(self):
-        if getattr(self, "hotspot_started_by_us", False):
-            logger.append("正在关闭热点...", "WARN")
-            self.hotspot_manager.stop()
+        def _worker():
+            was_on = False
+            try:
+                was_on = self.hotspot_manager.probe().get("state") == "On"
+            except Exception:
+                pass
+            ok, result = self.hotspot_manager.start(ssid, pwd)
+            if gen != self._hotspot_gen:
+                if ok:
+                    self.hotspot_manager.stop()
+                return
+            if ok:
+                self.hotspot_started_by_us = not was_on
+                self.root.after(0, lambda: on_success(result))
+            else:
+                self.root.after(0, lambda: on_failure(result))
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _stop_hotspot_async(self):
+        self._hotspot_gen += 1
+        if not getattr(self, "hotspot_started_by_us", False):
+            self._hotspot_busy = False
+            self._set_hotspot_status("未开启", self.TEXT_SECONDARY)
+            self._tray.update_menu()
+            self._refresh_url_display()
+            return
+        logger.append("正在关闭热点...", "WARN")
+        self._hotspot_busy = True
+
+        def _worker():
+            try:
+                self.hotspot_manager.stop()
+            except Exception:
+                pass
             self.hotspot_started_by_us = False
-            if hasattr(self, "hotspot_status_label"):
-                self.hotspot_status_label.configure(text="未开启", text_color=self.TEXT_SECONDARY)
-            logger.append("热点已关闭", "INFO")
+            self.root.after(0, self._on_hotspot_stopped)
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _on_hotspot_stopped_ui(self):
+        self._set_hotspot_status("未开启", self.TEXT_SECONDARY)
+        if hasattr(self, "_tray"):
+            self._tray.update_menu()
+        logger.append("热点已关闭", "INFO")
+
+    def _on_hotspot_stopped(self):
+        self._hotspot_busy = False
+        self._on_hotspot_stopped_ui()
+        self._refresh_url_display()
+
+    def _on_hotspot_started(self, ip: str):
+        self._hotspot_busy = False
+        self._set_hotspot_status(f"已开启 · {app_state.config.hotspot_ssid}", "#27ae60")
+        self._tray.update_menu()
+        logger.append(f"热点已开启：{app_state.config.hotspot_ssid}（{ip}）", "SUCCESS")
+        self._refresh_url_display(ip)
+
+    def _on_hotspot_start_failed(self, err: str):
+        self._hotspot_busy = False
+        logger.append(f"开启热点失败：{err}", "ERROR")
+        self.hotspot_enabled_var.set(False)
+        app_state.config.hotspot_enabled = False
+        self._tray.update_menu()
+        self._set_hotspot_status("开启失败", "#e74c3c")
+        self._refresh_main_hotspot_display()
+        self._hotspot_alert("开启热点失败", err)
+        self._refresh_url_display()
+
+    def _restore_hotspot_if_enabled(self):
+        if not HotspotManager.SUPPORTED or not app_state.config.hotspot_enabled:
+            return
+        if getattr(self, "_hotspot_busy", False):
+            return
+        self._set_hotspot_status("开启中...", "#f39c12")
+        self._start_hotspot_async(
+            on_success=self._on_hotspot_started,
+            on_failure=self._on_hotspot_restore_failed,
+        )
+
+    def _on_hotspot_restore_failed(self, err: str):
+        self._hotspot_busy = False
+        logger.append(f"恢复热点失败：{err}", "WARN")
+        self.hotspot_enabled_var.set(False)
+        app_state.config.hotspot_enabled = False
+        self._tray.update_menu()
+        self._set_hotspot_status("未开启", self.TEXT_SECONDARY)
 
     def start_server(self):
         if self.server_running:
@@ -3990,19 +4248,21 @@ class ServerUI:
                 return
         else:
             port = find_available_port()
-        
-        hotspot_ip = ""
-        if app_state.config.hotspot_enabled:
-            ok, hotspot_ip = self._try_start_hotspot()
-            if not (ok and hotspot_ip):
-                hotspot_ip = ""
-                logger.append("热点启动失败，回退到普通局域网模式", "WARN")
+
+        self._do_start_server(port)
+
+    def _do_start_server(self, port, hotspot_ip: str = ""):
         local_ips = self._build_display_ips(hotspot_ip)
+        if not local_ips:
+            self.start_button.configure(state="normal")
+            self.status_text.configure(text="未启动", text_color="#e74c3c")
+            logger.append("未检测到可用的局域网地址，请检查网络连接", "ERROR")
+            messagebox.showerror("无法启动", "未检测到可用的局域网地址，请连接网络或开启热点后重试")
+            return
         self.urls = [f"http://{ip}:{port}" for ip in local_ips]
         self.url = self.urls[0]
         self.current_port = port
         
-        self._show_url_list(self.urls)
         self.dir_label.configure(text=self._truncate_path(app_state.config.save_directory))
         
         if self.port_enabled_var.get():
@@ -4048,7 +4308,6 @@ class ServerUI:
         self.start_button.configure(state="normal")
         self.stop_button.configure(state="disabled")
         self.status_text.configure(text="已停止", text_color="#e74c3c")
-        self._show_url_placeholder()
         self._show_qr_placeholder()
         self._tray.update_menu()
         self._tray.update_tooltip()
@@ -4080,16 +4339,14 @@ class ServerUI:
                     _thread_ref.join(timeout=3)
             except Exception:
                 pass
-            try:
-                self._cleanup_hotspot()
-            except Exception:
-                pass
             self.root.after(0, self._finish_stop_server)
 
         import threading
         threading.Thread(target=_do_join_and_cleanup, daemon=True).start()
 
     def _signal_server_stop(self):
+        self._hotspot_gen += 1
+        self._stop_hotspot_on_exit()
         if self._server is not None:
             try:
                 self._server.should_exit = True
@@ -4099,81 +4356,85 @@ class ServerUI:
         self.server_thread = None
         self.server_running = False
 
+    def _stop_hotspot_on_exit(self):
+        if getattr(self, "hotspot_started_by_us", False):
+            logger.append("正在关闭热点...", "WARN")
+            self.hotspot_manager.stop_async()
+            self.hotspot_started_by_us = False
+
     def _finish_stop_server(self):
         self.start_button.configure(state="normal")
         self.stop_button.configure(state="disabled")
         self.status_text.configure(text="已停止", text_color="#e74c3c")
-        self._show_url_placeholder()
         self._show_qr_placeholder()
         logger.append("服务已停止", "INFO")
         self._tray.update_menu()
         self._tray.update_tooltip()
     
-    def _show_url_placeholder(self):
-        for w in self.url_list_box.winfo_children():
-            w.destroy()
-        ctk.CTkLabel(self.url_list_box, text="点击「启动服务」开始", font=ctk.CTkFont(family="Segoe UI", size=14, weight="bold"), text_color=self.ACCENT_COLOR, anchor="w").pack(anchor="w")
-    
     def _build_display_ips(self, hotspot_ip: str = "") -> list[str]:
         """根据 config.hotspot_enabled 构造应展示的本机 IP 列表。
-        - 启用热点：hotspot_ip 置于列表首位（调用方在启动成功后传入）。
-        - 未启用：即便系统中正运行/残留着热点，其地址也会被排除，不展示。"""
-        if not hotspot_ip and not app_state.config.hotspot_enabled and HotspotManager.SUPPORTED:
-            detected = self.hotspot_manager.get_ip()
-            if detected:
-                hotspot_ip = detected
+        - 启用热点：热点地址置于列表首位，其余为本机局域网地址。
+        - 未启用：过滤掉热点/虚拟网卡地址，仅展示局域网地址。"""
+        enabled = app_state.config.hotspot_enabled
+        hotspot_ips = _get_hotspot_ips_from_adapters()
+        if not hotspot_ip and enabled and hotspot_ips:
+            hotspot_ip = hotspot_ips[0]
+        hotspot_set = set(hotspot_ips)
+        if hotspot_ip:
+            hotspot_set.add(hotspot_ip)
+        self._display_hotspot_ip = hotspot_ip if enabled else ""
+
         local_ips: list[str] = []
-        if app_state.config.hotspot_enabled and hotspot_ip:
+        if enabled and hotspot_ip:
             local_ips.append(hotspot_ip)
         for ip in get_all_local_ips():
-            if not app_state.config.hotspot_enabled and hotspot_ip and ip == hotspot_ip:
+            if not enabled and ip in hotspot_set:
                 continue
             if ip not in local_ips:
                 local_ips.append(ip)
         if not local_ips:
-            local_ips.append(get_local_ip())
+            fallback = get_local_ip()
+            if _is_valid_lan_ip(fallback) and (enabled or fallback not in hotspot_set):
+                local_ips.append(fallback)
         return local_ips
 
-    def _refresh_url_display(self):
+    def _refresh_url_display(self, hotspot_ip: str = ""):
         """服务运行中依据当前配置刷新地址列表与二维码（不重启服务）。"""
         if not getattr(self, "server_running", False) or not getattr(self, "current_port", None):
             return
-        hotspot_ip = ""
-        if app_state.config.hotspot_enabled and HotspotManager.SUPPORTED:
-            hotspot_ip = self.hotspot_manager.get_ip() or ""
         local_ips = self._build_display_ips(hotspot_ip)
+        if not local_ips:
+            self.urls = []
+            self.url = ""
+            self._show_qr_placeholder()
+            self._tray.update_menu()
+            self._tray.update_tooltip()
+            return
         self.urls = [f"http://{ip}:{self.current_port}" for ip in local_ips]
         self.url = self.urls[0] if self.urls else ""
-        self._show_url_list(self.urls)
         self._show_qr_codes(self.urls)
         self._tray.update_menu()
         self._tray.update_tooltip()
 
-    def _show_url_list(self, urls: list[str]):
-        for w in self.url_list_box.winfo_children():
-            w.destroy()
-        for idx, url in enumerate(urls, start=1):
-            lbl = ctk.CTkLabel(self.url_list_box, text=f"{_circled_index(idx)} {url}", font=ctk.CTkFont(family="Segoe UI", size=14, weight="bold"), text_color=("black", "white"), cursor="hand2", anchor="w")
-            lbl.pack(anchor="w", pady=1)
-            lbl.bind("<Button-1>", lambda e, u=url: self.copy_url(u))
-            self._bind_tooltip(lbl, "点击复制到剪贴板")
-    
     def _reset_qr_container(self):
         for w in self.qr_container.winfo_children():
             w.destroy()
     
     def _show_qr_placeholder(self):
         self._reset_qr_container()
-        box = ctk.CTkFrame(self.qr_container, width=120, height=150, corner_radius=6, fg_color=("#f0f0f0", "#3a3a3a"))
+        box = ctk.CTkFrame(self.qr_container, width=136, height=152, corner_radius=6, fg_color=("#f0f0f0", "#3a3a3a"))
         box.pack(side=tk.LEFT)
         box.pack_propagate(False)
         ctk.CTkLabel(box, text="启动服务后\n显示二维码", text_color=self.TEXT_SECONDARY, font=ctk.CTkFont(family="Segoe UI", size=11)).place(relx=0.5, rely=0.5, anchor="center")
     
     def _show_qr_codes(self, urls: list[str]):
         self._reset_qr_container()
-        for idx, url in enumerate(urls, start=1):
-            ip = url.split("//")[-1].split(":")[0]
-            box = ctk.CTkFrame(self.qr_container, width=120, height=150, corner_radius=6, fg_color=("#f0f0f0", "#3a3a3a"))
+        hotspot_ip = getattr(self, "_display_hotspot_ip", "")
+        for url in urls:
+            addr = url.split("//")[-1]
+            ip = addr.split(":")[0]
+            suffix = "（热点）" if hotspot_ip and ip == hotspot_ip else ""
+            box = ctk.CTkFrame(self.qr_container, width=136, height=152, corner_radius=6, fg_color=("#f0f0f0", "#3a3a3a"))
             box.pack(side=tk.LEFT, padx=(0, 10))
             box.pack_propagate(False)
             try:
@@ -4184,12 +4445,15 @@ class ServerUI:
                 lbl.pack(pady=(6, 0))
             except Exception as e:
                 logger.append(f"生成二维码失败: {e}", "ERROR")
-            ctk.CTkLabel(
+            addr_lbl = ctk.CTkLabel(
                 box,
-                text=f"{_circled_index(idx)} {ip}",
+                text=f"{addr}{suffix}",
                 font=ctk.CTkFont(family="Segoe UI", size=11, weight="bold"),
-                text_color=self.TEXT_PRIMARY,
-            ).pack(pady=(4, 0))
+                text_color=self.TEXT_PRIMARY, cursor="hand2", wraplength=128,
+            )
+            addr_lbl.pack(pady=(4, 0))
+            addr_lbl.bind("<Button-1>", lambda e, u=url: self.copy_url(u))
+            self._bind_tooltip(addr_lbl, "点击复制到剪贴板")
         logger.append(f"二维码已生成（共 {len(urls)} 个）", "SUCCESS")
     
     def _on_auto_update_toggle(self):
@@ -4236,6 +4500,7 @@ class ServerUI:
 
     def _minimize_to_tray(self):
         try:
+            self._ui_visible = False
             self.root.withdraw()
             self._tray.update_menu()
             self._tray.update_tooltip()
@@ -4247,6 +4512,7 @@ class ServerUI:
 
     def _hide_to_tray(self):
         try:
+            self._ui_visible = False
             self.root.withdraw()
             self._tray.update_menu()
             self._tray.update_tooltip()
@@ -4254,6 +4520,7 @@ class ServerUI:
             pass
 
     def _force_quit_from_tray(self):
+        self._net_watch_stop = True
         self._signal_server_stop()
         self._tray.stop()
         try:
@@ -4287,7 +4554,53 @@ class ServerUI:
         if app_state.config.auto_start_server and not self.server_running:
             logger.append("已开启自动启动，正在启动服务...", "INFO")
             self.start_server()
-    
+
+    def _start_network_watch(self):
+        """启动网卡状态监听线程，用于同步系统侧手动开关热点等变化。"""
+        if self._net_watch_started or sys.platform != "win32":
+            return
+        self._net_watch_started = True
+        self._net_watch_stop = False
+        threading.Thread(target=self._network_watch_loop, daemon=True).start()
+
+    def _network_watch_loop(self):
+        while not self._net_watch_stop:
+            try:
+                if not (getattr(self, "server_running", False) or self._ui_visible):
+                    time.sleep(_NET_WATCH_INTERVAL)
+                    continue
+                entries = _scan_win_adapters(ttl=0.0)
+                sig = tuple(sorted(entries))
+                if self._net_watch_sig is None:
+                    self._net_watch_sig = sig
+                elif sig != self._net_watch_sig:
+                    prev = self._net_watch_sig
+                    self._net_watch_sig = sig
+                    prev_hotspot = any(kind == "hotspot" for _, kind in prev)
+                    cur_hotspot = any(kind == "hotspot" for _, kind in entries)
+                    self.root.after(0, lambda: self._on_network_changed(prev_hotspot, cur_hotspot))
+            except Exception:
+                pass
+            time.sleep(_NET_WATCH_INTERVAL)
+
+    def _on_network_changed(self, prev_hotspot: bool, cur_hotspot: bool):
+        """主线程处理网络变化：热点被系统/外部开关后同步开关与展示状态。"""
+        if getattr(self, "_hotspot_busy", False):
+            return
+        if cur_hotspot and app_state.config.hotspot_enabled:
+            self._set_hotspot_status(f"已开启", "#27ae60")
+        elif prev_hotspot and not cur_hotspot:
+            if app_state.config.hotspot_enabled:
+                self.hotspot_started_by_us = False
+                self.hotspot_enabled_var.set(False)
+                app_state.config.hotspot_enabled = False
+                self._on_hotspot_stopped_ui()
+                logger.append("检测到热点已被系统关闭，开关已同步关闭", "INFO")
+            else:
+                logger.append("检测到热点已关闭，已刷新地址列表", "INFO")
+        self._refresh_main_hotspot_display()
+        self._refresh_url_display()
+
     def _check_update_async(self):
         threading.Thread(target=self._check_update_thread, args=(True,), daemon=True).start()
     
@@ -4697,6 +5010,7 @@ class ServerUI:
             self._hide_to_tray()
             return
 
+        self._net_watch_stop = True
         if self.server_running:
             if messagebox.askokcancel("确认", "服务正在运行，确定要退出吗？"):
                 self._signal_server_stop()
