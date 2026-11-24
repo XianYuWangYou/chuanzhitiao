@@ -37,10 +37,11 @@ from PIL import Image, ImageOps
 
 import pystray
 import winreg
+import ctypes
 
 MAX_FILE_SIZE_MB_DEFAULT = 500
 MAX_FILE_SIZE_MB_LIMIT = 10240
-APP_VERSION = "20261122"
+APP_VERSION = "20261124"
 APP_NAME = "传纸条"
 APP_SUBTITLE = "局域网快传"
 APP_FULL_NAME = f"{APP_NAME} · {APP_SUBTITLE}"
@@ -2726,6 +2727,182 @@ def is_port_available(port: int) -> bool:
             return False
 
 # ============================================================
+# 网络访问自检（公用网络 + 防火墙拦截会让手机端报 ERR_TIMED_OUT）
+# ============================================================
+
+_FIREWALL_RULE_NAME = f"{APP_NAME} {APP_SUBTITLE}"
+
+NET_CHECK_PS_SCRIPT = r'''param([string]$Ips = "")
+$ErrorActionPreference = "SilentlyContinue"
+try { [Console]::OutputEncoding = [System.Text.Encoding]::UTF8 } catch {}
+$fwPublic = $false
+$fw = Get-NetFirewallProfile -Name Public
+if ($fw) { $fwPublic = [bool]$fw.Enabled }
+$items = @()
+foreach ($ip in ($Ips -split ",")) {
+    $ip = $ip.Trim()
+    if (-not $ip) { continue }
+    $addr = Get-NetIPAddress -AddressFamily IPv4 | Where-Object { $_.IPAddress -eq $ip } | Select-Object -First 1
+    if (-not $addr) { continue }
+    $prof = Get-NetConnectionProfile -InterfaceIndex $addr.InterfaceIndex | Select-Object -First 1
+    $items += [pscustomobject]@{
+        ip       = $ip
+        index    = [int]$addr.InterfaceIndex
+        alias    = [string]$addr.InterfaceAlias
+        profile  = $(if ($prof) { [string]$prof.Name } else { "" })
+        category = $(if ($prof) { [string]$prof.NetworkCategory } else { "Unknown" })
+    }
+}
+[pscustomobject]@{
+    firewallPublic = $fwPublic
+    adapters       = @($items)
+} | ConvertTo-Json -Depth 4 -Compress
+'''
+
+NET_FIX_PS_SCRIPT = r'''param(
+    [string]$Indexes = "",
+    [string]$AppPath = "",
+    [string]$ResultPath = ""
+)
+$ErrorActionPreference = "Continue"
+$lines = @()
+$ok = $true
+foreach ($idx in ($Indexes -split ",")) {
+    $idx = $idx.Trim()
+    if (-not $idx) { continue }
+    try {
+        Set-NetConnectionProfile -InterfaceIndex ([int]$idx) -NetworkCategory Private -ErrorAction Stop
+        $lines += "OK|网卡 $idx 已设为专用网络"
+    } catch {
+        $ok = $false
+        $lines += "ERR|网卡 $idx 设置失败：$($_.Exception.Message)"
+    }
+}
+if ($AppPath) {
+    try {
+        Get-NetFirewallRule -DisplayName "@RULE@" -ErrorAction SilentlyContinue | Remove-NetFirewallRule -ErrorAction SilentlyContinue
+        New-NetFirewallRule -DisplayName "@RULE@" -Direction Inbound -Action Allow -Profile Any -Program $AppPath -ErrorAction Stop | Out-Null
+        $lines += "OK|已添加入站放行规则"
+    } catch {
+        $ok = $false
+        $lines += "ERR|添加防火墙规则失败：$($_.Exception.Message)"
+    }
+}
+$head = $(if ($ok) { "OK" } else { "ERR" })
+$text = $head
+foreach ($l in $lines) { $text = $text + "`n" + $l }
+Set-Content -LiteralPath $ResultPath -Value $text -Encoding UTF8
+'''
+
+
+def _write_ps_script(name: str, content: str) -> str | None:
+    """把 PowerShell 脚本写入临时文件（带 BOM，避免 PS 5.1 按 GBK 解码中文乱码）"""
+    path = os.path.join(tempfile.gettempdir(), f"{APP_ID}_{name}.ps1")
+    try:
+        with open(path, "w", encoding="utf-8-sig") as f:
+            f.write(content)
+        return path
+    except Exception:
+        return None
+
+
+def _run_net_ps(script: str, args: list[str], timeout: float = 8.0) -> dict | None:
+    """执行 PowerShell 脚本并把 stdout 解析为 JSON，失败返回 None"""
+    if sys.platform != "win32":
+        return None
+    path = _write_ps_script("netcheck", script)
+    if not path:
+        return None
+    cmd = ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", path] + args
+    try:
+        creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        proc = subprocess.run(cmd, capture_output=True, timeout=timeout,
+                              creationflags=creationflags)
+    except Exception:
+        return None
+    raw = proc.stdout or b""
+    text = ""
+    for enc in ("utf-8-sig", "gbk"):
+        try:
+            text = raw.decode(enc)
+            break
+        except Exception:
+            continue
+    text = text.strip()
+    if not text:
+        return None
+    try:
+        return json.loads(text)
+    except Exception:
+        return None
+
+
+def check_lan_access(ips: list[str]) -> dict:
+    """检测展示用 IP 所在网卡的网络类别与公用防火墙状态。
+    返回 {"checked": bool, "firewall_public": bool, "public": [网卡信息...]}"""
+    result = {"checked": False, "firewall_public": False, "public": []}
+    if sys.platform != "win32" or not ips:
+        return result
+    data = _run_net_ps(NET_CHECK_PS_SCRIPT, ["-Ips", ",".join(ips)])
+    if not isinstance(data, dict):
+        return result
+    result["checked"] = True
+    result["firewall_public"] = bool(data.get("firewallPublic"))
+    adapters = data.get("adapters") or []
+    if isinstance(adapters, dict):
+        adapters = [adapters]
+    for a in adapters:
+        if isinstance(a, dict) and str(a.get("category", "")).lower() == "public":
+            result["public"].append(a)
+    return result
+
+
+def fix_lan_access(indexes: list[int], timeout: float = 60.0) -> tuple[bool, str]:
+    """提权把指定网卡改为专用网络，并为当前程序添加入站放行规则。
+    通过 UAC 提权运行 PowerShell，结果写入临时文件后轮询读取。"""
+    if sys.platform != "win32":
+        return False, "仅支持 Windows 系统"
+    if not indexes:
+        return False, "未找到需要修复的网卡"
+    script = NET_FIX_PS_SCRIPT.replace("@RULE@", _FIREWALL_RULE_NAME)
+    script_path = _write_ps_script("netfix", script)
+    if not script_path:
+        return False, "写入修复脚本失败"
+    result_path = os.path.join(tempfile.gettempdir(), f"{APP_ID}_netfix.txt")
+    try:
+        if os.path.exists(result_path):
+            os.remove(result_path)
+    except Exception:
+        pass
+    idx_arg = ",".join(str(i) for i in indexes)
+    params = (f'-NoProfile -ExecutionPolicy Bypass -File "{script_path}" '
+              f'-Indexes "{idx_arg}" -AppPath "{sys.executable}" -ResultPath "{result_path}"')
+    try:
+        ret = ctypes.windll.shell32.ShellExecuteW(None, "runas", "powershell.exe", params, None, 0)
+    except Exception as e:
+        return False, f"提权失败：{e}"
+    if ret <= 32:
+        if ret == 5:
+            return False, "已取消或权限不足（修改网络类型需要管理员权限）"
+        return False, f"无法启动提权进程（错误代码 {ret}）"
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if os.path.exists(result_path):
+            time.sleep(0.1)
+            try:
+                with open(result_path, "r", encoding="utf-8-sig") as f:
+                    text = f.read().strip()
+            except Exception:
+                text = ""
+            if text:
+                lines = text.splitlines()
+                ok = lines[0].strip().upper() == "OK"
+                detail = "\n".join(l.split("|", 1)[-1] for l in lines[1:] if l.strip())
+                return ok, detail
+        time.sleep(0.25)
+    return False, "操作超时，请手动在 Windows「设置 - 网络和 Internet」中把该网络改为「专用」"
+
+# ============================================================
 # 移动热点管理（Windows 10/11 原生 API，无需管理员权限）
 # ============================================================
 
@@ -3428,6 +3605,12 @@ class ServerUI:
         self._net_watch_stop = False
         self._net_watch_started = False
 
+        self._net_check_ts = 0.0
+        self._net_check_busy = False
+        self._net_fix_busy = False
+        self._net_fix_indexes = []
+        self._net_warn_dismissed = False
+
         self._tray = TrayIcon(self)
 
         self._build_layout()
@@ -3628,7 +3811,30 @@ class ServerUI:
         page = ctk.CTkScrollableFrame(self.page_container, fg_color="transparent", corner_radius=0)
         self._pages["service"] = page
 
+        net_warn_card = ctk.CTkFrame(page, fg_color=("#fff8e1", "#33291a"), corner_radius=6,
+                                     border_width=1, border_color=("#e0a800", "#8a6d3b"))
+        self._net_warn_card = net_warn_card
+        net_warn_row = ctk.CTkFrame(net_warn_card, fg_color="transparent")
+        net_warn_row.pack(fill=tk.X, padx=12, pady=8)
+        self._net_warn_label = ctk.CTkLabel(
+            net_warn_row, text="", anchor="w", justify="left", wraplength=420,
+            font=ctk.CTkFont(family="Segoe UI", size=12),
+            text_color=("#8a6d00", "#f0c36d"))
+        self._net_warn_label.pack(side=tk.LEFT, fill=tk.X, expand=True)
+        self._net_fix_btn = ctk.CTkButton(
+            net_warn_row, text="一键修复", width=84, height=28, corner_radius=4,
+            font=ctk.CTkFont(family="Segoe UI", size=12, weight="bold"),
+            fg_color="#e0a800", hover_color="#c99a00", command=self._fix_net_access)
+        self._net_fix_btn.pack(side=tk.RIGHT, padx=(8, 0))
+        ctk.CTkButton(
+            net_warn_row, text="忽略", width=52, height=28, corner_radius=4,
+            font=ctk.CTkFont(family="Segoe UI", size=12),
+            fg_color="transparent", border_width=1, border_color=("#e0a800", "#8a6d3b"),
+            text_color=("#8a6d00", "#f0c36d"), hover_color=("#f5e7bf", "#40331f"),
+            command=self._dismiss_net_warning).pack(side=tk.RIGHT, padx=(6, 0))
+
         url_card = self._make_card(page, "访问地址")
+        self._url_card = url_card
         qr_row = ctk.CTkFrame(url_card, fg_color="transparent")
         qr_row.pack(fill=tk.X, padx=14, pady=(2, 6))
 
@@ -4538,6 +4744,8 @@ class ServerUI:
 
         self._tray.update_menu()
         self._tray.update_tooltip()
+
+        self._check_net_access_async()
     
     def _run_server(self, port):
         try:
@@ -4630,6 +4838,7 @@ class ServerUI:
         self.stop_button.configure(state="disabled")
         self.status_text.configure(text="已停止", text_color="#e74c3c")
         self._show_qr_placeholder()
+        self._hide_net_warning()
         logger.append("服务已停止", "INFO")
         self._tray.update_menu()
         self._tray.update_tooltip()
@@ -4718,6 +4927,88 @@ class ServerUI:
             addr_lbl.bind("<Button-1>", lambda e, u=url: self.copy_url(u))
             self._bind_tooltip(addr_lbl, "点击复制到剪贴板")
         logger.append(f"二维码已生成（共 {len(urls)} 个）", "SUCCESS")
+
+    def _check_net_access_async(self):
+        """后台检测网络类别，避免 PowerShell 调用阻塞界面。"""
+        if sys.platform != "win32":
+            return
+        if getattr(self, "_net_check_busy", False):
+            return
+        now = time.monotonic()
+        if now - getattr(self, "_net_check_ts", 0.0) < 3.0:
+            return
+        self._net_check_ts = now
+        self._net_check_busy = True
+        threading.Thread(target=self._check_net_access_thread, daemon=True).start()
+
+    def _check_net_access_thread(self):
+        ips = [u.split("//")[-1].split(":")[0] for u in (self.urls or [])]
+        try:
+            result = check_lan_access(ips)
+        except Exception:
+            result = {"checked": False, "firewall_public": False, "public": []}
+        self.root.after(0, lambda: self._on_net_access_result(result))
+
+    def _on_net_access_result(self, result: dict):
+        self._net_check_busy = False
+        public = result.get("public") or []
+        self._net_fix_indexes = [int(a["index"]) for a in public if a.get("index")]
+        if not public or not result.get("firewall_public"):
+            self._hide_net_warning()
+            return
+        aliases = "、".join(sorted({str(a.get("alias") or a.get("ip")) for a in public}))
+        logger.append(f"网络「{aliases}」为公用网络，防火墙可能拦截手机访问", "WARN")
+        self._show_net_warning(
+            f"检测到「{aliases}」处于公用网络，Windows 防火墙默认拦截入站连接，"
+            f"手机端会表现为连接超时。点击「一键修复」将该网络设为专用并放行本程序。")
+
+    def _show_net_warning(self, text: str):
+        if getattr(self, "_net_warn_dismissed", False):
+            return
+        self._net_warn_label.configure(text=text)
+        try:
+            packed = bool(self._net_warn_card.pack_info())
+        except Exception:
+            packed = False
+        if not packed:
+            self._net_warn_card.pack(fill=tk.X, pady=(0, 8), before=self._url_card)
+
+    def _hide_net_warning(self):
+        try:
+            self._net_warn_card.pack_forget()
+        except Exception:
+            pass
+
+    def _dismiss_net_warning(self):
+        self._net_warn_dismissed = True
+        self._hide_net_warning()
+
+    def _fix_net_access(self):
+        indexes = list(getattr(self, "_net_fix_indexes", []))
+        if not indexes or getattr(self, "_net_fix_busy", False):
+            return
+        self._net_fix_busy = True
+        self._net_fix_btn.configure(state="disabled", text="修复中...")
+        threading.Thread(target=self._fix_net_access_thread, args=(indexes,), daemon=True).start()
+
+    def _fix_net_access_thread(self, indexes):
+        try:
+            ok, detail = fix_lan_access(indexes)
+        except Exception as e:
+            ok, detail = False, f"修复时出错：{e}"
+        self.root.after(0, lambda: self._on_net_fix_done(ok, detail))
+
+    def _on_net_fix_done(self, ok: bool, detail: str):
+        self._net_fix_busy = False
+        self._net_fix_btn.configure(state="normal", text="一键修复")
+        if ok:
+            logger.append(f"网络访问修复完成：{detail}", "SUCCESS")
+            messagebox.showinfo("修复完成", detail or "网络已设为专用，手机应可正常访问")
+            self._net_check_ts = 0.0
+            self._check_net_access_async()
+        else:
+            logger.append(f"网络访问修复失败：{detail}", "ERROR")
+            messagebox.showwarning("修复失败", detail or "请手动在 Windows 设置中将该网络改为「专用」")
     
     def _on_auto_update_toggle(self):
         app_state.config.auto_update_enabled = self.auto_update_var.get()
@@ -4863,6 +5154,9 @@ class ServerUI:
                 logger.append("检测到热点已关闭，已刷新地址列表", "INFO")
         self._refresh_main_hotspot_display()
         self._refresh_url_display()
+        self._net_warn_dismissed = False
+        self._net_check_ts = 0.0
+        self._check_net_access_async()
 
     def _check_update_async(self):
         threading.Thread(target=self._check_update_thread, args=(True,), daemon=True).start()
