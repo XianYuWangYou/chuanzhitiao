@@ -1,0 +1,12 @@
+{
+  "version": "1.1.0",
+  "tag": "v1.1.0",
+  "title": "v1.1.0",
+  "file": "chuanzhitiao-v1.1.0.exe",
+  "url": "https://gitee.com/xianyuwangyou/chuanzhitiao/releases/download/v1.1.0/chuanzhitiao-v1.1.0.exe",
+  "size": 26795671,
+  "sha256": "966d9367f9079e8512ebda7280cf4c74bf2225230a9a0a3d1cca4a2c2aefebfc",
+  "notes": "- fix: 发布脚本过滤自身的发布提交，并收紧新功能判定规则\n- feat: 新增一键发布脚本，自动判定版本号并只保留最新 Release",
+  "published_at": "2026-11-28",
+  "release_url": "https://gitee.com/xianyuwangyou/chuanzhitiao/releases/tag/v1.1.0"
+}
