@@ -6,14 +6,57 @@
 - 使用者只有作者本人，设备都在同一局域网且可信。**不要**主动加鉴权、访问口令、HTTPS、CSP、限流等安全加固——投入产出比不成立。
 - 只跑 Windows。代码里的 `darwin` / `linux` / `ifconfig` / `xdg-open` 分支属于历史残留，不要基于它们做跨平台设计。
 
+## 目录结构
+
+```
+chuanzhitiao.py        应用唯一源码（GUI + FastAPI + 网页端）
+app_icon.ico           窗口图标 / 打包图标
+version.txt            版本号唯一来源，打包进 exe
+update.json            发布清单，入库，客户端按 raw URL 拉取
+requirements.txt
+LICENSE  README.md
+release.bat            双击发版入口（调用 tools\release.py）
+static/                网页端静态资源，整体打进 exe 并挂到 /static
+  pdf/                 本地化 pdf.js，禁止改回 CDN
+pic/                   README 预览图，由 tools/capture_previews.py 生成
+tools/                 辅助脚本，不参与运行时
+  release.py           打包 + 发布
+  capture_previews.py  自动截图
+  smoke_test.py        冒烟测试
+config.json            运行时配置，gitignore，首次运行生成
+chat_history.json      聊天记录，gitignore，首次运行生成
+output/  build/        打包产物与中间缓存，gitignore，可随时删
+```
+
+- 顶层只放「应用入口 + 随包资源 + 仓库级元数据」。新增脚本进 `tools/`，新增网页资源进 `static/`，新增预览图进 `pic/`。
+- **不要新增顶层目录**（`src/`、`docs/`、`assets/` 之类）：项目小到多一层目录就是净负担。
+- 运行时文件 `config.json` / `chat_history.json` 始终与程序同级（打包后是 exe 目录），不要挪进子目录。
+- **三个 JSON 不要合并**，它们生命周期完全不同：
+  - `config.json`：本机设置，每次改设置整体重写，gitignore。
+  - `chat_history.json`：聊天数据，每条消息整体重写、可单独清空，gitignore。
+  - `update.json`：发布清单，必须留在仓库根目录供客户端拉取，只在发版时由 `tools/release.py` 改写。
+  合并会把设置写入与聊天写入绑在一起（一次聊天重写整份设置，一次改设置重写整份聊天），还会让「清空聊天」和配置互相拖累。
+- `version.txt` 也不要并入 `update.json`：它是开发期的工作版本号，`tools/release.py` 以它的提交历史判定递增基准；`update.json` 是已发布版本的快照。
+
 ## 代码结构约定
 
 - 所有逻辑集中在 `chuanzhitiao.py` 单文件。**不要为了"好维护"把它拆成多模块**：vibecoding 场景下跨文件追踪调用链比单文件更容易漏。
 - `MAIN_HTML` 是网页端全部内容，**必须保持 `r"""` 原始字符串**，禁止改成 `f"""`（JS 里的 `{}` 和 `${}` 会被当占位符，整份页面会炸）。
 - 版本号唯一来源是 `version.txt`，不要在别处硬编码版本号。
-- `config.json` / `chat_history.json` 与程序同级，明文 JSON；改配置项必须走 `ConfigManager`，不要直接改文件。
+- `config.json` / `chat_history.json` 与程序同级，明文 JSON；改配置项必须走 `ConfigManager`，不要直接改文件。三份 JSON 各司其职，不要合并（理由见「目录结构」）。
 - 新增设置项的标准动作：`_default_config()` 加默认值 → 加 property（getter+setter，setter 里 `save()`）→ 设置页加控件。
 - 单实例由 `_acquire_single_instance()`（Windows 命名互斥体）保证；第二次启动会调 `_activate_existing_window()` 把已有窗口拉回前台后退出。不要删除这段，否则两个实例会抢同一个端口和同一个工作目录。
+
+## 注释
+
+- **只在非显然处写注释**：解释「为什么这么做」「有什么坑」「不这么写会怎样」。
+- 不要写：
+  - 复述代码的注释（`# 保存配置`、`"""获取文件列表"""`）
+  - 装饰性分隔线、变更日志式注释（`# 2024-05-01 改成 xxx`）
+  - 函数名 / 参数名 / 类型标注已经说清的内容
+  - 注释掉的旧代码（直接删，git 里有历史）
+- 保留：文件级 docstring（只写入口与不可见约定）、单文件里的分节横幅（`# ==== 日志管理 ====`，7000 行单文件唯一的导航）、涉及原子落盘 / 路径穿越 / 编码 / 线程 / 平台差异这类容易踩坑处的说明。
+- 一行能说清的不要写成一段；docstring 超过 2 行时必须确实含非显然信息，否则压成一行或删掉。
 
 ## 上传 / 下载必须遵守
 
@@ -57,15 +100,15 @@
 
 ## 依赖
 
-- 新增第三方依赖前先询问作者。确认后同步更新 `requirements.txt`，并在 `release.py` 的 PyInstaller 参数里补 `--hidden-import` / `--add-data`。
+- 新增第三方依赖前先询问作者。确认后同步更新 `requirements.txt`，并在 `tools/release.py` 的 PyInstaller 参数里补 `--hidden-import` / `--add-data`。
 - 运行环境是仓库内的 `.venv`，系统 Python 可能没装依赖，命令行请用 `.\.venv\Scripts\python.exe`。
 - 前端静态资源放在 `static/`，由 `_resolve_static_dir()` 定位后挂到 `/static`（兼容 `_MEIPASS`）。**首页禁止从外部 CDN 加载任何东西**：开热点无外网时页面和 PDF 缩略图必须照常可用。pdf.js 已本地化在 `static/pdf/`，不要改回 `cdnjs`。
-- 新增 `static/` 下的文件后，`release.py` 的 `--add-data {STATIC_DIR};static` 会自动带上整个目录，无需逐文件添加。
+- 新增 `static/` 下的文件后，`tools/release.py` 的 `--add-data {STATIC_DIR};static` 会自动带上整个目录，无需逐文件添加。
 
 ## 每次改完必须验证
 
 ```powershell
-.\.venv\Scripts\python.exe -m py_compile chuanzhitiao.py release.py tools\capture_previews.py
+.\.venv\Scripts\python.exe -m py_compile chuanzhitiao.py tools\release.py tools\capture_previews.py
 .\.venv\Scripts\python.exe tools\smoke_test.py
 ```
 
@@ -76,7 +119,7 @@
 
 ## 发布
 
-- 版本号由 `release.py` 自动判定，不要手改 `version.txt`。
-- 发布前先 `python release.py --dry-run` 看版本号，确认后再执行 `python release.py`。
+- 版本号由 `tools/release.py` 自动判定，不要手改 `version.txt`。
+- 发布前先 `python tools\release.py --dry-run` 看版本号，确认后再执行 `python tools\release.py`（脚本也会在打包前要求回车确认）。
 - `update.json` 与 `version.txt` 由脚本自动维护并推送。
-- README 预览图由脚本自动维护：发布前 `tools/capture_previews.py` 会启动主窗口、切页截图并覆盖 `pic/picN.PNG`（用临时配置目录，不碰仓库里的 `config.json`），随后 `release.py` 按 `pic/` 目录同步 `<!-- preview:start -->` 与 `<!-- preview:end -->` 之间的行。**不要再手动截图或手删旧图**；改了 GUI 只需跑一次发布流程。
+- README 预览图由脚本自动维护：发布前 `tools/capture_previews.py` 会启动主窗口、切页截图并覆盖 `pic/picN.PNG`（用临时配置目录，不碰仓库里的 `config.json`），随后 `tools/release.py` 按 `pic/` 目录同步 `<!-- preview:start -->` 与 `<!-- preview:end -->` 之间的行。**不要再手动截图或手删旧图**；改了 GUI 只需跑一次发布流程。

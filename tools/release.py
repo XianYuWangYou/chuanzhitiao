@@ -6,15 +6,16 @@
 版本号由脚本自动决定，无需手动指定：读取 version.txt 的当前版本，再根据上次发布以来的
 提交记录判定递增类型（不兼容变更 → major，新功能 → minor，其余 → patch）。
 
-用法：
-  python release.py                      # 全自动：判定版本 + 打包 + 发布（最常用）
-  python release.py --pack-only          # 只打包，不上传（产物在 output 目录）
-  python release.py --bump minor         # 强制按指定类型递增（覆盖自动判定）
-  python release.py --version 1.2.0      # 指定版本号（仅用于特殊场景）
-  python release.py --no-build           # 不打包，直接发布 output 目录中已有的 exe
-  python release.py --dry-run            # 只打印发布计划
-  python release.py --notes "修复若干问题" --skip-git
-  python release.py --keep 1             # 发布后只保留最新 N 个 Release（默认 1）
+用法（在项目根目录执行，或直接双击根目录的 release.bat）：
+  python tools\release.py                    # 全自动：判定版本 + 打包 + 发布（最常用）
+  python tools\release.py --pack-only        # 只打包，不上传（产物在 output 目录）
+  python tools\release.py --bump minor       # 强制按指定类型递增（覆盖自动判定）
+  python tools\release.py --version 1.2.0    # 指定版本号（仅用于特殊场景）
+  python tools\release.py --no-build         # 不打包，直接发布 output 目录中已有的 exe
+  python tools\release.py --dry-run          # 只打印发布计划
+  python tools\release.py --notes "修复若干问题" --skip-git
+  python tools\release.py --keep 1           # 发布后只保留最新 N 个 Release（默认 1）
+  python tools\release.py --yes              # 跳过版本号确认（自动化场景）
 
 Token 获取顺序：--token 参数 → 环境变量 GITEE_TOKEN → 项目根目录 .gitee_token → 交互输入。
 Token 在 Gitee「设置 → 私人令牌」生成，勾选 projects 权限即可。
@@ -32,7 +33,7 @@ from pathlib import Path
 
 import requests
 
-ROOT = Path(__file__).resolve().parent
+ROOT = Path(__file__).resolve().parent.parent
 SCRIPT = ROOT / "chuanzhitiao.py"
 ICON = ROOT / "app_icon.ico"
 VERSION_FILE = ROOT / "version.txt"
@@ -519,6 +520,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--keep", type=int, default=1, help="发布后保留最新的 Release 数量（默认 1）")
     parser.add_argument("--skip-git", action="store_true", help="不自动提交推送 version.txt / update.json")
     parser.add_argument("--dry-run", action="store_true", help="只打印发布计划，不实际发布")
+    parser.add_argument("--yes", action="store_true", help="跳过发布前的版本号确认")
     return parser.parse_args()
 
 
@@ -552,6 +554,16 @@ def resolve_version(args) -> tuple:
     return version, f"版本递增 {base} → {version}（{part}：{reason}）"
 
 
+def confirm_version(version: str) -> bool:
+    """发布前让作者确认版本号，直接回车视为确认。"""
+    try:
+        answer = input(f"[?] 即将使用版本 v{version}，确认继续？[Y/n] ").strip().lower()
+    except (EOFError, KeyboardInterrupt):
+        print()
+        return False
+    return answer in ("", "y", "yes", "是", "确认")
+
+
 def main() -> int:
     args = parse_args()
     if args.keep < 1:
@@ -565,6 +577,11 @@ def main() -> int:
     exe = exe_path_of(version)
 
     print(f"[*] {version_reason}")
+
+    if not args.dry_run and not args.yes and not confirm_version(version):
+        print("[X] 已取消发布")
+        print("    如需换版本号：--bump major|minor|patch 调整递增类型，或 --version 指定具体版本")
+        return 1
 
     if args.dry_run:
         print()

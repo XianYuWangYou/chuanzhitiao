@@ -168,7 +168,6 @@ def _is_version_newer(remote, local):
 
 
 def _format_version(ver):
-    """把解析后的版本格式化为可读文本。"""
     if not ver:
         return "未知"
     if ver[0] == 0:
@@ -294,8 +293,7 @@ logger = Logger()
 # ============================================================
 
 class ConfigManager:
-    """简化的配置管理器，使用明文JSON存储"""
-    
+
     def __init__(self, config_file: str = None):
         if config_file is None:
             # 使用可执行文件所在目录作为配置文件路径
@@ -349,7 +347,6 @@ class ConfigManager:
     _VALID_VIEW_MODES = ("large", "medium", "small", "details")
     
     def save(self):
-        """保存配置"""
         try:
             with open(self.config_file, 'w', encoding='utf-8') as f:
                 json.dump(self.config, f, ensure_ascii=False, indent=2)
@@ -589,7 +586,6 @@ class ConfigManager:
 # ============================================================
 
 class AppState:
-    """应用状态管理"""
 
     CHAT_LIMIT = 500
 
@@ -871,7 +867,6 @@ def _make_upload_middleware(app):
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    """应用生命周期管理"""
     _cleanup_stale_parts(app_state.save_directory)
     logger.append(f"{APP_SUBTITLE}服务启动", "SUCCESS")
     logger.append(f"工作目录: {app_state.save_directory}", "INFO")
@@ -2679,13 +2674,11 @@ MAIN_HTML = r"""
 
 @app.get("/", response_class=HTMLResponse)
 async def index():
-    """主页"""
     poll_ms = app_state.config.chat_poll_interval_sec * 1000
     return MAIN_HTML.replace("__CHAT_POLL_MS__", str(poll_ms))
 
 @app.post("/upload")
 async def upload_file(files: list[UploadFile] = File(...)):
-    """接收上传的文件"""
     saved_files = []
     save_dir = app_state.save_directory
     max_size = app_state.max_file_size_bytes
@@ -2743,14 +2736,12 @@ async def upload_file(files: list[UploadFile] = File(...)):
 
 @app.get("/api/files")
 async def get_files():
-    """获取可下载文件列表"""
     save_dir = app_state.save_directory
     files = list_save_directory_files(save_dir)
     return {"files": files}
 
 @app.delete("/files/{filename}")
 async def delete_file(filename: str):
-    """删除工作目录中的指定文件"""
     real_filepath = _resolve_safe_path(app_state.save_directory, filename)
     if real_filepath is None:
         raise HTTPException(status_code=403, detail="非法的文件路径")
@@ -2774,7 +2765,6 @@ async def delete_file(filename: str):
 
 @app.get("/download/{filename}")
 async def download_file(filename: str):
-    """下载单个文件"""
     real_filepath = _resolve_safe_path(app_state.save_directory, filename)
     if real_filepath is None:
         raise HTTPException(status_code=403, detail="非法的文件路径")
@@ -2888,7 +2878,6 @@ def _build_zip(save_dir: str, filenames: list[str]) -> str:
 
 @app.get("/download_all")
 async def download_all(background_tasks: BackgroundTasks):
-    """打包下载所有文件"""
     save_dir = app_state.save_directory
     
     if not os.path.exists(save_dir):
@@ -2906,7 +2895,6 @@ async def download_all(background_tasks: BackgroundTasks):
     
     timestamp = datetime.now().strftime('%Y%m%d_%H%M%S')
     
-    # 使用BackgroundTasks正确清理临时文件
     def cleanup_temp_file():
         if os.path.exists(zip_path):
             os.unlink(zip_path)
@@ -2944,7 +2932,6 @@ async def _delayed_shutdown(server):
 
 @app.get("/api/status")
 async def get_status():
-    """获取服务状态"""
     save_dir = app_state.save_directory
     files = list_save_directory_files(save_dir)
 
@@ -2955,7 +2942,6 @@ async def get_status():
 
 @app.get("/api/view")
 async def get_view_mode():
-    """获取当前文件视图模式"""
     return {"view": app_state.config.view_mode}
 
 @app.post("/api/view")
@@ -3148,7 +3134,6 @@ def list_save_directory_files(save_dir: str) -> list[dict]:
     return files
 
 def get_qr_image(url: str):
-    """生成二维码 PIL 图像"""
     qr = qrcode.QRCode(
         version=1,
         error_correction=qrcode.constants.ERROR_CORRECT_L,
@@ -3957,7 +3942,6 @@ def _resolve_app_icon_path():
 
 
 class TrayIcon:
-    """系统托盘图标管理"""
 
     def __init__(self, ui):
         self.ui = ui
@@ -4450,7 +4434,7 @@ class ServerUI:
                 btn.configure(fg_color="transparent", text_color=self.TEXT_PRIMARY)
         if key in self._pages:
             self._pages[key].pack(fill=tk.BOTH, expand=True)
-        titles = {"service": "服务", "settings": "设置", "log": "日志"}
+        titles = {"service": "服务", "chat": "纸条", "settings": "设置", "log": "日志"}
         self.page_title.configure(text=titles.get(key, ""))
         self._current_page = key
         if key == "service":
@@ -6891,7 +6875,6 @@ def _activate_existing_window() -> bool:
 
 
 def main():
-    """主函数"""
     parser = argparse.ArgumentParser(description='传纸条 · 局域网快传')
     parser.add_argument('--dir', type=str, help='文件工作目录')
     parser.add_argument('--port', type=int, help='服务端口')

@@ -1,6 +1,6 @@
 @echo off
 chcp 65001 >nul
 cd /d "%~dp0"
-python release.py %*
+python tools\release.py %*
 echo.
 pause

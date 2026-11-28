@@ -176,7 +176,7 @@ class _CaptureJob:
 
     必须用 mainloop 而不是 update()：uvicorn 线程里的 logger.append 会走 root.after，
     主线程不在 mainloop 时 Tk 会抛 "main thread is not in main loop"，服务根本起不来。
-    三张图先写到暂存目录，全部成功后才覆盖 pic/，失败时旧图原样保留。
+    四张图先写到暂存目录，全部成功后才覆盖 pic/，失败时旧图原样保留。
     """
 
     def __init__(self, ui, stage: Path):
@@ -218,11 +218,16 @@ class _CaptureJob:
         if not self.ui.server_running:
             print("[!] 服务未能启动（未检测到局域网地址），服务页将显示未启动状态")
         self._save("pic1.PNG", "服务页")
+        self.ui._show_page("chat")
+        self._later(400, self._shot_chat)
+
+    def _shot_chat(self) -> None:
+        self._save("pic2.PNG", "纸条页")
         self.ui._show_page("settings")
-        self._later(500, self._shot_settings)
+        self._later(400, self._shot_settings)
 
     def _shot_settings(self) -> None:
-        self._save("pic2.PNG", "设置页")
+        self._save("pic3.PNG", "设置页")
         self.ui.stop_server()
         self._later(1600, self._shot_log)
 
@@ -231,7 +236,7 @@ class _CaptureJob:
         self._later(400, self._shot_log_final)
 
     def _shot_log_final(self) -> None:
-        self._save("pic3.PNG", "日志页")
+        self._save("pic4.PNG", "日志页")
         PIC_DIR.mkdir(parents=True, exist_ok=True)
         for name in self.sizes:
             shutil.move(str(self.stage / name), str(PIC_DIR / name))
@@ -254,8 +259,22 @@ def main() -> int:
 
         config = app.ConfigManager(str(tmp_dir / "config.json"))
         app.app_state.config = config
-        app.app_state.chat_messages = []
-        app.app_state._next_chat_id = 1
+        base = time.time()
+        demo = [
+            ("in", "在吗？刚才拍的照片发我一份", -180),
+            ("out", "发你了，在「服务」页的文件列表里点下载就行", -120),
+            ("in", "收到了，谢谢！", -60),
+        ]
+        app.app_state.chat_messages = [
+            {
+                "id": i + 1,
+                "direction": direction,
+                "text": text,
+                "time": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(base + offset)),
+            }
+            for i, (direction, text, offset) in enumerate(demo)
+        ]
+        app.app_state._next_chat_id = len(app.app_state.chat_messages) + 1
 
         ui = app.ServerUI()
         ui.root.geometry("760x680")

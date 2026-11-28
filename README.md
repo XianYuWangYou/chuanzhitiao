@@ -8,6 +8,7 @@
 ![预览](pic/pic1.PNG)
 ![预览](pic/pic2.PNG)
 ![预览](pic/pic3.PNG)
+![预览](pic/pic4.PNG)
 <!-- preview:end -->
 
 ## 使用
@@ -33,16 +34,19 @@ python chuanzhitiao.py
 
 ## 发布
 
-版本号由脚本自动判定，无需手动指定。双击 `release.bat`（或 `python release.py`）即可完成
+版本号由脚本自动判定，无需手动指定。双击 `release.bat`（或 `python tools\release.py`）即可完成
 「判定版本 → 打包 → 上传 Gitee → 清理旧版本 → 更新清单 → 推送」全流程。
 
 ```bash
-python release.py                 # 全自动发布（推荐）
-python release.py --dry-run       # 只查看本次会用哪个版本号
-python release.py --pack-only     # 只打包，不上传（产物在 output 目录）
-python release.py --bump minor    # 强制按指定类型递增
-python release.py --no-build      # 不打包，直接发布 output 目录中已有的 exe
+python tools\release.py                 # 全自动发布（推荐）
+python tools\release.py --dry-run       # 只查看本次会用哪个版本号
+python tools\release.py --pack-only     # 只打包，不上传（产物在 output 目录）
+python tools\release.py --bump minor    # 强制按指定类型递增
+python tools\release.py --no-build      # 不打包，直接发布 output 目录中已有的 exe
+python tools\release.py --yes           # 跳过版本号确认（自动化场景）
 ```
+
+发布前脚本会先打印自动判定的版本号并等待确认（直接回车即确认），确认后才开始打包上传。
 
 版本递增规则依据上次发布以来的提交记录：
 
