@@ -1,0 +1,566 @@
+"""发布脚本：一键打包并发布新版本到 Gitee。
+
+流程：自动判定版本号 → 构建 → 上传安装包到新的 Release → 删除旧 Release（节省仓库空间）
+→ 生成 update.json 清单 → 提交并推送清单到仓库。
+
+版本号由脚本自动决定，无需手动指定：读取 version.txt 的当前版本，再根据上次发布以来的
+提交记录判定递增类型（不兼容变更 → major，新功能 → minor，其余 → patch）。
+
+用法：
+  python release.py                      # 全自动：判定版本 + 打包 + 发布（最常用）
+  python release.py --pack-only          # 只打包，不上传（产物在 output 目录）
+  python release.py --bump minor         # 强制按指定类型递增（覆盖自动判定）
+  python release.py --version 1.2.0      # 指定版本号（仅用于特殊场景）
+  python release.py --no-build           # 不打包，直接发布 output 目录中已有的 exe
+  python release.py --dry-run            # 只打印发布计划
+  python release.py --notes "修复若干问题" --skip-git
+  python release.py --keep 1             # 发布后只保留最新 N 个 Release（默认 1）
+
+Token 获取顺序：--token 参数 → 环境变量 GITEE_TOKEN → 项目根目录 .gitee_token → 交互输入。
+Token 在 Gitee「设置 → 私人令牌」生成，勾选 projects 权限即可。
+"""
+import argparse
+import hashlib
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+from datetime import datetime
+from pathlib import Path
+
+import requests
+
+ROOT = Path(__file__).resolve().parent
+SCRIPT = ROOT / "chuanzhitiao.py"
+ICON = ROOT / "app_icon.ico"
+VERSION_FILE = ROOT / "version.txt"
+MANIFEST_FILE = ROOT / "update.json"
+OUTPUT_DIR = ROOT / "output"
+BUILD_DIR = ROOT / "build"
+TOKEN_FILE = ROOT / ".gitee_token"
+
+DEFAULT_VERSION = "1.0.0"
+
+GITEE_OWNER = "xianyuwangyou"
+GITEE_REPO = "chuanzhitiao"
+GITEE_BRANCH = "main"
+API_BASE = f"https://gitee.com/api/v5/repos/{GITEE_OWNER}/{GITEE_REPO}"
+RELEASE_PAGE = f"https://gitee.com/{GITEE_OWNER}/{GITEE_REPO}/releases"
+
+_BREAKING_RE = re.compile(
+    r"breaking[\s-]?change|不兼容|破坏性|^[a-z]+(?:\([^)]*\))?!",
+    re.IGNORECASE | re.MULTILINE,
+)
+_FEATURE_RE = re.compile(
+    r"^feat(?:\([^)]*\))?\s*:|^feat\b|^feature\b|新功能|新增|添加",
+    re.IGNORECASE | re.MULTILINE,
+)
+
+
+def read_version() -> str:
+    if not VERSION_FILE.exists():
+        VERSION_FILE.write_text(DEFAULT_VERSION + "\n", encoding="utf-8")
+        return DEFAULT_VERSION
+    for line in VERSION_FILE.read_text(encoding="utf-8").splitlines():
+        value = line.strip()
+        if value:
+            return value
+    return DEFAULT_VERSION
+
+
+def write_version(version: str) -> None:
+    VERSION_FILE.write_text(version + "\n", encoding="utf-8")
+
+
+def normalize_version(version: str) -> str:
+    value = version.strip().lstrip("vV")
+    if not re.match(r"^\d+(\.\d+){1,3}$", value):
+        raise ValueError(f"版本号格式不合法: {version}（示例: 1.0.0）")
+    return value
+
+
+def bump_version(version: str, part: str) -> str:
+    numbers = [int(x) for x in version.split(".")]
+    while len(numbers) < 3:
+        numbers.append(0)
+    index = {"major": 0, "minor": 1, "patch": 2}[part]
+    numbers[index] += 1
+    for i in range(index + 1, 3):
+        numbers[i] = 0
+    return ".".join(str(n) for n in numbers)
+
+
+def sha256_of(path: Path) -> str:
+    digest = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def exe_path_of(version: str) -> Path:
+    return OUTPUT_DIR / f"chuanzhitiao-v{version}.exe"
+
+
+def cleanup_build_artifacts() -> None:
+    if BUILD_DIR.exists():
+        shutil.rmtree(BUILD_DIR, ignore_errors=True)
+    for spec in ROOT.glob("*.spec"):
+        try:
+            spec.unlink()
+        except OSError:
+            pass
+
+
+def build_exe(version: str) -> int:
+    """用 PyInstaller 打包出 output/chuanzhitiao-v<version>.exe，返回进程返回码。"""
+    if not SCRIPT.exists():
+        print(f"[X] 找不到源文件: {SCRIPT}")
+        return 1
+    if not ICON.exists():
+        print(f"[X] 找不到图标文件: {ICON}")
+        return 1
+
+    name = f"chuanzhitiao-v{version}"
+    cmd = [
+        sys.executable, "-m", "PyInstaller",
+        "--noconfirm",
+        "--clean",
+        "--onefile",
+        "--windowed",
+        "--icon", str(ICON),
+        "--add-data", f"{ICON};.",
+        "--add-data", f"{VERSION_FILE};.",
+        "--name", name,
+        "--distpath", str(OUTPUT_DIR),
+        "--workpath", str(BUILD_DIR),
+        "--specpath", str(ROOT),
+        str(SCRIPT),
+    ]
+    print("[*] 执行:", " ".join(f'"{c}"' if " " in c else c for c in cmd))
+    rc = subprocess.run(cmd).returncode
+    if rc == 0:
+        cleanup_build_artifacts()
+    return rc
+
+
+def load_token(cli_token: str) -> str:
+    token = (cli_token or "").strip()
+    if not token:
+        token = (os.environ.get("GITEE_TOKEN") or "").strip()
+    if not token and TOKEN_FILE.exists():
+        token = TOKEN_FILE.read_text(encoding="utf-8").strip()
+    if not token:
+        print("未检测到 Gitee Token。请在 Gitee「设置 → 私人令牌」生成，勾选 projects 权限。")
+        try:
+            token = input("请输入 Gitee Token: ").strip()
+        except (EOFError, KeyboardInterrupt):
+            raise SystemExit("[X] 已取消")
+        if not token:
+            raise SystemExit("[X] 未提供 Token")
+        try:
+            answer = input(f"是否保存到 {TOKEN_FILE.name} 以便下次使用？[y/N] ").strip().lower()
+        except (EOFError, KeyboardInterrupt):
+            answer = ""
+        if answer == "y":
+            TOKEN_FILE.write_text(token + "\n", encoding="utf-8")
+            print(f"[OK] Token 已保存到 {TOKEN_FILE}")
+    return token
+
+
+def api_request(method: str, path: str, token: str, timeout=60, **kwargs):
+    params = kwargs.pop("params", {})
+    params["access_token"] = token
+    return requests.request(method, f"{API_BASE}{path}", params=params, timeout=timeout, **kwargs)
+
+
+def ensure_ok(resp, action: str) -> None:
+    if resp.status_code in (200, 201, 204):
+        return
+    detail = ""
+    try:
+        data = resp.json()
+        detail = data.get("message") or json.dumps(data, ensure_ascii=False)[:300]
+    except Exception:
+        detail = (resp.text or "").strip()[:300]
+    hint = ""
+    if resp.status_code in (401, 403):
+        hint = "\n提示：请确认 Token 有效，且已勾选 projects 权限。"
+    raise RuntimeError(f"{action} 失败（HTTP {resp.status_code}）：{detail}{hint}")
+
+
+def verify_token(token: str) -> str:
+    resp = api_request("GET", "/releases", token, params={"per_page": 1})
+    ensure_ok(resp, "校验 Token")
+    try:
+        info = requests.get("https://gitee.com/api/v5/user", params={"access_token": token}, timeout=20)
+        if info.status_code == 200:
+            return info.json().get("name") or info.json().get("login") or ""
+    except Exception:
+        pass
+    return ""
+
+
+def list_releases(token: str) -> list:
+    releases = []
+    page = 1
+    while page <= 10:
+        resp = api_request(
+            "GET", "/releases", token,
+            params={"per_page": 100, "page": page, "direction": "desc"},
+        )
+        ensure_ok(resp, "获取发布列表")
+        data = resp.json()
+        if not isinstance(data, list) or not data:
+            break
+        releases.extend(data)
+        if len(data) < 100:
+            break
+        page += 1
+    return releases
+
+
+def delete_release(token: str, release: dict) -> None:
+    rel_id = release.get("id")
+    tag = release.get("tag_name") or ""
+    resp = api_request("DELETE", f"/releases/{rel_id}", token)
+    if resp.status_code not in (200, 201, 204, 404):
+        ensure_ok(resp, f"删除发布 {tag}")
+    if tag:
+        try:
+            api_request("DELETE", f"/tags/{tag}", token)
+        except Exception:
+            pass
+
+
+def create_release(token: str, version: str, notes: str) -> dict:
+    tag = f"v{version}"
+    payload = {
+        "tag_name": tag,
+        "name": f"v{version}",
+        "body": notes,
+        "target_commitish": GITEE_BRANCH,
+        "prerelease": False,
+    }
+    resp = api_request("POST", "/releases", token, json=payload)
+    ensure_ok(resp, "创建发布")
+    data = resp.json()
+    if not isinstance(data, dict) or not data.get("id"):
+        raise RuntimeError(f"创建发布返回数据异常：{data}")
+    return data
+
+
+def upload_asset(token: str, release_id, exe: Path) -> dict:
+    print(f"[*] 正在上传 {exe.name}（{exe.stat().st_size / 1024 / 1024:.1f} MB）...")
+    with open(exe, "rb") as f:
+        resp = api_request(
+            "POST", f"/releases/{release_id}/attach_files", token,
+            timeout=(30, 900),
+            files={"file": (exe.name, f, "application/octet-stream")},
+        )
+    try:
+        ensure_ok(resp, "上传安装包")
+    except RuntimeError as e:
+        raise RuntimeError(f"{e}\n提示：若提示仓库容量不足，请先删除旧 Release 或调小 --keep。")
+    return resp.json() if resp.text else {}
+
+
+def verify_download(url: str, expected_size: int) -> bool:
+    try:
+        resp = requests.get(url, stream=True, timeout=60, allow_redirects=True)
+        if resp.status_code != 200:
+            resp.close()
+            return False
+        size = int(resp.headers.get("content-length", 0) or 0)
+        resp.close()
+        return size == expected_size
+    except Exception:
+        return False
+
+
+def write_manifest(version: str, exe: Path, download_url: str, notes: str) -> dict:
+    manifest = {
+        "version": version,
+        "tag": f"v{version}",
+        "title": f"v{version}",
+        "file": exe.name,
+        "url": download_url,
+        "size": exe.stat().st_size,
+        "sha256": sha256_of(exe),
+        "notes": notes,
+        "published_at": datetime.now().strftime("%Y-%m-%d"),
+        "release_url": f"{RELEASE_PAGE}/tag/v{version}",
+    }
+    MANIFEST_FILE.write_text(
+        json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+    )
+    return manifest
+
+
+def run_git(args: list) -> subprocess.CompletedProcess:
+    return subprocess.run(
+        ["git", *args], cwd=ROOT, capture_output=True, text=True,
+        encoding="utf-8", errors="replace",
+    )
+
+
+def commits_since_last_release() -> list:
+    """返回上次发布以来的提交，每项为 (标题, 正文)。
+    以 version.txt 最后一次被修改的提交为分界，不依赖 tag 是否已同步到本地仓库。"""
+    base = run_git(["log", "-n", "1", "--format=%H", "--", VERSION_FILE.name])
+    if base.returncode != 0 or not base.stdout.strip():
+        return []
+    base_sha = base.stdout.strip()
+    log = run_git(["log", f"{base_sha}..HEAD", "--format=%s%x1f%b%x1e"])
+    if log.returncode != 0:
+        return []
+    commits = []
+    for entry in log.stdout.split("\x1e"):
+        if not entry.strip():
+            continue
+        parts = entry.split("\x1f")
+        subject = parts[0].strip()
+        body = parts[1].strip() if len(parts) > 1 else ""
+        if subject:
+            commits.append((subject, body))
+    return commits
+
+
+def detect_bump() -> tuple:
+    """根据上次发布以来的提交自动判定递增类型，返回 (类型, 判定依据)。
+    规则：不兼容变更 → major，新功能 → minor，其余（含无提交）→ patch。"""
+    commits = commits_since_last_release()
+    if not commits:
+        return "patch", "未发现上次发布后的新提交，默认递增补丁号"
+    for subject, body in commits:
+        if _BREAKING_RE.search(subject) or _BREAKING_RE.search(body):
+            return "major", f"检测到不兼容变更「{subject}」"
+    for subject, _ in commits:
+        if _FEATURE_RE.search(subject):
+            return "minor", f"检测到新功能「{subject}」"
+    return "patch", f"共 {len(commits)} 个修复类提交"
+
+
+def default_notes() -> str:
+    commits = commits_since_last_release()
+    if commits:
+        return "\n".join(f"- {subject}" for subject, _ in commits[:20])
+    result = run_git(["log", "-n", "8", "--pretty=format:- %s"])
+    if result.returncode != 0 or not result.stdout.strip():
+        return "新版本发布"
+    return result.stdout.strip()
+
+
+def git_publish(version: str, skip_git: bool) -> bool:
+    if skip_git:
+        print("[!] 已跳过 Git 提交，请自行提交并推送 version.txt 与 update.json")
+        return False
+
+    remote = run_git(["remote", "get-url", "origin"])
+    if remote.returncode == 0 and GITEE_REPO not in remote.stdout:
+        print(f"[!] 远程仓库地址为 {remote.stdout.strip()}，与目标仓库 {GITEE_REPO} 不一致")
+        print(f"    建议执行: git remote set-url origin https://gitee.com/{GITEE_OWNER}/{GITEE_REPO}.git")
+
+    branch = run_git(["rev-parse", "--abbrev-ref", "HEAD"]).stdout.strip() or GITEE_BRANCH
+    if branch != GITEE_BRANCH:
+        print(f"[!] 当前分支为 {branch}，清单将推送到该分支（客户端读取的是 {GITEE_BRANCH} 分支）")
+
+    add = run_git(["add", str(VERSION_FILE.name), str(MANIFEST_FILE.name)])
+    if add.returncode != 0:
+        print(f"[X] git add 失败：{add.stderr.strip()}")
+        return False
+
+    commit = run_git(["commit", "-m", f"发布 v{version}"])
+    if commit.returncode != 0:
+        combined = (commit.stdout + commit.stderr).lower()
+        if "nothing to commit" in combined or "无文件要提交" in combined:
+            print("[*] version.txt / update.json 无变化，跳过提交")
+        else:
+            print(f"[X] git commit 失败：{commit.stderr.strip() or commit.stdout.strip()}")
+            return False
+
+    push = run_git(["push", "origin", branch])
+    if push.returncode != 0:
+        print(f"[X] git push 失败：{push.stderr.strip() or push.stdout.strip()}")
+        print(f"    请手动执行: git push origin {branch}")
+        return False
+
+    print(f"[OK] 已推送 version.txt 与 update.json 到 {branch} 分支")
+    return True
+
+
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="发布 传纸条 新版本到 Gitee（版本号自动递增）")
+    parser.add_argument("--bump", choices=["major", "minor", "patch"], help="强制指定递增类型（默认自动判定）")
+    parser.add_argument("--version", help="强制指定版本号（如 1.2.0，仅特殊场景使用）")
+    parser.add_argument("--no-build", action="store_true", help="跳过打包，直接发布 output 目录中已有的 exe")
+    parser.add_argument("--pack-only", action="store_true", help="只打包到 output 目录，不上传不发布")
+    parser.add_argument("--notes", help="发布说明（默认取上次发布以来的提交记录）")
+    parser.add_argument("--notes-file", help="从文件读取发布说明")
+    parser.add_argument("--token", help="Gitee 私人令牌")
+    parser.add_argument("--keep", type=int, default=1, help="发布后保留最新的 Release 数量（默认 1）")
+    parser.add_argument("--skip-git", action="store_true", help="不自动提交推送 version.txt / update.json")
+    parser.add_argument("--dry-run", action="store_true", help="只打印发布计划，不实际发布")
+    return parser.parse_args()
+
+
+def resolve_version(args) -> tuple:
+    """决定本次发布的版本号，返回 (版本号, 说明文本)。"""
+    current = read_version()
+
+    if args.no_build:
+        return current, f"跳过打包，沿用 version.txt 中的版本 {current}"
+
+    if args.version:
+        try:
+            version = normalize_version(args.version)
+        except ValueError as e:
+            raise SystemExit(f"[X] {e}")
+        return version, f"手动指定版本 {version}"
+
+    try:
+        base = normalize_version(current)
+    except ValueError as e:
+        raise SystemExit(
+            f"[X] version.txt 中的版本无法自动递增：{e}\n"
+            f"    请先把 version.txt 改为语义化版本（如 1.0.0）"
+        )
+
+    if args.bump:
+        part, reason = args.bump, "手动指定递增类型"
+    else:
+        part, reason = detect_bump()
+    version = bump_version(base, part)
+    return version, f"版本递增 {base} → {version}（{part}：{reason}）"
+
+
+def main() -> int:
+    args = parse_args()
+    if args.keep < 1:
+        print("[X] --keep 至少为 1")
+        return 1
+    if args.pack_only and args.no_build:
+        print("[X] --pack-only 与 --no-build 不能同时使用")
+        return 1
+
+    version, version_reason = resolve_version(args)
+    exe = exe_path_of(version)
+
+    print(f"[*] {version_reason}")
+
+    if args.dry_run:
+        print()
+        print("=== 发布计划 ===")
+        print(f"  版本:   {version}")
+        print(f"  安装包: {exe.name}（{'已存在' if exe.exists() else '待构建'}）")
+        print(f"  Tag:    v{version}")
+        print(f"  保留:   最新 {args.keep} 个 Release")
+        print("[*] --dry-run 模式，不执行任何网络与 Git 操作")
+        return 0
+
+    if not args.no_build:
+        old_version = read_version()
+        if version != old_version:
+            write_version(version)
+        rc = build_exe(version)
+        if rc != 0:
+            if version != old_version:
+                write_version(old_version)
+                print(f"[!] 打包失败，版本号已回滚为 {old_version}")
+            print(f"[X] 打包失败，返回码 {rc}")
+            return rc
+        if not exe.exists():
+            print(f"[X] 打包命令返回成功，但未找到输出文件: {exe}")
+            return 1
+        print(f"[OK] 打包完成: {exe}（{exe.stat().st_size / 1024 / 1024:.1f} MB）")
+        if args.pack_only:
+            print(f"[OK] SHA256: {sha256_of(exe)}")
+            print("[*] --pack-only 模式，不上传不发布")
+            return 0
+
+    if not exe.exists():
+        print(f"[X] 找不到安装包: {exe}")
+        print(f"    请去掉 --no-build 让脚本自动打包，或先执行: python release.py --pack-only")
+        return 1
+
+    if args.notes_file:
+        notes = Path(args.notes_file).read_text(encoding="utf-8").strip()
+    else:
+        notes = (args.notes or "").strip() or default_notes()
+
+    size = exe.stat().st_size
+    digest = sha256_of(exe)
+    tag = f"v{version}"
+    download_url = f"{RELEASE_PAGE}/download/{tag}/{exe.name}"
+
+    print()
+    print(f"=== 准备发布 v{version} ===")
+    print(f"  安装包: {exe.name}")
+    print(f"  大小:   {size / 1024 / 1024:.1f} MB")
+    print(f"  SHA256: {digest}")
+    print(f"  Tag:    {tag}")
+    print(f"  下载:   {download_url}")
+    print(f"  保留:   最新 {args.keep} 个 Release")
+    print()
+
+    if args.dry_run:
+        print("[*] --dry-run 模式，不执行任何网络与 Git 操作")
+        return 0
+
+    token = load_token(args.token)
+
+    try:
+        user = verify_token(token)
+        if user:
+            print(f"[OK] Token 校验通过（{user}）")
+
+        existing = [r for r in list_releases(token) if r.get("tag_name") == tag]
+        for rel in existing:
+            print(f"[*] 删除同 Tag 的旧发布（id={rel.get('id')}）")
+            delete_release(token, rel)
+
+        print(f"[*] 创建发布 {tag} ...")
+        release = create_release(token, version, notes)
+        release_id = release.get("id")
+
+        upload_asset(token, release_id, exe)
+        if verify_download(download_url, size):
+            print("[OK] 下载地址校验通过")
+        else:
+            print("[!] 下载地址校验未通过（可能需等待 Gitee 缓存生效），请稍后手动确认")
+
+        releases = list_releases(token)
+    except (RuntimeError, requests.exceptions.RequestException) as e:
+        print(f"[X] {e}")
+        return 1
+
+    releases.sort(key=lambda r: (r.get("created_at") or ""), reverse=True)
+    kept = 0
+    for rel in releases:
+        kept += 1
+        if kept <= args.keep:
+            continue
+        print(f"[*] 清理旧发布 {rel.get('tag_name')}（id={rel.get('id')}）")
+        try:
+            delete_release(token, rel)
+        except Exception as e:
+            print(f"[!] 清理失败：{e}")
+
+    manifest = write_manifest(version, exe, download_url, notes)
+    print(f"[OK] 已生成 {MANIFEST_FILE.name}（版本 {manifest['version']}）")
+
+    pushed = git_publish(version, args.skip_git)
+
+    print()
+    print(f"[OK] 发布完成: v{version}")
+    print(f"  发布页: {manifest['release_url']}")
+    if not pushed:
+        print(f"  待办: 提交并推送 {VERSION_FILE.name} 与 {MANIFEST_FILE.name}，客户端才能读到新清单")
+    print("  客户端将在下次检查更新时（或手动点击检查）发现新版本")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

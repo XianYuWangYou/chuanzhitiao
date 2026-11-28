@@ -23,13 +23,20 @@ Thumbs.db
 
 # Config & Data
 config.json
+chat_history.json
 /output/
 *.log
+
+# Release
+.gitee_token
 
 # Build
 build/
 dist/
 *.spec
+
+# Design source (icon source file, not used by build)
+app_icon.psd
 
 # OS
 .DS_Store
