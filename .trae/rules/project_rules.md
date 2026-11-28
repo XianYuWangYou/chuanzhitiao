@@ -9,7 +9,7 @@
 ## 目录结构
 
 ```
-chuanzhitiao.py        应用唯一源码（GUI + FastAPI + 网页端）
+chuanzhitiao.py        Python 全部逻辑（GUI + FastAPI + 托盘 + 网络）
 app_icon.ico           窗口图标 / 打包图标
 version.txt            版本号唯一来源，打包进 exe
 update.json            发布清单，入库，客户端按 raw URL 拉取
@@ -17,6 +17,7 @@ requirements.txt
 LICENSE  README.md
 release.bat            双击发版入口（调用 tools\release.py）
 static/                网页端静态资源，整体打进 exe 并挂到 /static
+  index.html           网页端唯一页面（HTML + CSS + JS 全在里面）
   pdf/                 本地化 pdf.js，禁止改回 CDN
 pic/                   README 预览图，由 tools/capture_previews.py 生成
 tools/                 辅助脚本，不参与运行时
@@ -40,8 +41,14 @@ output/  build/        打包产物与中间缓存，gitignore，可随时删
 
 ## 代码结构约定
 
-- 所有逻辑集中在 `chuanzhitiao.py` 单文件。**不要为了"好维护"把它拆成多模块**：vibecoding 场景下跨文件追踪调用链比单文件更容易漏。
-- `MAIN_HTML` 是网页端全部内容，**必须保持 `r"""` 原始字符串**，禁止改成 `f"""`（JS 里的 `{}` 和 `${}` 会被当占位符，整份页面会炸）。
+- **两个单文件，边界是语言而不是模块**：Python 全部逻辑在 `chuanzhitiao.py`；网页前端全部内容在 `static/index.html`。两者不参与彼此的调用链，跨文件成本接近零。
+- `chuanzhitiao.py` 内部**不要拆成多模块**：vibecoding 场景下跨文件追踪 Python 调用链比单文件更容易漏。
+- `static/index.html` **不要拆成 html/css/js 三个文件**：页面里的 CSS 与 JS 已经交织（JS 模板字符串里嵌 `<style>`、JS 动态插入节点被 CSS 选中），按语言拆会造出真正难追踪的跨文件依赖。
+- 前后端只有三个显式接口，改动必须成对检查：
+  - `__CHAT_POLL_MS__` 占位符，由 `chuanzhitiao.py` 的 `index()` 路由在响应时替换成轮询间隔。
+  - `/static/pdf/*` 两个脚本路径。
+  - 页面里所有 `fetch()` 打到的路由，必须能在 `chuanzhitiao.py` 的 API 路由区找到同名定义。
+- 网页端页面在模块导入时由 `_load_index_html()` 读入内存（`MAIN_HTML`），请求时只做占位符替换；缺失 `static/index.html` 会记 ERROR 日志并返回提示页，不要改成每个请求都读盘。
 - 版本号唯一来源是 `version.txt`，不要在别处硬编码版本号。
 - `config.json` / `chat_history.json` 与程序同级，明文 JSON；改配置项必须走 `ConfigManager`，不要直接改文件。三份 JSON 各司其职，不要合并（理由见「目录结构」）。
 - 新增设置项的标准动作：`_default_config()` 加默认值 → 加 property（getter+setter，setter 里 `save()`）→ 设置页加控件。
@@ -103,7 +110,7 @@ output/  build/        打包产物与中间缓存，gitignore，可随时删
 - 新增第三方依赖前先询问作者。确认后同步更新 `requirements.txt`，并在 `tools/release.py` 的 PyInstaller 参数里补 `--hidden-import` / `--add-data`。
 - 运行环境是仓库内的 `.venv`，系统 Python 可能没装依赖，命令行请用 `.\.venv\Scripts\python.exe`。
 - 前端静态资源放在 `static/`，由 `_resolve_static_dir()` 定位后挂到 `/static`（兼容 `_MEIPASS`）。**首页禁止从外部 CDN 加载任何东西**：开热点无外网时页面和 PDF 缩略图必须照常可用。pdf.js 已本地化在 `static/pdf/`，不要改回 `cdnjs`。
-- 新增 `static/` 下的文件后，`tools/release.py` 的 `--add-data {STATIC_DIR};static` 会自动带上整个目录，无需逐文件添加。
+- 改网页端只动 `static/index.html`；它已被 `--add-data {STATIC_DIR};static` 整目录带进 exe，无需在打包参数里单独加文件。`smoke_test.py` 的「首页可访问」「首页不依赖外网」「轮询间隔注入」三条断言会覆盖它。
 
 ## 每次改完必须验证
 

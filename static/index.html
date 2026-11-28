@@ -1,0 +1,1760 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>传纸条 · 局域网快传</title>
+    <style>
+        :root {
+            --accent: #0078d7;
+            --accent-hover: #106ebe;
+            --accent-active-bg: #e5f1fb;
+            --bg-content: #f3f3f3;
+            --bg-card: #ffffff;
+            --bg-hover: #e5e5e5;
+            --text-primary: #000000;
+            --text-secondary: #616161;
+            --border: #e5e5e5;
+            --shadow: 0 2px 8px rgba(0,0,0,0.08);
+            --radius: 4px;
+        }
+        @media (prefers-color-scheme: dark) {
+            :root {
+                --accent: #2a92d6;
+                --accent-hover: #3da0e0;
+                --accent-active-bg: #2a3f4f;
+                --bg-content: #202020;
+                --bg-card: #2d2d2d;
+                --bg-hover: #3a3a3a;
+                --text-primary: #ffffff;
+                --text-secondary: #a0a0a0;
+                --border: #404040;
+                --shadow: 0 2px 8px rgba(0,0,0,0.3);
+            }
+        }
+        * {
+            margin: 0;
+            padding: 0;
+            box-sizing: border-box;
+        }
+        body {
+            font-family: 'Segoe UI', -apple-system, BlinkMacSystemFont, Roboto, sans-serif;
+            background: var(--bg-content);
+            color: var(--text-primary);
+            min-height: 100vh;
+        }
+        .container {
+            max-width: 900px;
+            margin: 0 auto;
+            padding: 24px 20px;
+        }
+        .header {
+            background: var(--bg-card);
+            border: 1px solid var(--border);
+            border-radius: var(--radius);
+            padding: 20px 24px;
+            margin-bottom: 16px;
+            display: flex;
+            align-items: center;
+            gap: 16px;
+        }
+        .header-icon {
+            width: 40px;
+            height: 40px;
+            background: var(--accent);
+            border-radius: var(--radius);
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            color: white;
+            font-size: 22px;
+            flex-shrink: 0;
+        }
+        .header-text h1 {
+            font-size: 18px;
+            font-weight: 600;
+            margin-bottom: 2px;
+        }
+        .header-text p {
+            font-size: 12px;
+            color: var(--text-secondary);
+        }
+        .card {
+            background: var(--bg-card);
+            border: 1px solid var(--border);
+            border-radius: var(--radius);
+            padding: 20px 24px;
+            margin-bottom: 16px;
+        }
+        .tabs {
+            display: flex;
+            gap: 4px;
+            border-bottom: 1px solid var(--border);
+            margin-bottom: 20px;
+        }
+        .tab {
+            padding: 10px 16px;
+            cursor: pointer;
+            font-size: 13px;
+            color: var(--text-secondary);
+            border-bottom: 2px solid transparent;
+            transition: all 0.15s;
+        }
+        .tab:hover {
+            color: var(--text-primary);
+            background: var(--bg-hover);
+        }
+        .tab.active {
+            color: var(--accent);
+            border-bottom-color: var(--accent);
+            font-weight: 600;
+        }
+        .tab-content {
+            display: none;
+        }
+        .tab-content.active {
+            display: block;
+        }
+        .upload-zone {
+            border: 2px dashed var(--border);
+            border-radius: var(--radius);
+            padding: 48px 20px;
+            text-align: center;
+            transition: all 0.15s;
+            cursor: pointer;
+            background: var(--bg-content);
+        }
+        .upload-zone:hover, .upload-zone.dragover {
+            border-color: var(--accent);
+            background: var(--accent-active-bg);
+        }
+        .upload-zone .zone-icon {
+            font-size: 40px;
+            margin-bottom: 12px;
+        }
+        .upload-zone h2 {
+            font-size: 16px;
+            font-weight: 600;
+            margin-bottom: 6px;
+        }
+        .upload-zone p {
+            font-size: 12px;
+            color: var(--text-secondary);
+        }
+        .upload-zone input[type="file"] {
+            display: none;
+        }
+        .btn {
+            background: var(--accent);
+            color: white;
+            border: none;
+            padding: 8px 20px;
+            border-radius: var(--radius);
+            cursor: pointer;
+            font-size: 13px;
+            font-weight: 500;
+            transition: background 0.15s;
+            display: inline-flex;
+            align-items: center;
+            gap: 6px;
+        }
+        .btn:hover {
+            background: var(--accent-hover);
+        }
+        .btn:disabled {
+            opacity: 0.5;
+            cursor: not-allowed;
+        }
+        .btn-secondary {
+            background: transparent;
+            color: var(--text-primary);
+            border: 1px solid var(--border);
+        }
+        .btn-secondary:hover {
+            background: var(--bg-hover);
+        }
+        .progress-bar {
+            width: 100%;
+            height: 4px;
+            background: var(--border);
+            border-radius: 2px;
+            overflow: hidden;
+            margin: 16px 0;
+            display: none;
+        }
+        .progress-fill {
+            height: 100%;
+            background: var(--accent);
+            width: 0%;
+            transition: width 0.2s;
+        }
+        .progress-text {
+            font-size: 12px;
+            color: var(--text-secondary);
+            margin-top: 8px;
+        }
+        .view-switcher {
+            display: flex;
+            align-items: center;
+            gap: 4px;
+            margin-bottom: 16px;
+            padding: 4px;
+            background: var(--bg-content);
+            border-radius: var(--radius);
+            flex-wrap: wrap;
+        }
+        .view-switcher-label {
+            font-size: 12px;
+            color: var(--text-secondary);
+            padding: 0 8px;
+        }
+        .view-btn {
+            padding: 5px 12px;
+            border: none;
+            background: transparent;
+            border-radius: 2px;
+            cursor: pointer;
+            font-size: 12px;
+            color: var(--text-secondary);
+            transition: all 0.15s;
+            display: inline-flex;
+            align-items: center;
+            gap: 4px;
+        }
+        .view-btn:hover {
+            background: var(--bg-hover);
+            color: var(--text-primary);
+        }
+        .view-btn.active {
+            background: var(--bg-card);
+            color: var(--accent);
+            box-shadow: var(--shadow);
+        }
+        .file-area {
+            min-height: 200px;
+        }
+        .file-empty {
+            text-align: center;
+            color: var(--text-secondary);
+            padding: 60px 20px;
+            font-size: 13px;
+        }
+        .file-list {
+            list-style: none;
+            margin: 0;
+            padding: 0;
+        }
+        .file-list a {
+            color: var(--accent);
+            text-decoration: none;
+        }
+        .file-list a:hover {
+            text-decoration: underline;
+        }
+        .file-area.view-large .file-list {
+            display: grid;
+            grid-template-columns: repeat(auto-fill, minmax(130px, 1fr));
+            gap: 1px;
+            background: var(--border);
+            padding: 1px;
+            border-radius: var(--radius);
+        }
+        .file-area.view-large .file-list li {
+            display: flex;
+            flex-direction: column;
+            align-items: center;
+            padding: 12px 8px;
+            background: var(--bg-card);
+            cursor: pointer;
+            transition: background 0.1s;
+            text-align: center;
+        }
+        .file-area.view-large .file-list li:hover {
+            background: var(--accent-active-bg);
+        }
+        .file-area.view-large .file-thumb {
+            width: 64px;
+            height: 64px;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            margin-bottom: 8px;
+            border-radius: 2px;
+            overflow: hidden;
+            background: var(--bg-content);
+        }
+        .file-area.view-large .file-thumb img {
+            width: 100%;
+            height: 100%;
+            object-fit: cover;
+        }
+        .file-area.view-large .file-thumb .emoji-icon {
+            font-size: 36px;
+        }
+        .file-area.view-large .file-name {
+            font-size: 12px;
+            width: 100%;
+            overflow: hidden;
+            text-overflow: ellipsis;
+            display: -webkit-box;
+            -webkit-line-clamp: 2;
+            -webkit-box-orient: vertical;
+            word-break: break-all;
+            line-height: 1.3;
+        }
+        .file-area.view-large .file-meta {
+            font-size: 11px;
+            color: var(--text-secondary);
+            margin-top: 2px;
+        }
+        .file-area.view-large .file-actions {
+            margin-top: 6px;
+        }
+        .file-list .icon-download {
+            font-size: 12px;
+            padding: 3px 10px;
+            background: var(--accent);
+            color: #fff !important;
+            border-radius: 2px;
+            text-decoration: none;
+            display: inline-block;
+            border: none;
+            cursor: pointer;
+        }
+        .file-list .icon-download:hover {
+            background: var(--accent-hover);
+        }
+        .file-area.view-medium .file-list {
+            display: grid;
+            grid-template-columns: repeat(auto-fill, minmax(100px, 1fr));
+            gap: 1px;
+            background: var(--border);
+            padding: 1px;
+            border-radius: var(--radius);
+        }
+        .file-area.view-medium .file-list li {
+            display: flex;
+            flex-direction: column;
+            align-items: center;
+            padding: 10px 6px;
+            background: var(--bg-card);
+            cursor: pointer;
+            transition: background 0.1s;
+            text-align: center;
+        }
+        .file-area.view-medium .file-list li:hover {
+            background: var(--accent-active-bg);
+        }
+        .file-area.view-medium .file-thumb {
+            width: 48px;
+            height: 48px;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            margin-bottom: 6px;
+            border-radius: 2px;
+            overflow: hidden;
+            background: var(--bg-content);
+        }
+        .file-area.view-medium .file-thumb img {
+            width: 100%;
+            height: 100%;
+            object-fit: cover;
+        }
+        .file-area.view-medium .file-thumb .emoji-icon {
+            font-size: 28px;
+        }
+        .file-area.view-medium .file-name {
+            font-size: 11px;
+            width: 100%;
+            overflow: hidden;
+            text-overflow: ellipsis;
+            display: -webkit-box;
+            -webkit-line-clamp: 2;
+            -webkit-box-orient: vertical;
+            word-break: break-all;
+            line-height: 1.3;
+        }
+        .file-area.view-medium .file-actions {
+            margin-top: 4px;
+        }
+        .file-area.view-small .file-list {
+            display: grid;
+            grid-template-columns: repeat(auto-fill, minmax(80px, 1fr));
+            gap: 1px;
+            background: var(--border);
+            padding: 1px;
+            border-radius: var(--radius);
+        }
+        .file-area.view-small .file-list li {
+            display: flex;
+            flex-direction: column;
+            align-items: center;
+            padding: 6px 4px;
+            background: var(--bg-card);
+            cursor: pointer;
+            transition: background 0.1s;
+            text-align: center;
+        }
+        .file-area.view-small .file-list li:hover {
+            background: var(--accent-active-bg);
+        }
+        .file-area.view-small .file-thumb {
+            width: 32px;
+            height: 32px;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            margin-bottom: 4px;
+            border-radius: 2px;
+            overflow: hidden;
+            background: var(--bg-content);
+        }
+        .file-area.view-small .file-thumb img {
+            width: 100%;
+            height: 100%;
+            object-fit: cover;
+        }
+        .file-area.view-small .file-thumb .emoji-icon {
+            font-size: 20px;
+        }
+        .file-area.view-small .file-name {
+            font-size: 11px;
+            width: 100%;
+            overflow: hidden;
+            text-overflow: ellipsis;
+            white-space: nowrap;
+        }
+        .file-area.view-small .file-actions {
+            margin-top: 2px;
+        }
+        .file-area.view-small .icon-download {
+            font-size: 14px;
+            padding: 1px 4px;
+            line-height: 1;
+        }
+        .file-area.view-details .file-list li {
+            padding: 8px 12px;
+            background: var(--bg-card);
+            border-bottom: 1px solid var(--border);
+            display: grid;
+            grid-template-columns: 32px 1fr 100px 150px 120px;
+            align-items: center;
+            gap: 12px;
+            transition: background 0.1s;
+        }
+        .file-area.view-details .file-list li:last-child {
+            border-bottom: none;
+        }
+        .file-area.view-details .file-list li:hover {
+            background: var(--accent-active-bg);
+        }
+        .file-area.view-details .file-thumb {
+            width: 24px;
+            height: 24px;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            border-radius: 2px;
+            overflow: hidden;
+            background: var(--bg-content);
+        }
+        .file-area.view-details .file-thumb img {
+            width: 100%;
+            height: 100%;
+            object-fit: cover;
+        }
+        .file-area.view-details .file-thumb .emoji-icon {
+            font-size: 14px;
+        }
+        .file-area.view-details .file-name {
+            overflow: hidden;
+            text-overflow: ellipsis;
+            white-space: nowrap;
+            cursor: pointer;
+            font-size: 13px;
+        }
+        .file-area.view-details .file-name:hover {
+            color: var(--accent);
+        }
+        .file-area.view-details .file-size {
+            color: var(--text-secondary);
+            font-size: 12px;
+            text-align: right;
+        }
+        .file-area.view-details .file-date {
+            color: var(--text-secondary);
+            font-size: 12px;
+        }
+        .file-area.view-details .file-actions {
+            display: flex;
+            gap: 6px;
+            justify-content: flex-end;
+        }
+        .file-list-header {
+            display: grid;
+            grid-template-columns: 32px 1fr 100px 150px 120px;
+            gap: 12px;
+            padding: 8px 12px;
+            font-size: 11px;
+            font-weight: 600;
+            color: var(--text-secondary);
+            background: var(--bg-content);
+            border-radius: var(--radius) var(--radius) 0 0;
+        }
+        .btn-delete {
+            display: inline-flex;
+            align-items: center;
+            justify-content: center;
+            padding: 3px 10px;
+            background: transparent;
+            color: var(--text-secondary);
+            border-radius: 2px;
+            font-size: 12px;
+            cursor: pointer;
+            border: 1px solid transparent;
+            transition: all 0.15s;
+        }
+        .btn-delete:hover {
+            background: #e81123;
+            color: white;
+        }
+        .file-area.view-small .btn-delete {
+            font-size: 14px;
+            padding: 1px 4px;
+            line-height: 1;
+        }
+        .alert {
+            padding: 12px 16px;
+            border-radius: var(--radius);
+            margin: 12px 0;
+            font-size: 13px;
+        }
+        .alert-info {
+            background: var(--accent-active-bg);
+            color: var(--accent);
+        }
+        .alert-success {
+            background: rgba(39, 174, 96, 0.12);
+            color: #27ae60;
+        }
+        .alert-warning {
+            background: rgba(243, 181, 16, 0.12);
+            color: #f3b510;
+        }
+        .stats {
+            display: grid;
+            grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
+            gap: 16px;
+            margin-bottom: 16px;
+        }
+        .stat-card {
+            background: var(--bg-card);
+            border: 1px solid var(--border);
+            padding: 16px;
+            border-radius: var(--radius);
+            text-align: center;
+        }
+        .stat-card h3 {
+            font-size: 28px;
+            color: var(--accent);
+            font-weight: 600;
+        }
+        .stat-card p {
+            color: var(--text-secondary);
+            font-size: 12px;
+            margin-top: 4px;
+        }
+        .preview-modal {
+            display: none;
+            position: fixed;
+            top: 0;
+            left: 0;
+            width: 100%;
+            height: 100%;
+            background: rgba(0,0,0,0.7);
+            z-index: 9999;
+            justify-content: center;
+            align-items: flex-start;
+            flex-direction: column;
+        }
+        .preview-modal.active {
+            display: flex;
+        }
+        .preview-header {
+            width: 90%;
+            max-width: 1000px;
+            margin: 0 auto;
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+            color: white;
+            padding: 20px 0 10px 0;
+            flex-shrink: 0;
+            gap: 12px;
+        }
+        .preview-toolbar {
+            display: flex;
+            gap: 6px;
+            flex-shrink: 0;
+        }
+        .preview-tool-btn {
+            background: transparent;
+            color: white;
+            border: 1px solid rgba(255,255,255,0.3);
+            width: 36px;
+            height: 36px;
+            border-radius: var(--radius);
+            font-size: 18px;
+            cursor: pointer;
+            flex-shrink: 0;
+            transition: all 0.15s;
+        }
+        .preview-tool-btn:hover {
+            background: rgba(255,255,255,0.15);
+            border-color: rgba(255,255,255,0.5);
+        }
+        .preview-title {
+            font-size: 14px;
+            word-break: break-all;
+            flex: 1;
+        }
+        .preview-close {
+            background: transparent;
+            color: white;
+            border: 1px solid rgba(255,255,255,0.3);
+            width: 36px;
+            height: 36px;
+            border-radius: var(--radius);
+            font-size: 16px;
+            cursor: pointer;
+            flex-shrink: 0;
+            transition: all 0.15s;
+        }
+        .preview-close:hover {
+            background: #e81123;
+            border-color: #e81123;
+        }
+        .preview-content {
+            width: 90%;
+            max-width: 1000px;
+            height: 65vh;
+            max-height: 65vh;
+            margin: 0 auto;
+            background: var(--bg-card);
+            border-radius: var(--radius);
+            overflow: auto;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            padding: 10px;
+            flex-shrink: 0;
+        }
+        .preview-content img {
+            max-width: 100%;
+            max-height: 100%;
+            object-fit: contain;
+            transition: transform 0.25s ease;
+            transform-origin: center center;
+        }
+        .preview-content iframe {
+            width: 100%;
+            height: 100%;
+            border: none;
+        }
+        .preview-content video {
+            max-width: 100%;
+            max-height: 100%;
+            border: none;
+        }
+        .preview-content audio {
+            width: 100%;
+            border: none;
+        }
+        .preview-content pre {
+            width: 100%;
+            height: 100%;
+            margin: 0;
+            padding: 16px;
+            white-space: pre-wrap;
+            word-break: break-all;
+            font-family: 'Consolas', 'Segoe UI', monospace;
+            font-size: 13px;
+            line-height: 1.5;
+            text-align: left;
+            background: var(--bg-content);
+            border-radius: var(--radius);
+            overflow: auto;
+            color: var(--text-primary);
+            box-sizing: border-box;
+        }
+        .preview-unsupported {
+            text-align: center;
+            padding: 40px 20px;
+            color: var(--text-secondary);
+        }
+        .preview-unsupported .icon {
+            font-size: 48px;
+            margin-bottom: 16px;
+        }
+        .preview-loading {
+            color: var(--accent);
+            font-size: 13px;
+            padding: 40px;
+        }
+        #chat.tab-content.active {
+            display: flex;
+            flex-direction: column;
+            height: 70vh;
+        }
+        .chat-box {
+            flex: 1;
+            overflow-y: auto;
+            -webkit-overflow-scrolling: touch;
+            display: flex;
+            flex-direction: column;
+            gap: 10px;
+            padding: 12px;
+            border-radius: var(--radius);
+            background: var(--bg-content);
+            border: 1px solid var(--border);
+        }
+        .chat-msg {
+            display: flex;
+            align-items: flex-end;
+            gap: 4px;
+        }
+        .chat-msg.out { justify-content: flex-end; }
+        .chat-bubble {
+            max-width: 75%;
+            padding: 8px 12px;
+            border-radius: 12px;
+            font-size: 14px;
+            line-height: 1.5;
+            word-break: break-word;
+            white-space: pre-wrap;
+            -webkit-user-select: text;
+            user-select: text;
+        }
+        .chat-copy-btn {
+            flex: none;
+            padding: 2px 8px;
+            font-size: 11px;
+            font-family: inherit;
+            line-height: 1.5;
+            white-space: nowrap;
+            border-radius: 6px;
+            border: 1px solid var(--border);
+            background: var(--bg-content);
+            color: var(--text-secondary);
+            cursor: pointer;
+            opacity: 0;
+            transition: opacity 0.15s, color 0.15s;
+            -webkit-user-select: none;
+            user-select: none;
+            -webkit-tap-highlight-color: transparent;
+        }
+        .chat-msg:hover .chat-copy-btn,
+        .chat-copy-btn:focus { opacity: 1; }
+        @media (hover: none) {
+            .chat-copy-btn { opacity: 0.9; }
+        }
+        .chat-toolbar {
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            gap: 8px;
+            margin-bottom: 8px;
+            flex-wrap: wrap;
+        }
+        .chat-toolbar .chat-tip {
+            color: var(--text-secondary);
+            font-size: 12px;
+        }
+        .chat-toolbar .btn {
+            padding: 6px 14px;
+            font-size: 12px;
+        }
+        .chat-msg.in .chat-bubble {
+            background: var(--bg-card, #fff);
+            border: 1px solid var(--border);
+            color: var(--text-primary);
+            border-top-left-radius: 4px;
+        }
+        .chat-msg.out .chat-bubble {
+            background: var(--accent);
+            color: #fff;
+            border-top-right-radius: 4px;
+        }
+        .chat-meta {
+            font-size: 10px;
+            opacity: 0.75;
+            margin-bottom: 2px;
+            -webkit-user-select: none;
+            user-select: none;
+        }
+        .chat-empty {
+            margin: auto;
+            color: var(--text-secondary);
+            font-size: 13px;
+            text-align: center;
+        }
+        .chat-input-bar {
+            display: flex;
+            gap: 8px;
+            margin-top: 12px;
+            align-items: flex-end;
+        }
+        .chat-input-bar textarea {
+            flex: 1;
+            min-height: 44px;
+            max-height: 140px;
+            box-sizing: border-box;
+            padding: 10px 12px;
+            border-radius: var(--radius);
+            border: 1px solid var(--border);
+            background: var(--bg-content);
+            color: var(--text-primary);
+            font-size: 14px;
+            resize: vertical;
+            font-family: inherit;
+        }
+    </style>
+    <script src="/static/pdf/pdf.min.js"></script>
+    <script>if (window.pdfjsLib) { window.pdfjsLib.GlobalWorkerOptions.workerSrc = '/static/pdf/pdf.worker.min.js'; }</script>
+</head>
+<body>
+    <div class="container">
+        <div class="header">
+            <div class="header-icon">📁</div>
+            <div class="header-text">
+                <h1>传纸条</h1>
+                <p>局域网快传 · 同网设备间快速互传</p>
+            </div>
+        </div>
+        
+        <div class="card">
+            <div class="tabs">
+                <div class="tab active" onclick="switchTab('upload', event)">传到主机</div>
+                <div class="tab" onclick="switchTab('download', event)">传到本设备</div>
+                <div class="tab" onclick="switchTab('chat', event)">纸条</div>
+            </div>
+            
+            <div id="upload" class="tab-content active">
+                <div class="upload-zone" id="dropZone" onclick="document.getElementById('fileInput').click()">
+                    <input type="file" id="fileInput" multiple onchange="handleFiles(this.files)">
+                    <div class="zone-icon">📤</div>
+                    <h2>选择文件传到主机</h2>
+                    <p>文件将保存到主机的工作目录，也可拖拽文件到此区域</p>
+                </div>
+                
+                <div class="progress-bar" id="progressBar">
+                    <div class="progress-fill" id="progressFill"></div>
+                </div>
+                <div class="progress-text" id="progressText"></div>
+                
+                <div id="uploadStatus"></div>
+            </div>
+            
+            <div id="download" class="tab-content">
+                <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:16px;flex-wrap:wrap;gap:12px;">
+                    <div class="stat-card" style="margin:0;padding:12px 20px;text-align:left;border-radius:var(--radius);">
+                        <span style="color:var(--text-secondary);font-size:12px;">主机中的文件</span>
+                        <span style="color:var(--accent);font-size:20px;font-weight:600;margin-left:8px;" id="fileCount">0</span>
+                    </div>
+                    <button class="btn btn-secondary" id="downloadAllBtn" onclick="downloadAll()" style="display:none;">
+                        全部下载到本设备
+                    </button>
+                </div>
+
+                <div class="alert alert-info" style="margin-bottom:16px;">
+                    提示：这里显示的是主机工作目录中的文件（不含子目录），点击图标/文件名可预览，点击下载保存到本设备
+                </div>
+
+                <div class="view-switcher">
+                    <span class="view-switcher-label">视图</span>
+                    <button class="view-btn active" data-view="large" onclick="switchView('large')">大图标</button>
+                    <button class="view-btn" data-view="medium" onclick="switchView('medium')">中图标</button>
+                    <button class="view-btn" data-view="small" onclick="switchView('small')">小图标</button>
+                    <button class="view-btn" data-view="details" onclick="switchView('details')">详细信息</button>
+                </div>
+
+                <div class="file-area view-large" id="fileArea">
+                    <ul class="file-list" id="fileList"></ul>
+                </div>
+            </div>
+
+            <div id="chat" class="tab-content">
+                <div class="chat-toolbar">
+                    <span class="chat-tip">可拖选或长按选择文字，也可点消息旁的「复制」</span>
+                    <button class="btn btn-secondary" onclick="copyAllChat()">复制全部</button>
+                </div>
+                <div class="chat-box" id="chatBox">
+                    <div class="chat-empty">还没有消息，发送一条试试吧</div>
+                </div>
+
+                <div class="chat-input-bar">
+                    <textarea id="chatInput" placeholder="输入文字 / 网址 / 代码，回车发送，Shift+回车换行" onkeydown="onChatInputKey(event)"></textarea>
+                    <button class="btn" onclick="sendChatMessage()" style="height:44px;">发送</button>
+                </div>
+                <span id="chatSendStatus" style="color:var(--text-secondary);font-size:12px;margin-top:4px;"></span>
+            </div>
+        </div>
+    </div>
+
+    <div class="preview-modal" id="previewModal">
+        <div class="preview-header">
+            <span class="preview-title" id="previewTitle"></span>
+            <div class="preview-toolbar">
+                <button class="preview-tool-btn" onclick="prevPreview()" title="上一张">‹</button>
+                <button class="preview-tool-btn" onclick="nextPreview()" title="下一张">›</button>
+                <button class="preview-tool-btn" onclick="rotateImage(-90)" title="向左旋转">↺</button>
+                <button class="preview-tool-btn" onclick="rotateImage(90)" title="向右旋转">↻</button>
+                <button class="preview-tool-btn" id="previewDownloadBtn" onclick="downloadPreview()" title="下载">⤓</button>
+            </div>
+            <button class="preview-close" onclick="closePreview()">✕</button>
+        </div>
+        <div class="preview-content" id="previewContent">
+            <div class="preview-loading">加载中...</div>
+        </div>
+    </div>
+
+    <script>
+        function switchTab(tabName, event) {
+            document.querySelectorAll('.tab').forEach(t => t.classList.remove('active'));
+            document.querySelectorAll('.tab-content').forEach(c => c.classList.remove('active'));
+            
+            if (event) {
+                event.target.classList.add('active');
+            } else {
+                document.querySelector(`.tab[onclick*="${tabName}"]`).classList.add('active');
+            }
+            document.getElementById(tabName).classList.add('active');
+            
+            if (tabName === 'download') {
+                loadFileList();
+            } else if (tabName === 'chat') {
+                loadChat();
+            }
+        }
+
+        let _chatMessages = [];
+
+        function fallbackCopy(text) {
+            let holder = null;
+            let ok = false;
+            const isIOS = /iPad|iPhone|iPod/.test(navigator.userAgent) ||
+                (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+            try {
+                if (isIOS) {
+                    holder = document.createElement('div');
+                    holder.textContent = text;
+                    holder.setAttribute('contenteditable', 'true');
+                    holder.style.cssText = 'position:fixed;top:0;left:0;width:1px;height:1px;overflow:hidden;opacity:0;white-space:pre-wrap;';
+                    document.body.appendChild(holder);
+                    holder.focus();
+                    const range = document.createRange();
+                    range.selectNodeContents(holder);
+                    const sel = window.getSelection();
+                    sel.removeAllRanges();
+                    sel.addRange(range);
+                } else {
+                    holder = document.createElement('textarea');
+                    holder.value = text;
+                    holder.setAttribute('readonly', 'readonly');
+                    holder.style.cssText = 'position:fixed;top:0;left:-9999px;width:1px;height:1px;opacity:0;';
+                    document.body.appendChild(holder);
+                    holder.focus();
+                    holder.select();
+                    if (typeof holder.setSelectionRange === 'function') {
+                        holder.setSelectionRange(0, text.length);
+                    }
+                }
+                ok = document.execCommand('copy');
+            } catch (e) {
+                ok = false;
+            }
+            if (holder && holder.parentNode) {
+                holder.parentNode.removeChild(holder);
+            }
+            return ok;
+        }
+
+        function copyTextToClipboard(text) {
+            return new Promise(function (resolve) {
+                if (!text) { resolve(false); return; }
+                if (navigator.clipboard && window.isSecureContext) {
+                    navigator.clipboard.writeText(text).then(function () {
+                        resolve(true);
+                    }).catch(function () {
+                        resolve(fallbackCopy(text));
+                    });
+                } else {
+                    resolve(fallbackCopy(text));
+                }
+            });
+        }
+
+        function showChatStatus(text, ok) {
+            const status = document.getElementById('chatSendStatus');
+            if (!status) return;
+            status.textContent = text;
+            status.style.color = ok ? '#27ae60' : '#e74c3c';
+            if (showChatStatus._timer) clearTimeout(showChatStatus._timer);
+            showChatStatus._timer = setTimeout(function () { status.textContent = ''; }, 2000);
+        }
+
+        function copyChatText(text, btn) {
+            copyTextToClipboard(text).then(function (ok) {
+                if (ok) {
+                    showChatStatus('已复制到剪贴板', true);
+                    if (btn) {
+                        const old = btn.textContent;
+                        btn.textContent = '已复制';
+                        setTimeout(function () { btn.textContent = old; }, 1200);
+                    }
+                } else {
+                    showChatStatus('复制失败，请长按或拖选文字后手动复制', false);
+                }
+            });
+        }
+
+        function copyAllChat() {
+            if (!_chatMessages.length) {
+                showChatStatus('暂无消息可复制', false);
+                return;
+            }
+            const lines = _chatMessages.map(function (m) {
+                const who = m.direction === 'in' ? '我' : '主机';
+                const t = (m.time && m.time.length >= 16) ? ' [' + m.time.slice(11, 16) + ']' : '';
+                return who + t + ': ' + (m.text || '');
+            });
+            copyChatText(lines.join('\n\n'));
+        }
+
+        function createChatRow(m) {
+            const out = m.direction === 'in';
+            const row = document.createElement('div');
+            row.className = 'chat-msg ' + (out ? 'out' : 'in');
+            row.dataset.chatId = String(m.id);
+            const bubble = document.createElement('div');
+            bubble.className = 'chat-bubble';
+            const meta = document.createElement('div');
+            meta.className = 'chat-meta';
+            meta.textContent = (out ? '我' : '主机') + (m.time ? ' · ' + m.time.slice(11) : '');
+            const txt = document.createElement('div');
+            txt.className = 'chat-text';
+            txt.textContent = m.text || '';
+            bubble.appendChild(meta);
+            bubble.appendChild(txt);
+            const btn = document.createElement('button');
+            btn.type = 'button';
+            btn.className = 'chat-copy-btn';
+            btn.textContent = '复制';
+            btn.addEventListener('click', function (e) {
+                e.stopPropagation();
+                copyChatText(m.text || '', btn);
+            });
+            if (out) {
+                row.appendChild(btn);
+                row.appendChild(bubble);
+            } else {
+                row.appendChild(bubble);
+                row.appendChild(btn);
+            }
+            return row;
+        }
+
+        function chatNearBottom(box) {
+            return box.scrollHeight - box.scrollTop - box.clientHeight < 80;
+        }
+
+        function renderChat(messages) {
+            const box = document.getElementById('chatBox');
+            if (!messages || !messages.length) {
+                if (!box.querySelector('.chat-empty')) {
+                    box.innerHTML = '<div class="chat-empty">还没有消息，发送一条试试吧</div>';
+                }
+                _chatMessages = [];
+                return;
+            }
+            const stick = chatNearBottom(box);
+            const emptyEl = box.querySelector('.chat-empty');
+            if (emptyEl) emptyEl.remove();
+
+            const ids = messages.map(function (m) { return String(m.id); });
+            const idSet = new Set(ids);
+            Array.prototype.slice.call(box.querySelectorAll('.chat-msg')).forEach(function (row) {
+                if (!idSet.has(row.dataset.chatId)) row.remove();
+            });
+
+            const remaining = Array.prototype.slice.call(box.querySelectorAll('.chat-msg'));
+            let cursor = 0;
+            messages.forEach(function (m) {
+                const id = String(m.id);
+                if (cursor < remaining.length && remaining[cursor].dataset.chatId === id) {
+                    cursor++;
+                    return;
+                }
+                const row = createChatRow(m);
+                const ref = cursor < remaining.length ? remaining[cursor] : null;
+                box.insertBefore(row, ref);
+                remaining.splice(cursor, 0, row);
+                cursor++;
+            });
+            _chatMessages = messages;
+            if (stick) box.scrollTop = box.scrollHeight;
+        }
+
+        async function loadChat() {
+            try {
+                const resp = await fetch('/api/chat');
+                const data = await resp.json();
+                renderChat(data.messages || []);
+            } catch (e) {}
+        }
+
+        function onChatInputKey(e) {
+            if (e.key === 'Enter' && !e.shiftKey) {
+                e.preventDefault();
+                sendChatMessage();
+            }
+        }
+
+        async function sendChatMessage() {
+            const input = document.getElementById('chatInput');
+            const status = document.getElementById('chatSendStatus');
+            const text = input.value;
+            if (!text.trim()) return;
+            status.textContent = '发送中…';
+            status.style.color = 'var(--text-secondary)';
+            try {
+                const resp = await fetch('/api/chat', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ text: text })
+                });
+                const data = await resp.json();
+                if (resp.ok) {
+                    input.value = '';
+                    status.textContent = '已发送' + (data.saved_file ? `，并保存为 ${data.saved_file}` : '');
+                    status.style.color = '#27ae60';
+                    await loadChat();
+                    const box = document.getElementById('chatBox');
+                    box.scrollTop = box.scrollHeight;
+                    setTimeout(() => { status.textContent = ''; }, 2500);
+                } else {
+                    status.textContent = '发送失败: ' + (data.detail || resp.status);
+                    status.style.color = '#e74c3c';
+                }
+            } catch (e) {
+                status.textContent = '网络错误';
+                status.style.color = '#e74c3c';
+            }
+        }
+
+        const CHAT_POLL_MS = __CHAT_POLL_MS__;
+
+        setInterval(() => {
+            if (document.hidden) return;
+            if (document.getElementById('chat').classList.contains('active')) {
+                loadChat();
+            }
+        }, CHAT_POLL_MS);
+
+        // 拖拽上传
+        const dropZone = document.getElementById('dropZone');
+        
+        dropZone.addEventListener('dragover', (e) => {
+            e.preventDefault();
+            dropZone.classList.add('dragover');
+        });
+        
+        dropZone.addEventListener('dragleave', () => {
+            dropZone.classList.remove('dragover');
+        });
+        
+        dropZone.addEventListener('drop', (e) => {
+            e.preventDefault();
+            dropZone.classList.remove('dragover');
+            handleFiles(e.dataTransfer.files);
+        });
+        
+        async function handleFiles(files) {
+            if (files.length === 0) return;
+            
+            const progressBar = document.getElementById('progressBar');
+            const progressFill = document.getElementById('progressFill');
+            const progressText = document.getElementById('progressText');
+            const status = document.getElementById('uploadStatus');
+            
+            progressBar.style.display = 'block';
+            progressText.style.display = 'block';
+            
+            for (let i = 0; i < files.length; i++) {
+                const file = files[i];
+                progressFill.style.width = '0%';
+                progressText.textContent = `[${i + 1}/${files.length}] ${file.name} - 0%`;
+                
+                await new Promise((resolve) => {
+                    const xhr = new XMLHttpRequest();
+                    const encodedName = encodeURIComponent(file.name);
+                    xhr.open('POST', `/upload?filename=${encodedName}&size=${file.size}`);
+                    xhr.setRequestHeader('Content-Type', 'application/octet-stream');
+                    
+                    xhr.upload.addEventListener('progress', (e) => {
+                        if (e.lengthComputable) {
+                            const percent = Math.round((e.loaded / e.total) * 100);
+                            progressFill.style.width = percent + '%';
+                            progressText.textContent = `[${i + 1}/${files.length}] ${file.name} - ${percent}%`;
+                        }
+                    });
+                    
+                    xhr.addEventListener('load', () => {
+                        if (xhr.status === 200) {
+                            status.innerHTML = `<div class="alert alert-success">已上传 ${escapeHtml(file.name)}（${i + 1}/${files.length}）</div>`;
+                            if (i === files.length - 1) {
+                                setTimeout(() => {
+                                    progressBar.style.display = 'none';
+                                    progressText.style.display = 'none';
+                                    status.innerHTML = '<div class="alert alert-success">全部上传完成</div>';
+                                }, 1500);
+                            }
+                        } else {
+                            try {
+                                const data = JSON.parse(xhr.responseText);
+                                status.innerHTML = `<div class="alert alert-warning">${escapeHtml(file.name)}: ${escapeHtml(data.detail || '传输失败')}</div>`;
+                            } catch {
+                                status.innerHTML = `<div class="alert alert-warning">${escapeHtml(file.name)}: 传输失败</div>`;
+                            }
+                        }
+                        resolve();
+                    });
+                    
+                    xhr.addEventListener('error', () => {
+                        status.innerHTML = `<div class="alert alert-warning">${escapeHtml(file.name)}: 网络错误</div>`;
+                        resolve();
+                    });
+                    
+                    xhr.send(file);
+                });
+            }
+        }
+        
+        let currentView = 'large';
+
+        function switchView(view) {
+            currentView = view;
+            localStorage.setItem('fileView', view);
+            fetch('/api/view', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ view: view })
+            }).catch(() => {});
+            const fileArea = document.getElementById('fileArea');
+            fileArea.className = 'file-area view-' + view;
+            document.querySelectorAll('.view-btn').forEach(btn => {
+                btn.classList.toggle('active', btn.dataset.view === view);
+            });
+            renderFileList();
+        }
+
+        const EXT = {
+            image: ['jpg', 'jpeg', 'png', 'gif', 'bmp', 'webp', 'svg', 'ico', 'avif'],
+            imageWide: ['jpg', 'jpeg', 'png', 'gif', 'bmp', 'webp', 'svg', 'ico', 'avif', 'heic', 'heif', 'raw', 'psd', 'ai', 'eps'],
+            pdf: ['pdf'],
+            html: ['html', 'htm'],
+            text: ['txt', 'md', 'markdown', 'json', 'csv', 'tsv', 'log', 'xml', 'css', 'scss', 'sass', 'less', 'js', 'jsx', 'ts', 'tsx', 'mjs', 'cjs', 'py', 'pyi', 'java', 'kt', 'kts', 'go', 'rs', 'rb', 'php', 'swift', 'lua', 'pl', 'r', 'scala', 'dart', 'ex', 'exs', 'cs', 'fs', 'vb', 'c', 'cpp', 'h', 'hpp', 'hh', 'sh', 'bash', 'zsh', 'fish', 'bat', 'cmd', 'ps1', 'psm1', 'ini', 'conf', 'config', 'cfg', 'yml', 'yaml', 'toml', 'sql', 'rtf', 'rst', 'adoc', 'asciidoc', 'tex', 'latex', 'diff', 'patch', 'http', 'properties', 'env', 'editorconfig', 'gitignore', 'gitattributes', 'dockerignore', 'makefile', 'cmake', 'gradle', 'npmrc', 'yarnrc'],
+            audio: ['mp3', 'wav', 'ogg', 'm4a', 'aac', 'flac', 'opus', 'weba'],
+            audioWide: ['mp3', 'wav', 'ogg', 'm4a', 'aac', 'flac', 'opus', 'weba', 'aiff', 'alac', 'wma'],
+            video: ['mp4', 'webm', 'mov', 'm4v', 'ogv'],
+            videoWide: ['mp4', 'webm', 'mov', 'm4v', 'ogv', 'ogg', 'avi', 'mkv', 'flv', 'wmv', '3gp'],
+            font: ['woff', 'woff2', 'ttf', 'otf'],
+            fontWide: ['woff', 'woff2', 'ttf', 'otf', 'eot'],
+            archive: ['zip', 'rar', '7z', 'tar', 'gz', 'bz2', 'xz', 'tgz', 'tbz2', 'lz', 'lzma', 'zst', 'iso'],
+            doc: ['doc', 'docx', 'xls', 'xlsx', 'ppt', 'pptx', 'vsd', 'vsdx', 'odt', 'ods', 'odp', 'odg'],
+            ebook: ['epub', 'mobi', 'azw3', 'fb2'],
+            data: ['json', 'xml', 'yaml', 'yml', 'toml', 'ini', 'csv', 'tsv', 'sql', 'db', 'sqlite', 'sqlite3', 'parquet', 'avro'],
+            design: ['psd', 'ai', 'sketch', 'fig', 'xd', 'cdr', 'eps'],
+            web: ['html', 'htm', 'css', 'scss', 'sass', 'less', 'js', 'jsx', 'ts', 'tsx', 'vue', 'svelte'],
+            exe: ['exe', 'msi', 'dmg', 'pkg', 'deb', 'rpm', 'appimage', 'apk', 'ipa', 'bin', 'dll', 'so', 'dylib']
+        };
+
+        function getFileIcon(name) {
+            const ext = name.split('.').pop().toLowerCase();
+
+            if (EXT.imageWide.includes(ext)) return '🖼️';
+            if (EXT.pdf.includes(ext)) return '📕';
+            if (EXT.ebook.includes(ext)) return '📖';
+            if (EXT.doc.includes(ext)) return '📄';
+            if (EXT.design.includes(ext)) return '🎨';
+            if (EXT.html.includes(ext) || EXT.web.includes(ext)) return '🌐';
+            if (EXT.text.includes(ext)) return '💻';
+            if (EXT.data.includes(ext)) return '📊';
+            if (EXT.audioWide.includes(ext)) return '🎵';
+            if (EXT.videoWide.includes(ext)) return '🎬';
+            if (EXT.fontWide.includes(ext)) return '🔤';
+            if (EXT.archive.includes(ext)) return '🗜️';
+            if (EXT.exe.includes(ext)) return '⚙️';
+            return '📎';
+        }
+
+        function isImageFile(name) {
+            const ext = name.split('.').pop().toLowerCase();
+            return EXT.image.includes(ext);
+        }
+
+        function formatDate(timestamp) {
+            if (!timestamp) return '';
+            const d = new Date(timestamp * 1000);
+            const pad = (n) => String(n).padStart(2, '0');
+            return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+        }
+
+        let cachedFiles = [];
+
+        async function loadFileList() {
+            try {
+                const response = await fetch('/api/files');
+                const data = await response.json();
+                cachedFiles = data.files || [];
+
+                const fileCount = document.getElementById('fileCount');
+                const downloadAllBtn = document.getElementById('downloadAllBtn');
+
+                fileCount.textContent = cachedFiles.length;
+
+                if (cachedFiles.length === 0) {
+                    document.getElementById('fileList').innerHTML = '<li class="file-empty">暂无可用文件</li>';
+                    downloadAllBtn.style.display = 'none';
+                } else {
+                    downloadAllBtn.style.display = 'inline-block';
+                    renderFileList();
+                }
+            } catch (error) {
+                console.error('加载文件列表失败:', error);
+            }
+        }
+
+        const _thumbUrlCache = {};
+
+        function isPdfFile(name) {
+            return name.split('.').pop().toLowerCase() === 'pdf';
+        }
+
+        function isVideoFile(name) {
+            const ext = name.split('.').pop().toLowerCase();
+            return EXT.videoWide.includes(ext);
+        }
+
+        async function generatePdfThumb(url, imgEl) {
+            if (window.pdfjsLib === undefined) { imgEl.style.display = 'none'; return; }
+            if (_thumbUrlCache[url]) { imgEl.src = _thumbUrlCache[url]; return; }
+            try {
+                const loadingTask = pdfjsLib.getDocument({ url });
+                const pdf = await loadingTask.promise;
+                const page = await pdf.getPage(1);
+                const scale = 0.5;
+                const viewport = page.getViewport({ scale });
+                const canvas = document.createElement('canvas');
+                canvas.width = viewport.width;
+                canvas.height = viewport.height;
+                await page.render({ canvasContext: canvas.getContext('2d'), viewport }).promise;
+                const dataUrl = canvas.toDataURL('image/jpeg', 0.7);
+                _thumbUrlCache[url] = dataUrl;
+                imgEl.src = dataUrl;
+            } catch (e) {
+                imgEl.style.display = 'none';
+            }
+        }
+
+        function generateVideoThumb(url, imgEl) {
+            if (_thumbUrlCache[url]) { imgEl.src = _thumbUrlCache[url]; return; }
+            const video = document.createElement('video');
+            video.preload = 'metadata';
+            video.muted = true;
+            video.playsInline = true;
+            const cleanup = () => { video.remove(); };
+            video.onloadeddata = () => {
+                try {
+                    video.currentTime = Math.min(0.5, video.duration * 0.1);
+                } catch (e) {
+                    try { video.currentTime = 0; } catch (e2) { cleanup(); imgEl.style.display = 'none'; }
+                }
+            };
+            video.onseeked = () => {
+                try {
+                    const canvas = document.createElement('canvas');
+                    const maxDim = 256;
+                    const ratio = video.videoWidth / video.videoHeight;
+                    if (ratio >= 1) {
+                        canvas.width = maxDim;
+                        canvas.height = Math.round(maxDim / ratio);
+                    } else {
+                        canvas.height = maxDim;
+                        canvas.width = Math.round(maxDim * ratio);
+                    }
+                    canvas.getContext('2d').drawImage(video, 0, 0, canvas.width, canvas.height);
+                    const dataUrl = canvas.toDataURL('image/jpeg', 0.7);
+                    _thumbUrlCache[url] = dataUrl;
+                    imgEl.src = dataUrl;
+                } catch (e) {
+                    imgEl.style.display = 'none';
+                }
+                cleanup();
+            };
+            video.onerror = () => { cleanup(); imgEl.style.display = 'none'; };
+            video.src = url;
+        }
+
+        function generateAsyncThumbs(rootEl) {
+            const container = rootEl || document.getElementById('fileList');
+            if (!container) return;
+            container.querySelectorAll('img[data-thumb-type]').forEach(img => {
+                const type = img.dataset.thumbType;
+                const url = img.dataset.thumbUrl;
+                img.removeAttribute('data-thumb-type');
+                img.removeAttribute('data-thumb-url');
+                if (type === 'pdf') generatePdfThumb(url, img);
+                else if (type === 'video') generateVideoThumb(url, img);
+            });
+        }
+
+        function getThumbHtml(file) {
+            const previewUrl = file.preview_link || `/preview/${encodeURIComponent(file.name)}`;
+            const thumbUrl = file.thumbnail_link || previewUrl;
+            const attrUrl = escapeHtml(thumbUrl);
+            const attrPreview = escapeHtml(previewUrl);
+            const altText = escapeHtml(file.name);
+            const icon = getFileIcon(file.name);
+            if (file.is_image) {
+                return `<img src="${attrUrl}" alt="${altText}" loading="lazy" onerror="this.parentNode.innerHTML='<span class=\\'emoji-icon\\'>${icon}</span>'">`;
+            }
+            if (isPdfFile(file.name)) {
+                return `<img data-thumb-type="pdf" data-thumb-url="${attrPreview}" alt="${altText}" loading="lazy" onerror="this.style.display='none';this.parentNode.insertAdjacentHTML('beforeend','<span class=\\'emoji-icon\\'>${icon}</span>')">`;
+            }
+            if (isVideoFile(file.name)) {
+                return `<img data-thumb-type="video" data-thumb-url="${attrPreview}" alt="${altText}" loading="lazy" onerror="this.style.display='none';this.parentNode.insertAdjacentHTML('beforeend','<span class=\\'emoji-icon\\'>${icon}</span>')">`;
+            }
+            return `<span class="emoji-icon">${icon}</span>`;
+        }
+
+        function renderFileList() {
+            const fileList = document.getElementById('fileList');
+            if (cachedFiles.length === 0) {
+                fileList.innerHTML = '<li class="file-empty">暂无可用文件</li>';
+                return;
+            }
+
+            if (currentView === 'details') {
+                fileList.innerHTML = `
+                    <li class="file-list-header">
+                        <span></span>
+                        <span>名称</span>
+                        <span style="text-align:right;">大小</span>
+                        <span>修改时间</span>
+                        <span style="text-align:right;">操作</span>
+                    </li>
+                ` + cachedFiles.map(file => {
+                    const size = formatFileSize(file.size);
+                    const date = formatDate(file.mtime);
+                    const previewUrl = file.preview_link || `/preview/${encodeURIComponent(file.name)}`;
+                    const argName = jsStr(file.name);
+                    const argPreview = jsStr(previewUrl);
+                    const dispName = escapeHtml(file.name);
+                    const dlLink = escapeHtml(file.download_link);
+                    const thumb = getThumbHtml(file);
+                    return `<li>
+                        <div class="file-thumb" onclick="previewFile('${argName}', '${argPreview}')" title="${dispName}">${thumb}</div>
+                        <span class="file-name" onclick="previewFile('${argName}', '${argPreview}')" title="${dispName}">${dispName}</span>
+                        <span class="file-size">${size}</span>
+                        <span class="file-date">${date}</span>
+                        <span class="file-actions">
+                            <a href="${dlLink}" download="${dispName}" class="icon-download">下载</a>
+                            <button class="btn-delete" onclick="deleteFile('${argName}')" title="删除">删除</button>
+                        </span>
+                    </li>`;
+                }).join('');
+                generateAsyncThumbs(fileList);
+                return;
+            }
+
+            const dlText = '下载';
+            const delText = '删除';
+            fileList.innerHTML = cachedFiles.map(file => {
+                const size = formatFileSize(file.size);
+                const previewUrl = file.preview_link || `/preview/${encodeURIComponent(file.name)}`;
+                const argName = jsStr(file.name);
+                const argPreview = jsStr(previewUrl);
+                const dispName = escapeHtml(file.name);
+                const dlLink = escapeHtml(file.download_link);
+                const thumb = getThumbHtml(file);
+                return `<li onclick="previewFile('${argName}', '${argPreview}')" title="${dispName}">
+                    <div class="file-thumb">${thumb}</div>
+                    <span class="file-name">${dispName}</span>
+                    <span class="file-meta">${size}</span>
+                    <span class="file-actions" onclick="event.stopPropagation()">
+                        <a href="${dlLink}" download="${dispName}" class="icon-download" title="下载">${dlText}</a>
+                        <button class="btn-delete" onclick="deleteFile('${argName}')" title="删除">${delText}</button>
+                    </span>
+                </li>`;
+            }).join('');
+            generateAsyncThumbs(fileList);
+        }
+
+        function formatFileSize(bytes) {
+            if (bytes === 0) return '0 B';
+            const k = 1024;
+            const sizes = ['B', 'KB', 'MB', 'GB'];
+            const i = Math.floor(Math.log(bytes) / Math.log(k));
+            return parseFloat((bytes / Math.pow(k, i)).toFixed(2)) + ' ' + sizes[i];
+        }
+
+        function getFileType(name) {
+            const ext = name.split('.').pop().toLowerCase();
+
+            if (EXT.image.includes(ext)) return 'image';
+            if (EXT.pdf.includes(ext)) return 'pdf';
+            if (EXT.html.includes(ext)) return 'html';
+            if (EXT.text.includes(ext)) return 'text';
+            if (EXT.audio.includes(ext)) return 'audio';
+            if (EXT.video.includes(ext)) return 'video';
+            if (EXT.font.includes(ext)) return 'font';
+            return 'unsupported';
+        }
+
+        let currentRotation = 0;
+        let currentPreviewIndex = -1;
+
+        async function previewFile(name, url) {
+            const modal = document.getElementById('previewModal');
+            const title = document.getElementById('previewTitle');
+            const content = document.getElementById('previewContent');
+            const type = getFileType(name);
+
+            currentPreviewIndex = cachedFiles.findIndex(f => f.name === name);
+            const fileSize = cachedFiles[currentPreviewIndex]?.size || 0;
+            const safeUrl = escapeHtml(url);
+            const safeAlt = escapeHtml(name);
+            title.textContent = name;
+            content.innerHTML = '<div class="preview-loading">加载中...</div>';
+            modal.classList.add('active');
+            currentRotation = 0;
+
+            if (type === 'image') {
+                content.innerHTML = `<img src="${safeUrl}" alt="${safeAlt}" onerror="previewError()">`;
+            } else if (type === 'pdf') {
+                content.innerHTML = `<iframe src="${safeUrl}"></iframe>`;
+            } else if (type === 'audio') {
+                content.innerHTML = `<audio controls src="${safeUrl}"></audio>`;
+            } else if (type === 'video') {
+                content.innerHTML = `<video controls src="${safeUrl}"></video>`;
+            } else if (type === 'html') {
+                try {
+                    const resp = await fetch(url);
+                    if (!resp.ok) throw new Error('加载失败');
+                    const html = await resp.text();
+                    const sandboxed = html.replace(/<script[\s\S]*?<\/script>/gi, '');
+                    content.innerHTML = `<iframe sandbox="allow-same-origin allow-forms allow-links" srcdoc="${sandboxed.replace(/"/g, '&quot;').replace(/'/g, '&#39;')}" style="width:100%;height:100%;border:0;background:white;"></iframe>`;
+                } catch (e) {
+                    previewError();
+                }
+            } else if (type === 'font') {
+                content.innerHTML = `
+                    <style>
+                        @font-face { font-family: "preview-font"; src: url("${safeUrl}") format("${escapeHtml(name.split('.').pop())}"); }
+                        .font-preview { font-family: "preview-font", sans-serif; text-align: center; padding: 40px 20px; }
+                        .font-preview .sample-large { font-size: 72px; line-height: 1.3; margin-bottom: 20px; word-break: break-all; }
+                        .font-preview .sample-medium { font-size: 36px; margin-bottom: 16px; }
+                        .font-preview .sample-small { font-size: 18px; color: var(--text-secondary); }
+                    </style>
+                    <div class="font-preview">
+                        <div class="sample-large">The Quick Brown Fox</div>
+                        <div class="sample-medium">0123456789 ABC abc</div>
+                        <div class="sample-small">Aa Bb Cc Dd Ee Ff Gg Hh Ii Jj Kk Ll Mm Nn Oo Pp Qq Rr Ss Tt Uu Vv Ww Xx Yy Zz</div>
+                    </div>`;
+            } else if (type === 'text') {
+                if (fileSize > 2097152) {
+                    content.innerHTML = `
+                        <div class="preview-unsupported">
+                            <div class="icon">📄</div>
+                            <p>文件较大（${formatFileSize(fileSize)}），无法在线预览</p>
+                            <p style="margin-top:8px;color:#999;font-size:13px;">请点击「下载」查看文件内容</p>
+                        </div>`;
+                    return;
+                }
+                try {
+                    const resp = await fetch(url);
+                    if (!resp.ok) throw new Error('加载失败');
+                    const text = await resp.text();
+                    const ext = name.split('.').pop().toLowerCase();
+                    let displayText = text;
+                    let highlighted = false;
+                    if (ext === 'json') {
+                        try { displayText = JSON.stringify(JSON.parse(text), null, 2); highlighted = true; } catch (e) {}
+                    } else if (ext === 'xml' || ext === 'html' || ext === 'htm') {
+                        try {
+                            displayText = text.replace(/></g, '>\n<')
+                                .replace(/(<[^>]*>)/g, '\n$1')
+                                .replace(/^\s*\n/gm, '')
+                                .replace(/\n{2,}/g, '\n')
+                                .split('\n').map(l => '  '.repeat((l.match(/^\s*<\/?/g) ? l.match(/^\s*<\/?/)[0].split('').filter(c => c === '<').length : 0)) + l.trim()).join('\n');
+                            highlighted = true;
+                        } catch (e) {}
+                    }
+                    content.innerHTML = `<pre></pre>`;
+                    content.querySelector('pre').textContent = displayText;
+                } catch (e) {
+                    previewError();
+                }
+            } else if (fileSize > 0 && fileSize <= 262144) {
+                try {
+                    const resp = await fetch(url);
+                    if (!resp.ok) throw new Error('加载失败');
+                    const buf = await resp.arrayBuffer();
+                    const bytes = new Uint8Array(buf);
+                    const lines = [];
+                    for (let i = 0; i < bytes.length; i += 16) {
+                        const chunk = bytes.slice(i, i + 16);
+                        const hex = Array.from(chunk).map(b => b.toString(16).padStart(2, '0')).join(' ');
+                        const ascii = Array.from(chunk).map(b => (b >= 32 && b <= 126) ? String.fromCharCode(b) : '.').join('');
+                        lines.push(`${i.toString(16).padStart(8, '0')}  ${hex.padEnd(48, ' ')}  ${ascii}`);
+                    }
+                    content.innerHTML = `<pre style="font-family:monospace;font-size:12px;line-height:1.5;padding:16px;color:var(--text-primary);background:rgba(128,128,128,0.1);border-radius:8px;max-height:60vh;overflow:auto;">${escapeHtml(lines.join('\n'))}</pre>`;
+                } catch (e) {
+                    content.innerHTML = `
+                        <div class="preview-unsupported">
+                            <div class="icon">📄</div>
+                            <p>该文件类型暂不支持在线预览</p>
+                            <p style="margin-top:8px;color:#999;font-size:13px;">请点击「下载」查看文件内容</p>
+                        </div>`;
+                }
+            } else {
+                content.innerHTML = `
+                    <div class="preview-unsupported">
+                        <div class="icon">📄</div>
+                        <p>该文件类型暂不支持在线预览</p>
+                        <p style="margin-top:8px;color:#999;font-size:13px;">请点击「下载」查看文件内容</p>
+                    </div>`;
+            }
+        }
+
+        function escapeHtml(str) {
+            return String(str)
+                .replace(/&/g, '&amp;')
+                .replace(/</g, '&lt;')
+                .replace(/>/g, '&gt;')
+                .replace(/"/g, '&quot;')
+                .replace(/'/g, '&#39;');
+        }
+
+        function jsStr(str) {
+            return String(str)
+                .replace(/\\/g, '\\\\')
+                .replace(/'/g, "\\'")
+                .replace(/\r/g, '\\r')
+                .replace(/\n/g, '\\n');
+        }
+
+        function prevPreview() {
+            if (cachedFiles.length === 0) return;
+            let idx = currentPreviewIndex - 1;
+            if (idx < 0) idx = cachedFiles.length - 1;
+            openPreviewAt(idx);
+        }
+
+        function nextPreview() {
+            if (cachedFiles.length === 0) return;
+            let idx = currentPreviewIndex + 1;
+            if (idx >= cachedFiles.length) idx = 0;
+            openPreviewAt(idx);
+        }
+
+        function openPreviewAt(idx) {
+            if (idx < 0 || idx >= cachedFiles.length) return;
+            const file = cachedFiles[idx];
+            const previewUrl = file.preview_link || `/preview/${encodeURIComponent(file.name)}`;
+            previewFile(file.name, previewUrl);
+        }
+
+        function downloadPreview() {
+            if (currentPreviewIndex < 0 || currentPreviewIndex >= cachedFiles.length) return;
+            const file = cachedFiles[currentPreviewIndex];
+            const a = document.createElement('a');
+            a.href = file.download_link;
+            a.download = file.name;
+            document.body.appendChild(a);
+            a.click();
+            document.body.removeChild(a);
+        }
+
+        function rotateImage(deg) {
+            currentRotation += deg;
+            const img = document.querySelector('#previewContent img');
+            if (img) {
+                img.style.transform = `rotate(${currentRotation}deg)`;
+            }
+        }
+
+        function previewError() {
+            const content = document.getElementById('previewContent');
+            content.innerHTML = `
+                <div class="preview-unsupported">
+                    <div class="icon">⚠️</div>
+                    <p>预览加载失败</p>
+                </div>`;
+        }
+
+        function closePreview() {
+            const modal = document.getElementById('previewModal');
+            modal.classList.remove('active');
+            const content = document.getElementById('previewContent');
+            content.innerHTML = '<div class="preview-loading">加载中...</div>';
+            currentRotation = 0;
+            currentPreviewIndex = -1;
+        }
+
+        document.addEventListener('keydown', (e) => {
+            if (e.key === 'Escape') closePreview();
+        });
+
+        async function deleteFile(name) {
+            if (!confirm(`确定要删除文件「${name}」吗？此操作不可撤销。`)) {
+                return;
+            }
+            try {
+                const response = await fetch(`/files/${encodeURIComponent(name)}`, {
+                    method: 'DELETE'
+                });
+                const data = await response.json();
+                if (response.ok) {
+                    await loadFileList();
+                } else {
+                    alert(`删除失败：${data.detail || '未知错误'}`);
+                }
+            } catch (error) {
+                alert(`删除失败：${error.message}`);
+            }
+        }
+
+        async function downloadAll() {
+            window.location.href = '/download_all';
+        }
+
+        // 页面加载时从服务器获取保存的视图并刷新文件列表
+        window.addEventListener('load', async () => {
+            try {
+                const resp = await fetch('/api/view');
+                const data = await resp.json();
+                if (data.view) {
+                    currentView = data.view;
+                }
+            } catch (e) {
+                currentView = localStorage.getItem('fileView') || 'large';
+            }
+            switchView(currentView);
+            loadFileList();
+        });
+    </script>
+</body>
+</html>
