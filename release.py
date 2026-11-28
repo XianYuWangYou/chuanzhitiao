@@ -54,9 +54,10 @@ _BREAKING_RE = re.compile(
     re.IGNORECASE | re.MULTILINE,
 )
 _FEATURE_RE = re.compile(
-    r"^feat(?:\([^)]*\))?\s*:|^feat\b|^feature\b|新功能|新增|添加",
+    r"^feat(?:\([^)]*\))?\s*:|^feat\b|^feature\b|新功能|新增",
     re.IGNORECASE | re.MULTILINE,
 )
+_RELEASE_COMMIT_RE = re.compile(r"^发布\s*v?\d", re.IGNORECASE)
 
 
 def read_version() -> str:
@@ -328,10 +329,15 @@ def commits_since_last_release() -> list:
     return commits
 
 
+def meaningful_commits() -> list:
+    """过滤掉发布脚本自身生成的提交（如「发布 v1.0.1」），只保留真实改动。"""
+    return [c for c in commits_since_last_release() if not _RELEASE_COMMIT_RE.match(c[0])]
+
+
 def detect_bump() -> tuple:
     """根据上次发布以来的提交自动判定递增类型，返回 (类型, 判定依据)。
     规则：不兼容变更 → major，新功能 → minor，其余（含无提交）→ patch。"""
-    commits = commits_since_last_release()
+    commits = meaningful_commits()
     if not commits:
         return "patch", "未发现上次发布后的新提交，默认递增补丁号"
     for subject, body in commits:
@@ -344,13 +350,17 @@ def detect_bump() -> tuple:
 
 
 def default_notes() -> str:
-    commits = commits_since_last_release()
+    commits = meaningful_commits()
     if commits:
         return "\n".join(f"- {subject}" for subject, _ in commits[:20])
     result = run_git(["log", "-n", "8", "--pretty=format:- %s"])
     if result.returncode != 0 or not result.stdout.strip():
         return "新版本发布"
-    return result.stdout.strip()
+    lines = [
+        line for line in result.stdout.splitlines()
+        if line.strip() and not _RELEASE_COMMIT_RE.match(line.lstrip("- "))
+    ]
+    return "\n".join(lines) if lines else "新版本发布"
 
 
 def git_publish(version: str, skip_git: bool) -> bool:

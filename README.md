@@ -47,7 +47,7 @@ python release.py --no-build      # 不打包，直接发布 output 目录中已
 | 提交内容 | 递增 |
 |---|---|
 | 含 `BREAKING CHANGE`、`不兼容`、`破坏性`、`feat!:` | major |
-| 以 `feat:` 开头，或含 `新功能`、`新增`、`添加` | minor |
+| 以 `feat:` 开头，或含 `新功能`、`新增` | minor |
 | 其余（修复类提交或没有新提交） | patch |
 
 首次发布需准备 Gitee 私人令牌（「设置 → 私人令牌」，勾选 projects 权限），
