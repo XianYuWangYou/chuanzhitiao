@@ -1,12 +1,12 @@
 {
-  "version": "1.2.0",
-  "tag": "v1.2.0",
-  "title": "v1.2.0",
-  "file": "chuanzhitiao-v1.2.0.exe",
-  "url": "https://gitee.com/xianyuwangyou/chuanzhitiao/releases/download/v1.2.0/chuanzhitiao-v1.2.0.exe",
-  "size": 27279875,
-  "sha256": "404b93bef7e49ef1b087ca08f7cf81788ddd9d81d746ed938c34f494e0e0a25f",
-  "notes": "- feat: 发版自动截图更新预览图，并移除跨平台残留代码",
+  "version": "1.3.0",
+  "tag": "v1.3.0",
+  "title": "v1.3.0",
+  "file": "chuanzhitiao-v1.3.0.exe",
+  "url": "https://gitee.com/xianyuwangyou/chuanzhitiao/releases/download/v1.3.0/chuanzhitiao-v1.3.0.exe",
+  "size": 27271300,
+  "sha256": "77326af5d87f573a8cfbdecb12f8a8f2f350c9c503fd4d3d2ca8acad289ac9b4",
+  "notes": "- feat: 热点卡片改左右布局并支持扫码入网，网页端抽离为 static/index.html\n- 重构: 规范项目目录结构与发布流程\n- 重构: 移动发布脚本到工具目录",
   "published_at": "2026-11-29",
-  "release_url": "https://gitee.com/xianyuwangyou/chuanzhitiao/releases/tag/v1.2.0"
+  "release_url": "https://gitee.com/xianyuwangyou/chuanzhitiao/releases/tag/v1.3.0"
 }
