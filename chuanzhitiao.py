@@ -263,7 +263,8 @@ class ConfigManager:
             "auto_start_windows": False,
             "hide_main_window_on_start": False,
             "ui_font_family": "Segoe UI",
-            "ui_font_size": 12
+            "ui_font_size": 12,
+            "hide_captive_network": True
         }
 
     _VALID_VIEW_MODES = ("large", "medium", "small", "details")
@@ -467,6 +468,15 @@ class ConfigManager:
         if 9 <= value <= 24:
             self.config["ui_font_size"] = value
             self.save()
+
+    @property
+    def hide_captive_network(self) -> bool:
+        return self.config.get("hide_captive_network", True)
+
+    @hide_captive_network.setter
+    def hide_captive_network(self, value: bool):
+        self.config["hide_captive_network"] = bool(value)
+        self.save()
 
 # ============================================================
 # 全局状态管理
@@ -2727,6 +2737,83 @@ def is_port_available(port: int) -> bool:
             return False
 
 # ============================================================
+# 门户认证网络检测（酒店/校园等需登录的网络，设备间通常无法互通）
+# ============================================================
+
+# 连通性探测端点：(host, port, path, 期望)
+#   expect 为 "204" 时期望状态行含 204；否则期望响应体包含该字符串。
+# 命中任一 "ok" 即判定网络无需认证；全部返回非预期 HTTP 才判定为门户。
+# 连接直接失败（无外网等）返回 unknown，保留展示，避免误隐藏可用的离线局域网。
+_CAPTIVE_PROBE_TARGETS = (
+    ("clients3.google.com", 80, "/generate_204", "204"),
+    ("connectivitycheck.gstatic.com", 80, "/generate_204", "204"),
+    ("www.msftconnecttest.com", 80, "/connecttest.txt", "Microsoft Connect Test"),
+)
+_CAPTIVE_PROBE_TIMEOUT = 3.0
+_CAPTIVE_CACHE_TTL = 90.0
+
+
+def probe_captive_portal(local_ip: str, timeout: float = _CAPTIVE_PROBE_TIMEOUT) -> str:
+    """检测指定本机 IP 所在网络是否为需要认证的门户网络（captive portal）。
+    返回:
+      "ok"      —— 探测端点返回预期结果，网络无需认证（设备可互通）
+      "portal"  —— 返回重定向或非预期内容，判定为需登录 / 设备隔离的网络
+      "unknown" —— 连接失败（如无外网），无法判定，保留展示
+    通过 source_address 绑定到 local_ip 发起连接，确保走对应网卡。"""
+    if not _is_valid_lan_ip(local_ip):
+        return "unknown"
+    for host, port, path, expect in _CAPTIVE_PROBE_TARGETS:
+        sock = None
+        try:
+            sock = socket.create_connection(
+                (host, port), timeout=timeout, source_address=(local_ip, 0))
+            sock.settimeout(timeout)
+            req = (f"GET {path} HTTP/1.1\r\nHost: {host}\r\n"
+                   f"User-Agent: {APP_ID}/captive-probe\r\n"
+                   f"Accept: */*\r\nConnection: close\r\n\r\n")
+            sock.sendall(req.encode("ascii"))
+            data = b""
+            while True:
+                try:
+                    chunk = sock.recv(4096)
+                except socket.timeout:
+                    break
+                if not chunk:
+                    break
+                data += chunk
+                if len(data) > 16384:
+                    break
+        except Exception:
+            if sock is not None:
+                try:
+                    sock.close()
+                except Exception:
+                    pass
+            continue
+        if sock is not None:
+            try:
+                sock.close()
+            except Exception:
+                pass
+        text = data.decode("utf-8", errors="ignore")
+        if not text:
+            continue
+        first_line = text.split("\r\n", 1)[0]
+        low = text.lower()
+        if expect == "204":
+            if " 204 " in first_line or first_line.endswith(" 204"):
+                return "ok"
+        else:
+            if expect in text:
+                return "ok"
+        # 非预期响应：重定向 / 网页内容 / 代理认证等 → 门户或受管控网络
+        if (" 30" in first_line) or ("<html" in low) or ("<head" in low) \
+                or ("location:" in low) or ("login" in low) \
+                or first_line.startswith("HTTP/"):
+            return "portal"
+    return "unknown"
+
+# ============================================================
 # 网络访问自检（公用网络 + 防火墙拦截会让手机端报 ERR_TIMED_OUT）
 # ============================================================
 
@@ -3322,6 +3409,8 @@ class TrayIcon:
             save_dir = app_state.save_directory
             if self.ui.server_running and self.ui.url:
                 self.icon.title = f"{APP_NAME}\n运行中: {self.ui.url}\n工作目录: {save_dir}"
+            elif self.ui.server_running:
+                self.icon.title = f"{APP_NAME}\n运行中（当前网络不可用）\n工作目录: {save_dir}"
             else:
                 self.icon.title = f"{APP_NAME}\n未启动\n工作目录: {save_dir}"
         except Exception:
@@ -3611,6 +3700,11 @@ class ServerUI:
         self._net_fix_busy = False
         self._net_fix_indexes = []
         self._net_warn_dismissed = False
+
+        self._captive_hidden_ips: set[str] = set()
+        self._captive_cache: dict[str, tuple[float, str]] = {}
+        self._captive_probe_busy = False
+        self._captive_probe_ts = 0.0
 
         self._tray = TrayIcon(self)
 
@@ -4012,6 +4106,19 @@ class ServerUI:
 
         self._bind_tooltip(hs_row, "热点名称不超过 32 个字符，密码 8-63 个字符；\n开启或关闭热点请在「服务」页的「热点详情」中操作")
         self._refresh_hotspot_input_state()
+
+        _divider(svc_card)
+
+        self.hide_captive_var = tk.BooleanVar(value=app_state.config.hide_captive_network)
+        self._hide_captive_cb = ctk.CTkCheckBox(
+            svc_card, text="隐藏需要认证的网络地址",
+            variable=self.hide_captive_var, command=self._on_hide_captive_toggle,
+            font=ctk.CTkFont(family="Segoe UI", size=13),
+            checkbox_width=18, checkbox_height=18,
+        )
+        self._hide_captive_cb.pack(fill=tk.X, padx=14, pady=(0, 6))
+        self._bind_tooltip(self._hide_captive_cb,
+                           "酒店/校园等需登录认证的网络，设备间通常无法互通；开启后自动检测并隐藏这类地址")
 
         # ---------- 卡片2：启动与窗口 ----------
         start_card = self._make_card(page, "启动与窗口")
@@ -4747,7 +4854,8 @@ class ServerUI:
         self._tray.update_tooltip()
 
         self._check_net_access_async()
-    
+        self._check_captive_async()
+
     def _run_server(self, port):
         try:
             config = uvicorn.Config(
@@ -4840,6 +4948,8 @@ class ServerUI:
         self.status_text.configure(text="已停止", text_color="#e74c3c")
         self._show_qr_placeholder()
         self._hide_net_warning()
+        self._captive_hidden_ips.clear()
+        self._captive_probe_ts = 0.0
         logger.append("服务已停止", "INFO")
         self._tray.update_menu()
         self._tray.update_tooltip()
@@ -4869,6 +4979,12 @@ class ServerUI:
             fallback = get_local_ip()
             if _is_valid_lan_ip(fallback) and (enabled or fallback not in hotspot_set):
                 local_ips.append(fallback)
+        # 过滤掉被判定为需认证 / 设备无法互通的网络地址（热点地址始终保留）
+        hidden = set(getattr(self, "_captive_hidden_ips", set()))
+        if hidden and app_state.config.hide_captive_network:
+            hotspot_keep = hotspot_ip if enabled else ""
+            local_ips = [ip for ip in local_ips
+                         if ip == hotspot_keep or ip not in hidden]
         return local_ips
 
     def _refresh_url_display(self, hotspot_ip: str = ""):
@@ -4879,26 +4995,46 @@ class ServerUI:
         if not local_ips:
             self.urls = []
             self.url = ""
-            self._show_qr_placeholder()
+            # 区分空列表的原因：全部地址被认证网络过滤隐藏，还是真的无可用地址
+            if app_state.config.hide_captive_network and getattr(self, "_captive_hidden_ips", set()):
+                self._show_qr_captive_placeholder()
+            else:
+                self._show_qr_placeholder()
             self._tray.update_menu()
             self._tray.update_tooltip()
+            self._check_captive_async()
             return
         self.urls = [f"http://{ip}:{self.current_port}" for ip in local_ips]
         self.url = self.urls[0] if self.urls else ""
         self._show_qr_codes(self.urls)
         self._tray.update_menu()
         self._tray.update_tooltip()
+        self._check_captive_async()
 
     def _reset_qr_container(self):
         for w in self.qr_container.winfo_children():
             w.destroy()
-    
+
     def _show_qr_placeholder(self):
         self._reset_qr_container()
         box = ctk.CTkFrame(self.qr_container, width=136, height=152, corner_radius=6, fg_color=("#f0f0f0", "#3a3a3a"))
         box.pack(side=tk.LEFT)
         box.pack_propagate(False)
         ctk.CTkLabel(box, text="启动服务后\n显示二维码", text_color=self.TEXT_SECONDARY, font=ctk.CTkFont(family="Segoe UI", size=11)).place(relx=0.5, rely=0.5, anchor="center")
+
+    def _show_qr_captive_placeholder(self):
+        """服务运行中，但所有展示地址都因认证网络 / 设备隔离被隐藏时的说明占位符。"""
+        self._reset_qr_container()
+        box = ctk.CTkFrame(self.qr_container, width=210, height=152, corner_radius=6,
+                           fg_color=("#fff8e1", "#33291a"))
+        box.pack(side=tk.LEFT)
+        box.pack_propagate(False)
+        ctk.CTkLabel(
+            box,
+            text="当前网络需认证\n设备间无法互通\n请开启热点或切换网络",
+            text_color=("#8a6d00", "#f0c36d"),
+            font=ctk.CTkFont(family="Segoe UI", size=11),
+            justify="center").place(relx=0.5, rely=0.5, anchor="center")
     
     def _show_qr_codes(self, urls: list[str]):
         self._reset_qr_container()
@@ -4962,6 +5098,72 @@ class ServerUI:
         self._show_net_warning(
             f"检测到「{aliases}」处于公用网络，Windows 防火墙默认拦截入站连接，"
             f"手机端会表现为连接超时。点击「一键修复」将该网络设为专用并放行本程序。")
+
+    def _check_captive_async(self):
+        """后台检测各展示地址是否处于需认证 / 设备隔离的网络，命中则隐藏该地址。"""
+        if not app_state.config.hide_captive_network:
+            self._captive_hidden_ips.clear()
+            return
+        if sys.platform != "win32":
+            return
+        if getattr(self, "_captive_probe_busy", False):
+            return
+        now = time.monotonic()
+        if now - getattr(self, "_captive_probe_ts", 0.0) < 4.0:
+            return
+        ips = [u.split("//")[-1].split(":")[0] for u in (self.urls or [])]
+        if not ips:
+            return
+        hotspot_ip = getattr(self, "_display_hotspot_ip", "")
+        to_probe: list[str] = []
+        for ip in ips:
+            if hotspot_ip and ip == hotspot_ip:
+                continue
+            cached = self._captive_cache.get(ip)
+            if cached and now - cached[0] < _CAPTIVE_CACHE_TTL:
+                continue
+            to_probe.append(ip)
+        if not to_probe:
+            return
+        self._captive_probe_ts = now
+        self._captive_probe_busy = True
+        threading.Thread(target=self._check_captive_thread, args=(to_probe,), daemon=True).start()
+
+    def _check_captive_thread(self, ips: list[str]):
+        results: dict[str, str] = {}
+        for ip in ips:
+            try:
+                results[ip] = probe_captive_portal(ip)
+            except Exception:
+                results[ip] = "unknown"
+        self.root.after(0, lambda: self._on_captive_result(results))
+
+    def _on_captive_result(self, results: dict[str, str]):
+        self._captive_probe_busy = False
+        now = time.monotonic()
+        changed = False
+        for ip, verdict in results.items():
+            self._captive_cache[ip] = (now, verdict)
+            if verdict == "portal":
+                if ip not in self._captive_hidden_ips:
+                    self._captive_hidden_ips.add(ip)
+                    changed = True
+                    logger.append(f"地址 {ip} 所在网络需要认证或设备无法互通，已隐藏", "WARN")
+            else:
+                if ip in self._captive_hidden_ips:
+                    self._captive_hidden_ips.discard(ip)
+                    changed = True
+                    logger.append(f"地址 {ip} 网络已可互通，恢复展示", "INFO")
+        if changed and getattr(self, "server_running", False):
+            self._refresh_url_display()
+
+    def _on_hide_captive_toggle(self):
+        app_state.config.hide_captive_network = self.hide_captive_var.get()
+        self._captive_cache.clear()
+        self._captive_hidden_ips.clear()
+        self._captive_probe_ts = 0.0
+        if getattr(self, "server_running", False):
+            self._refresh_url_display()
 
     def _show_net_warning(self, text: str):
         if getattr(self, "_net_warn_dismissed", False):
@@ -5153,6 +5355,9 @@ class ServerUI:
                 logger.append("检测到热点已被系统关闭，开关已同步关闭", "INFO")
             else:
                 logger.append("检测到热点已关闭，已刷新地址列表", "INFO")
+        self._captive_cache.clear()
+        self._captive_hidden_ips.clear()
+        self._captive_probe_ts = 0.0
         self._refresh_main_hotspot_display()
         self._refresh_url_display()
         self._net_warn_dismissed = False
