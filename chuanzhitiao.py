@@ -11,6 +11,7 @@ import asyncio
 import time
 import json
 import io
+import hashlib
 import mimetypes
 import argparse
 import threading
@@ -41,7 +42,70 @@ import ctypes
 
 MAX_FILE_SIZE_MB_DEFAULT = 500
 MAX_FILE_SIZE_MB_LIMIT = 10240
-APP_VERSION = "20261128"
+
+
+def _read_version_file() -> str:
+    """读取 version.txt 中的版本号，作为版本号的唯一来源。
+    打包后依次尝试 PyInstaller 临时目录、可执行文件同级目录；开发时取源码同级目录。"""
+    candidates: list[str] = []
+    if getattr(sys, "frozen", False):
+        meipass = getattr(sys, "_MEIPASS", None)
+        if meipass:
+            candidates.append(os.path.join(meipass, "version.txt"))
+        try:
+            candidates.append(os.path.join(os.path.dirname(sys.executable), "version.txt"))
+        except Exception:
+            pass
+    try:
+        candidates.append(os.path.join(os.path.dirname(os.path.abspath(__file__)), "version.txt"))
+    except Exception:
+        pass
+    for path in candidates:
+        try:
+            if path and os.path.exists(path):
+                with open(path, "r", encoding="utf-8") as f:
+                    lines = f.read().strip().splitlines()
+                if lines and lines[0].strip():
+                    return lines[0].strip()
+        except Exception:
+            continue
+    return ""
+
+
+def _derive_app_version() -> str:
+    """版本号以 version.txt 为唯一来源，避免运行时猜测。
+    兼容旧版本：若缺少 version.txt，则从可执行文件名（chuanzhitiao<yyyyMMdd>.exe）解析日期；
+    再回退到可执行文件/源文件的修改日期；最后兜底为今天。"""
+    version = _read_version_file()
+    if version:
+        return version
+
+    names: list[str] = []
+    try:
+        if getattr(sys, "frozen", False):
+            names.append(os.path.basename(sys.executable))
+        names.append(os.path.basename(__file__))
+    except Exception:
+        pass
+    date_re = re.compile(r'(\d{8})(?:[-._]([0-9]+))?')
+    for name in names:
+        m = date_re.search(name)
+        if not m:
+            continue
+        try:
+            datetime.strptime(m.group(1), "%Y%m%d")
+        except ValueError:
+            continue
+        rev = m.group(2)
+        return f"{m.group(1)}-{rev}" if rev else m.group(1)
+    try:
+        version_source = sys.executable if getattr(sys, "frozen", False) else __file__
+        return datetime.fromtimestamp(os.path.getmtime(version_source)).strftime("%Y%m%d")
+    except Exception:
+        return datetime.now().strftime("%Y%m%d")
+
+
+APP_VERSION = _derive_app_version()
 APP_NAME = "传纸条"
 APP_SUBTITLE = "局域网快传"
 APP_FULL_NAME = f"{APP_NAME} · {APP_SUBTITLE}"
@@ -49,11 +113,14 @@ APP_ID = "ChuanZhiTiao"
 APP_ID_LEGACY = ("FileTransfer",)
 APP_AUTHOR = "咸鱼网友"
 GITEE_OWNER = "xianyuwangyou"
-GITEE_REPO = "file-transfer"
+GITEE_REPO = "chuanzhitiao"
+GITEE_RELEASES_API = f"https://gitee.com/api/v5/repos/{GITEE_OWNER}/{GITEE_REPO}/releases"
 GITEE_RELEASE_API = f"https://gitee.com/api/v5/repos/{GITEE_OWNER}/{GITEE_REPO}/releases/latest"
 GITEE_COMMITS_API = f"https://gitee.com/api/v5/repos/{GITEE_OWNER}/{GITEE_REPO}/commits"
 GITEE_REPO_URL = f"https://gitee.com/{GITEE_OWNER}/{GITEE_REPO}"
 GITEE_AUTHOR_URL = f"https://gitee.com/{GITEE_OWNER}"
+GITEE_BRANCH = "main"
+UPDATE_MANIFEST_URL = f"https://gitee.com/{GITEE_OWNER}/{GITEE_REPO}/raw/{GITEE_BRANCH}/update.json"
 
 
 _VERSION_DATE_RE = re.compile(r'(\d{8})(?:[-._]([0-9]+))?')
@@ -87,7 +154,12 @@ def _is_version_newer(remote, local):
         return True
     if remote[0] != local[0]:
         return remote[0] > local[0]
-    return remote[1] > local[1]
+    remote_parts = tuple(remote[1])
+    local_parts = tuple(local[1])
+    width = max(len(remote_parts), len(local_parts))
+    remote_parts += (0,) * (width - len(remote_parts))
+    local_parts += (0,) * (width - len(local_parts))
+    return remote_parts > local_parts
 
 
 def _format_version(ver):
@@ -264,7 +336,8 @@ class ConfigManager:
             "hide_main_window_on_start": False,
             "ui_font_family": "Segoe UI",
             "ui_font_size": 12,
-            "hide_captive_network": True
+            "hide_captive_network": True,
+            "save_text_as_file": True
         }
 
     _VALID_VIEW_MODES = ("large", "medium", "small", "details")
@@ -357,7 +430,16 @@ class ConfigManager:
         if value in self._VALID_VIEW_MODES:
             self.config["view_mode"] = value
             self.save()
-    
+
+    @property
+    def save_text_as_file(self) -> bool:
+        return bool(self.config.get("save_text_as_file", True))
+
+    @save_text_as_file.setter
+    def save_text_as_file(self, value: bool):
+        self.config["save_text_as_file"] = bool(value)
+        self.save()
+
     @property
     def auto_start_server(self) -> bool:
         return self.config.get("auto_start_server", False)
@@ -484,28 +566,106 @@ class ConfigManager:
 
 class AppState:
     """应用状态管理"""
-    
+
+    CHAT_LIMIT = 500
+
     def __init__(self):
         self.config = ConfigManager()
         self.server = None
         self.on_shutdown_request = None
+        self.on_chat_received = None
+        self._chat_lock = threading.Lock()
+        self.chat_messages: list[dict] = []
+        self._next_chat_id = 1
+        self._load_chat()
         self._ensure_save_directory()
-    
+
     @property
     def save_directory(self) -> str:
         """动态获取工作目录，确保始终使用最新配置"""
         return self.config.save_directory
-    
+
     @save_directory.setter
     def save_directory(self, value: str):
         """设置工作目录时同步更新配置"""
         self.config.save_directory = value
-    
+
     @property
     def max_file_size_bytes(self) -> int:
         """动态获取单个文件大小上限（字节）"""
         return self.config.max_file_size_mb * 1024 * 1024
-    
+
+    def _chat_file(self) -> Path:
+        return Path(self.config.config_file).parent / "chat_history.json"
+
+    def _load_chat(self):
+        try:
+            p = self._chat_file()
+            if p.exists():
+                with open(p, "r", encoding="utf-8") as f:
+                    data = json.load(f)
+                if isinstance(data, list):
+                    msgs = []
+                    for m in data:
+                        if not isinstance(m, dict) or "text" not in m:
+                            continue
+                        msgs.append({
+                            "id": 0,
+                            "direction": m.get("direction", "in"),
+                            "text": m["text"],
+                            "time": m.get("time", ""),
+                        })
+                    self.chat_messages = msgs
+        except Exception:
+            self.chat_messages = []
+        nid = 1
+        for m in self.chat_messages:
+            m["id"] = nid
+            nid += 1
+        self._next_chat_id = nid
+
+    def _save_chat(self):
+        try:
+            with open(self._chat_file(), "w", encoding="utf-8") as f:
+                json.dump(self.chat_messages, f, ensure_ascii=False)
+        except Exception as e:
+            logger.append(f"保存聊天记录失败: {e}", "ERROR")
+
+    def _append_chat(self, direction: str, text: str) -> dict:
+        entry = {
+            "id": self._next_chat_id,
+            "direction": direction,
+            "text": text,
+            "time": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        }
+        self._next_chat_id += 1
+        self.chat_messages.append(entry)
+        if len(self.chat_messages) > self.CHAT_LIMIT:
+            del self.chat_messages[:len(self.chat_messages) - self.CHAT_LIMIT]
+        self._save_chat()
+        return entry
+
+    def record_incoming_chat(self, text: str) -> dict:
+        """设备 → 主机：记入聊天并通知桌面端刷新/托盘提示（存文件由调用方处理）。"""
+        with self._chat_lock:
+            entry = self._append_chat("in", text)
+        if self.on_chat_received is not None:
+            try:
+                self.on_chat_received(text)
+            except Exception as e:
+                logger.append(f"纸条回调异常: {e}", "WARN")
+        return entry
+
+    def send_outgoing_chat(self, text: str) -> dict:
+        """主机 → 设备：主机发出的消息，供网页端拉取显示。"""
+        with self._chat_lock:
+            return self._append_chat("out", text)
+
+    def clear_chat(self):
+        with self._chat_lock:
+            self.chat_messages.clear()
+            self._save_chat()
+
     def _ensure_save_directory(self):
         """确保工作目录存在，并检查权限"""
         save_dir = self.save_directory
@@ -564,7 +724,6 @@ def _make_upload_middleware(app):
             return
         
         save_dir = app_state.save_directory
-        real_save_dir = os.path.realpath(save_dir)
         max_size = app_state.max_file_size_bytes
         os.makedirs(save_dir, exist_ok=True)
         
@@ -599,23 +758,11 @@ def _make_upload_middleware(app):
             pass
         
         filename = _sanitize_filename(filename_raw)
-        filepath = os.path.realpath(os.path.join(save_dir, filename))
-        
-        if not filepath.startswith(real_save_dir + os.sep) and filepath != real_save_dir:
+        if _resolve_safe_path(save_dir, filename) is None:
             await _json_response(send, 403, {"detail": "非法的文件路径"})
             return
-        
-        if os.path.exists(filepath):
-            name, ext = Path(filename).stem, Path(filename).suffix
-            counter = 1
-            while True:
-                candidate = f"{name}_{counter}{ext}"
-                candidate_path = os.path.join(save_dir, candidate)
-                if not os.path.exists(candidate_path):
-                    filename = candidate
-                    filepath = candidate_path
-                    break
-                counter += 1
+
+        filename, filepath = _unique_filepath(save_dir, filename)
         
         received = 0
         last_log_mb = [0]
@@ -1426,6 +1573,75 @@ MAIN_HTML = r"""
             font-size: 13px;
             padding: 40px;
         }
+        #chat.tab-content.active {
+            display: flex;
+            flex-direction: column;
+            height: 70vh;
+        }
+        .chat-box {
+            flex: 1;
+            overflow-y: auto;
+            display: flex;
+            flex-direction: column;
+            gap: 10px;
+            padding: 12px;
+            border-radius: var(--radius);
+            background: var(--bg-content);
+            border: 1px solid var(--border);
+        }
+        .chat-msg { display: flex; }
+        .chat-msg.out { justify-content: flex-end; }
+        .chat-bubble {
+            max-width: 75%;
+            padding: 8px 12px;
+            border-radius: 12px;
+            font-size: 14px;
+            line-height: 1.5;
+            word-break: break-word;
+            white-space: pre-wrap;
+        }
+        .chat-msg.in .chat-bubble {
+            background: var(--bg-card, #fff);
+            border: 1px solid var(--border);
+            color: var(--text-primary);
+            border-top-left-radius: 4px;
+        }
+        .chat-msg.out .chat-bubble {
+            background: var(--accent);
+            color: #fff;
+            border-top-right-radius: 4px;
+        }
+        .chat-meta {
+            font-size: 10px;
+            opacity: 0.75;
+            margin-bottom: 2px;
+        }
+        .chat-empty {
+            margin: auto;
+            color: var(--text-secondary);
+            font-size: 13px;
+            text-align: center;
+        }
+        .chat-input-bar {
+            display: flex;
+            gap: 8px;
+            margin-top: 12px;
+            align-items: flex-end;
+        }
+        .chat-input-bar textarea {
+            flex: 1;
+            min-height: 44px;
+            max-height: 140px;
+            box-sizing: border-box;
+            padding: 10px 12px;
+            border-radius: var(--radius);
+            border: 1px solid var(--border);
+            background: var(--bg-content);
+            color: var(--text-primary);
+            font-size: 14px;
+            resize: vertical;
+            font-family: inherit;
+        }
     </style>
     <script src="https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js"></script>
     <script>if (window.pdfjsLib) { window.pdfjsLib.GlobalWorkerOptions.workerSrc = 'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js'; }</script>
@@ -1444,6 +1660,7 @@ MAIN_HTML = r"""
             <div class="tabs">
                 <div class="tab active" onclick="switchTab('upload', event)">传到主机</div>
                 <div class="tab" onclick="switchTab('download', event)">传到本设备</div>
+                <div class="tab" onclick="switchTab('chat', event)">纸条</div>
             </div>
             
             <div id="upload" class="tab-content active">
@@ -1489,6 +1706,18 @@ MAIN_HTML = r"""
                     <ul class="file-list" id="fileList"></ul>
                 </div>
             </div>
+
+            <div id="chat" class="tab-content">
+                <div class="chat-box" id="chatBox">
+                    <div class="chat-empty">还没有消息，发送一条试试吧</div>
+                </div>
+
+                <div class="chat-input-bar">
+                    <textarea id="chatInput" placeholder="输入文字 / 网址 / 代码，回车发送，Shift+回车换行" onkeydown="onChatInputKey(event)"></textarea>
+                    <button class="btn" onclick="sendChatMessage()" style="height:44px;">发送</button>
+                </div>
+                <span id="chatSendStatus" style="color:var(--text-secondary);font-size:12px;margin-top:4px;"></span>
+            </div>
         </div>
     </div>
 
@@ -1523,9 +1752,94 @@ MAIN_HTML = r"""
             
             if (tabName === 'download') {
                 loadFileList();
+            } else if (tabName === 'chat') {
+                loadChat();
             }
         }
-        
+
+        let _chatMaxId = 0;
+
+        function renderChat(messages) {
+            const box = document.getElementById('chatBox');
+            if (!messages || !messages.length) {
+                box.innerHTML = '<div class="chat-empty">还没有消息，发送一条试试吧</div>';
+                return;
+            }
+            box.innerHTML = '';
+            messages.forEach(m => {
+                const out = m.direction === 'in';
+                const row = document.createElement('div');
+                row.className = 'chat-msg ' + (out ? 'out' : 'in');
+                const bubble = document.createElement('div');
+                bubble.className = 'chat-bubble';
+                const meta = document.createElement('div');
+                meta.className = 'chat-meta';
+                meta.textContent = (out ? '我' : '主机') + (m.time ? ' · ' + m.time.slice(11) : '');
+                const txt = document.createElement('div');
+                txt.textContent = m.text || '';
+                bubble.appendChild(meta);
+                bubble.appendChild(txt);
+                row.appendChild(bubble);
+                box.appendChild(row);
+            });
+            box.scrollTop = box.scrollHeight;
+        }
+
+        async function loadChat() {
+            try {
+                const resp = await fetch('/api/chat');
+                const data = await resp.json();
+                const msgs = data.messages || [];
+                if (data.max_id !== _chatMaxId) {
+                    _chatMaxId = data.max_id || 0;
+                    renderChat(msgs);
+                }
+            } catch (e) {}
+        }
+
+        function onChatInputKey(e) {
+            if (e.key === 'Enter' && !e.shiftKey) {
+                e.preventDefault();
+                sendChatMessage();
+            }
+        }
+
+        async function sendChatMessage() {
+            const input = document.getElementById('chatInput');
+            const status = document.getElementById('chatSendStatus');
+            const text = input.value;
+            if (!text.trim()) return;
+            status.textContent = '发送中…';
+            status.style.color = 'var(--text-secondary)';
+            try {
+                const resp = await fetch('/api/chat', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ text: text })
+                });
+                const data = await resp.json();
+                if (resp.ok) {
+                    input.value = '';
+                    status.textContent = '已发送' + (data.saved_file ? `，并保存为 ${data.saved_file}` : '');
+                    status.style.color = '#27ae60';
+                    await loadChat();
+                    setTimeout(() => { status.textContent = ''; }, 2500);
+                } else {
+                    status.textContent = '发送失败: ' + (data.detail || resp.status);
+                    status.style.color = '#e74c3c';
+                }
+            } catch (e) {
+                status.textContent = '网络错误';
+                status.style.color = '#e74c3c';
+            }
+        }
+
+        setInterval(() => {
+            if (document.getElementById('chat').classList.contains('active')) {
+                loadChat();
+            }
+        }, 2500);
+
         // 拖拽上传
         const dropZone = document.getElementById('dropZone');
         
@@ -2138,7 +2452,6 @@ async def upload_file(files: list[UploadFile] = File(...)):
     """接收上传的文件"""
     saved_files = []
     save_dir = app_state.save_directory
-    real_save_dir = os.path.realpath(save_dir)
     max_size = app_state.max_file_size_bytes
     
     try:
@@ -2160,22 +2473,9 @@ async def upload_file(files: list[UploadFile] = File(...)):
         os.makedirs(save_dir, exist_ok=True)
         
         filename = _sanitize_filename(file.filename)
-        filepath = os.path.realpath(os.path.join(save_dir, filename))
-        
-        if not filepath.startswith(real_save_dir + os.sep) and filepath != real_save_dir:
+        if _resolve_safe_path(save_dir, filename) is None:
             raise HTTPException(status_code=403, detail="非法的文件路径")
-        
-        if os.path.exists(filepath):
-            name, ext = Path(filename).stem, Path(filename).suffix
-            counter = 1
-            while True:
-                new_filename = f"{name}_{counter}{ext}"
-                new_filepath = os.path.join(save_dir, new_filename)
-                if not os.path.exists(new_filepath):
-                    filename = new_filename
-                    filepath = new_filepath
-                    break
-                counter += 1
+        filename, filepath = _unique_filepath(save_dir, filename)
         
         file_size = 0
         async with aiofiles.open(filepath, 'wb') as f:
@@ -2213,13 +2513,8 @@ async def get_files():
 @app.delete("/files/{filename}")
 async def delete_file(filename: str):
     """删除工作目录中的指定文件"""
-    save_dir = app_state.save_directory
-    real_save_dir = os.path.realpath(save_dir)
-
-    filepath = os.path.normpath(os.path.join(save_dir, filename))
-    real_filepath = os.path.realpath(filepath)
-
-    if not real_filepath.startswith(real_save_dir + os.sep) and real_filepath != real_save_dir:
+    real_filepath = _resolve_safe_path(app_state.save_directory, filename)
+    if real_filepath is None:
         raise HTTPException(status_code=403, detail="非法的文件路径")
 
     if not os.path.exists(real_filepath):
@@ -2242,19 +2537,13 @@ async def delete_file(filename: str):
 @app.get("/download/{filename}")
 async def download_file(filename: str):
     """下载单个文件"""
-    save_dir = app_state.save_directory
-    
-    # 防止路径遍历攻击：解析真实路径并验证是否在工作目录内
-    filepath = os.path.normpath(os.path.join(save_dir, filename))
-    real_save_dir = os.path.realpath(save_dir)
-    real_filepath = os.path.realpath(filepath)
-    
-    if not real_filepath.startswith(real_save_dir + os.sep) and real_filepath != real_save_dir:
+    real_filepath = _resolve_safe_path(app_state.save_directory, filename)
+    if real_filepath is None:
         raise HTTPException(status_code=403, detail="非法的文件路径")
-    
+
     if not os.path.exists(real_filepath):
         raise HTTPException(status_code=404, detail="文件不存在")
-    
+
     return FileResponse(
         real_filepath,
         filename=filename,
@@ -2264,13 +2553,8 @@ async def download_file(filename: str):
 @app.get("/preview/{filename}")
 async def preview_file(filename: str):
     """预览单个文件（内联显示，浏览器可直接渲染图片/PDF/文本等）"""
-    save_dir = app_state.save_directory
-
-    filepath = os.path.normpath(os.path.join(save_dir, filename))
-    real_save_dir = os.path.realpath(save_dir)
-    real_filepath = os.path.realpath(filepath)
-
-    if not real_filepath.startswith(real_save_dir + os.sep) and real_filepath != real_save_dir:
+    real_filepath = _resolve_safe_path(app_state.save_directory, filename)
+    if real_filepath is None:
         raise HTTPException(status_code=403, detail="非法的文件路径")
 
     if not os.path.exists(real_filepath):
@@ -2303,13 +2587,8 @@ def _render_thumbnail(real_filepath: str) -> bytes:
 @app.get("/thumbnail/{filename}")
 async def thumbnail_file(filename: str):
     """生成图片缩略图（用于图标视图快速预览）"""
-    save_dir = app_state.save_directory
-
-    filepath = os.path.normpath(os.path.join(save_dir, filename))
-    real_save_dir = os.path.realpath(save_dir)
-    real_filepath = os.path.realpath(filepath)
-
-    if not real_filepath.startswith(real_save_dir + os.sep) and real_filepath != real_save_dir:
+    real_filepath = _resolve_safe_path(app_state.save_directory, filename)
+    if real_filepath is None:
         raise HTTPException(status_code=403, detail="非法的文件路径")
 
     if not os.path.exists(real_filepath):
@@ -2457,6 +2736,61 @@ async def set_view_mode(request: Request):
     logger.append(f"视图模式已更改为: {view}", "INFO")
     return {"status": "ok", "view": app_state.config.view_mode}
 
+_TEXT_MAX_CHARS = 1024 * 1024
+
+
+async def _handle_incoming_text(text: str) -> dict:
+    """设备 → 主机：按配置存文件、记入聊天并通知桌面端。"""
+    text = text[:_TEXT_MAX_CHARS]
+
+    saved_filename = None
+    if app_state.config.save_text_as_file and text.strip():
+        save_dir = app_state.save_directory
+        os.makedirs(save_dir, exist_ok=True)
+        stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        base = _sanitize_filename(f"纸条_{stamp}.txt")
+        filename, filepath = _unique_filepath(save_dir, base)
+        try:
+            async with aiofiles.open(filepath, "w", encoding="utf-8") as f:
+                await f.write(text)
+            saved_filename = filename
+            logger.append(f"已保存纸条: {filename}", "SUCCESS")
+        except Exception as e:
+            logger.append(f"保存纸条失败: {e}", "ERROR")
+
+    entry = app_state.record_incoming_chat(text)
+    preview = text if len(text) <= 40 else text[:40] + "…"
+    logger.append(f"收到纸条: {preview}", "SUCCESS")
+
+    return {
+        "status": "success",
+        "id": entry["id"],
+        "saved_file": saved_filename,
+        "length": len(text),
+    }
+
+
+@app.post("/api/chat")
+async def post_chat(request: Request):
+    """网页端发送一条消息到主机聊天（记入聊天记录，按配置保存为文件）"""
+    try:
+        data = await request.json()
+    except Exception:
+        raise HTTPException(status_code=400, detail="请求体必须是JSON")
+    text = data.get("text")
+    if not isinstance(text, str) or not text.strip():
+        raise HTTPException(status_code=400, detail="缺少 text 字段")
+    return await _handle_incoming_text(text)
+
+
+@app.get("/api/chat")
+async def get_chat():
+    """返回全部聊天消息（网页端轮询拉取，桌面端直接读内存）"""
+    return {
+        "messages": list(app_state.chat_messages),
+        "max_id": app_state.chat_messages[-1]["id"] if app_state.chat_messages else 0,
+    }
+
 # ============================================================
 # 工具函数
 # ============================================================
@@ -2472,6 +2806,34 @@ def _sanitize_filename(filename: str) -> str:
     if not filename:
         filename = "unnamed_file"
     return filename[:255]
+
+
+def _resolve_safe_path(save_dir: str, filename: str):
+    """把 filename 解析到 save_dir 内部，返回真实绝对路径；
+    为空或越出 save_dir（路径穿越）则返回 None。"""
+    if not filename:
+        return None
+    real_save_dir = os.path.realpath(save_dir)
+    candidate = os.path.realpath(os.path.join(real_save_dir, filename))
+    if candidate == real_save_dir or candidate.startswith(real_save_dir + os.sep):
+        return candidate
+    return None
+
+
+def _unique_filepath(save_dir: str, filename: str):
+    """在 save_dir 内为 filename 找一个不冲突的名字，返回 (filename, filepath)。"""
+    filepath = os.path.join(save_dir, filename)
+    if not os.path.exists(filepath):
+        return filename, filepath
+    name, ext = Path(filename).stem, Path(filename).suffix
+    counter = 1
+    while True:
+        candidate = f"{name}_{counter}{ext}"
+        candidate_path = os.path.join(save_dir, candidate)
+        if not os.path.exists(candidate_path):
+            return candidate, candidate_path
+        counter += 1
+
 
 def list_save_directory_files(save_dir: str) -> list[dict]:
     """获取工作目录中的文件列表（复用逻辑）"""
@@ -3711,6 +4073,7 @@ class ServerUI:
         self._build_layout()
 
         self.create_service_page()
+        self.create_chat_page()
         self.create_settings_page()
         self.create_log_area()
         self.create_status_bar()
@@ -3723,6 +4086,7 @@ class ServerUI:
         self.root.bind("<Unmap>", self._on_window_minimized)
 
         self.root.after(100, self._maybe_start_tray)
+        self.root.after(300, self._chat_tick)
         self.root.after(500, self._start_update_check)
         self.root.after(800, self._maybe_auto_start_server)
         self.root.after(1200, self._start_network_watch)
@@ -4020,6 +4384,118 @@ class ServerUI:
         else:
             self._set_hotspot_status("未开启", self.TEXT_SECONDARY)
 
+    def create_chat_page(self):
+        self._add_nav_item("chat", "纸条", "")
+        page = ctk.CTkFrame(self.page_container, fg_color="transparent")
+        self._pages["chat"] = page
+        self._chat_last_id = -1
+
+        top = ctk.CTkFrame(page, fg_color="transparent")
+        top.pack(fill=tk.X, pady=(0, 8))
+        ctk.CTkLabel(
+            top, text="与已连接设备互传文字，对方发来的内容会显示在这里并可保存为文件",
+            anchor="w", text_color=self.TEXT_SECONDARY,
+            font=ctk.CTkFont(family="Segoe UI", size=12)).pack(side=tk.LEFT)
+        ctk.CTkButton(
+            top, text="清空聊天", width=90, height=28, corner_radius=4,
+            fg_color=("#f0f0f0", "#333333"), hover_color=("#e0e0e0", "#444444"),
+            text_color=self.TEXT_PRIMARY, command=self._clear_chat).pack(side=tk.RIGHT)
+
+        wrap = ctk.CTkFrame(page, fg_color=self.BG_CARD, corner_radius=6,
+                            border_width=1, border_color=("#e5e5e5", "#404040"))
+        wrap.pack(fill=tk.BOTH, expand=True)
+        self._chat_scroll = ctk.CTkScrollableFrame(wrap, fg_color="transparent", corner_radius=0)
+        self._chat_scroll.pack(fill=tk.BOTH, expand=True, padx=8, pady=8)
+
+        input_bar = ctk.CTkFrame(page, fg_color="transparent")
+        input_bar.pack(fill=tk.X, pady=(8, 0))
+        self._chat_input = ctk.CTkTextbox(
+            input_bar, height=64, corner_radius=6,
+            font=ctk.CTkFont(family="Segoe UI", size=13))
+        self._chat_input.pack(side=tk.LEFT, fill=tk.X, expand=True)
+        self._chat_input.bind("<Control-Return>", lambda e: self._send_chat())
+        btn_col = ctk.CTkFrame(input_bar, fg_color="transparent")
+        btn_col.pack(side=tk.LEFT, padx=(8, 0))
+        ctk.CTkButton(
+            btn_col, text="发送 (Ctrl+回车)", width=130, height=32, corner_radius=4,
+            command=self._send_chat).pack()
+        self._chat_hint = ctk.CTkLabel(
+            page, text="", anchor="w", text_color=self.TEXT_SECONDARY,
+            font=ctk.CTkFont(family="Segoe UI", size=11))
+        self._chat_hint.pack(fill=tk.X, pady=(4, 0))
+
+        self._refresh_chat_ui()
+
+    def _chat_tick(self):
+        try:
+            self._refresh_chat_ui()
+        finally:
+            self.root.after(1500, self._chat_tick)
+
+    def _refresh_chat_ui(self):
+        msgs = app_state.chat_messages
+        cur_max = msgs[-1]["id"] if msgs else 0
+        if cur_max == self._chat_last_id:
+            return
+        self._chat_last_id = cur_max
+        for w in self._chat_scroll.winfo_children():
+            w.destroy()
+        if not msgs:
+            ctk.CTkLabel(
+                self._chat_scroll,
+                text="还没有消息，在下方输入发送，或让设备扫码后发来第一条",
+                text_color=self.TEXT_SECONDARY,
+                font=ctk.CTkFont(family="Segoe UI", size=12)).pack(pady=30)
+        else:
+            for m in msgs:
+                self._render_chat_bubble(m)
+        try:
+            self._chat_scroll._parent_canvas.yview_moveto(1.0)
+        except Exception:
+            pass
+
+    def _render_chat_bubble(self, m: dict):
+        out = m.get("direction") == "out"
+        row = ctk.CTkFrame(self._chat_scroll, fg_color="transparent")
+        row.pack(fill=tk.X, pady=3)
+        bubble = ctk.CTkFrame(
+            row, corner_radius=10,
+            fg_color=self.ACCENT_COLOR if out else ("#f0f0f0", "#3a3a3a"))
+        bubble.pack(side=tk.RIGHT if out else tk.LEFT, padx=6)
+        time_str = m.get("time") or ""
+        short_time = (" · " + time_str[11:16]) if len(time_str) >= 16 else ""
+        meta = ctk.CTkLabel(
+            bubble, text=("我" if out else "设备") + short_time, anchor="w",
+            text_color="#ffffff" if out else self.TEXT_SECONDARY,
+            font=ctk.CTkFont(family="Segoe UI", size=10))
+        meta.pack(anchor="w", padx=10, pady=(6, 0))
+        txt = ctk.CTkLabel(
+            bubble, text=m.get("text", ""), anchor="w", justify="left",
+            wraplength=460,
+            text_color="#ffffff" if out else self.TEXT_PRIMARY,
+            font=ctk.CTkFont(family="Segoe UI", size=13))
+        txt.pack(anchor="w", padx=10, pady=(2, 8))
+
+    def _send_chat(self):
+        text = self._chat_input.get("1.0", "end").strip()
+        if not text:
+            return
+        app_state.send_outgoing_chat(text)
+        self._chat_input.delete("1.0", "end")
+        self._refresh_chat_ui()
+        self._chat_set_hint("已发送，等待设备拉取")
+
+    def _clear_chat(self):
+        if not app_state.chat_messages:
+            return
+        if messagebox.askyesno("清空聊天", "确定清空所有聊天记录吗？此操作不可恢复。"):
+            app_state.clear_chat()
+            self._refresh_chat_ui()
+
+    def _chat_set_hint(self, text: str):
+        self._chat_hint.configure(text=text)
+        self.root.after(2200, lambda: self._chat_hint.configure(text=""))
+
     def create_settings_page(self):
         self._add_nav_item("settings", "设置", "")
         page = ctk.CTkScrollableFrame(self.page_container, fg_color="transparent", corner_radius=0)
@@ -4119,6 +4595,17 @@ class ServerUI:
         self._hide_captive_cb.pack(fill=tk.X, padx=14, pady=(0, 6))
         self._bind_tooltip(self._hide_captive_cb,
                            "酒店/校园等需登录认证的网络，设备间通常无法互通；开启后自动检测并隐藏这类地址")
+
+        self.save_text_var = tk.BooleanVar(value=app_state.config.save_text_as_file)
+        self._save_text_cb = ctk.CTkCheckBox(
+            svc_card, text="收到的纸条同时保存为 .txt 文件",
+            variable=self.save_text_var, command=self._on_save_text_toggle,
+            font=ctk.CTkFont(family="Segoe UI", size=13),
+            checkbox_width=18, checkbox_height=18,
+        )
+        self._save_text_cb.pack(fill=tk.X, padx=14, pady=(0, 6))
+        self._bind_tooltip(self._save_text_cb,
+                           "关闭后不再在工作目录生成 .txt 文件，纸条仍会显示在聊天窗口中")
 
         # ---------- 卡片2：启动与窗口 ----------
         start_card = self._make_card(page, "启动与窗口")
@@ -4840,6 +5327,7 @@ class ServerUI:
         self._server = None
         app_state.server = None
         app_state.on_shutdown_request = lambda: self.root.after(0, self.stop_server)
+        app_state.on_chat_received = lambda text: self.root.after(0, self._on_chat_received, text)
         self.server_thread = threading.Thread(target=self._run_server, args=(port,), daemon=True)
         self.server_thread.start()
         
@@ -5165,6 +5653,17 @@ class ServerUI:
         if getattr(self, "server_running", False):
             self._refresh_url_display()
 
+    def _on_save_text_toggle(self):
+        app_state.config.save_text_as_file = self.save_text_var.get()
+
+    def _on_chat_received(self, text: str):
+        preview = text if len(text) <= 40 else text[:40] + "…"
+        try:
+            self._tray.notify(f"收到纸条: {preview}", f"{APP_NAME} - 新纸条")
+        except Exception:
+            pass
+        self._refresh_chat_ui()
+
     def _show_net_warning(self, text: str):
         if getattr(self, "_net_warn_dismissed", False):
             return
@@ -5367,15 +5866,63 @@ class ServerUI:
     def _check_update_async(self):
         threading.Thread(target=self._check_update_thread, args=(True,), daemon=True).start()
     
-    def _fetch_latest_release(self):
+    def _fetch_releases(self):
+        """拉取发布列表，返回 (发布列表, 错误信息)。
+        优先使用列表接口，这样可以按版本号挑选最新发布，而不依赖 tag 命名是否规范。"""
+        headers = {"User-Agent": f"{APP_ID}/{APP_VERSION}", "Accept": "application/json"}
         try:
-            resp = requests.get(GITEE_RELEASE_API, timeout=15)
+            resp = requests.get(
+                GITEE_RELEASES_API,
+                params={"per_page": 30, "direction": "desc"},
+                headers=headers,
+                timeout=15,
+            )
             if resp.status_code == 404:
-                return None
+                return None, "仓库暂无发布版本"
             resp.raise_for_status()
-            return resp.json()
+            data = resp.json()
+            if isinstance(data, list):
+                return data, ""
+            if isinstance(data, dict):
+                return [data], ""
+            return [], "发布信息格式异常"
+        except requests.exceptions.ConnectionError:
+            return None, "无法连接到 Gitee，请检查网络连接"
+        except requests.exceptions.Timeout:
+            return None, "请求超时，请稍后重试"
         except Exception:
-            return None
+            pass
+
+        try:
+            resp = requests.get(GITEE_RELEASE_API, headers=headers, timeout=15)
+            if resp.status_code == 404:
+                return None, "仓库暂无发布版本"
+            resp.raise_for_status()
+            data = resp.json()
+            return ([data] if isinstance(data, dict) else data), ""
+        except requests.exceptions.ConnectionError:
+            return None, "无法连接到 Gitee，请检查网络连接"
+        except requests.exceptions.Timeout:
+            return None, "请求超时，请稍后重试"
+        except Exception as e:
+            return None, f"获取发布信息失败：{e}"
+
+    def _pick_release(self, releases):
+        """从发布列表中挑选版本号最高的一条发布（忽略预发布）。"""
+        best = None
+        best_ver = None
+        for rel in releases:
+            if not isinstance(rel, dict) or rel.get("prerelease"):
+                continue
+            asset, _ = self._find_update_asset(rel)
+            ver = self._extract_release_version(rel, asset)
+            if ver is None:
+                continue
+            if best is None or _is_version_newer(ver, best_ver):
+                best, best_ver = rel, ver
+        if best is not None:
+            return best
+        return releases[0] if releases else None
     
     def _fetch_latest_commit_messages(self, count=3):
         try:
@@ -5403,24 +5950,32 @@ class ServerUI:
             return ""
     
     def _find_update_asset(self, data):
-        assets = data.get("assets", [])
-        exe_assets = [a for a in assets if a.get("name", "").lower().endswith(".exe")]
+        """在发布资源中寻找可下载的安装包。
+        Gitee 的发布可能附带源码归档链接（形如 /archive/...），这类资源不是安装包，必须排除。"""
+        assets = [a for a in data.get("assets", []) if isinstance(a, dict)]
+        real_assets = [
+            a for a in assets
+            if "/archive/" not in (a.get("browser_download_url") or "")
+        ]
+        exe_assets = [a for a in real_assets if (a.get("name") or "").lower().endswith(".exe")]
         if exe_assets:
             best = max(exe_assets, key=lambda a: _parse_version(a.get("name", "")) or (-1, ()))
             return best, "exe"
-        for asset in assets:
-            asset_name = asset.get("name", "").lower()
-            if asset_name.endswith(".zip") and "source" not in asset_name:
+        for asset in real_assets:
+            asset_name = (asset.get("name") or "").lower()
+            if asset_name.endswith(".zip"):
                 return asset, "zip"
         return None, None
 
     def _extract_release_version(self, data, asset):
-        """按优先级从资源文件名、tag、发布标题中提取版本号。"""
-        candidates = []
+        """按优先级从 tag、发布标题、资源文件名中提取版本号。
+        tag 规范时（如 v1.2.3）可直接比较；tag 为 latest 等非版本值时回退到资源文件名。"""
+        candidates = [
+            data.get("tag_name", ""),
+            data.get("name", ""),
+        ]
         if asset:
             candidates.append(asset.get("name", ""))
-        candidates.append(data.get("tag_name", ""))
-        candidates.append(data.get("name", ""))
         for text in candidates:
             ver = _parse_version(text)
             if ver is not None:
@@ -5443,45 +5998,111 @@ class ServerUI:
         except Exception:
             return None
     
+    def _fetch_manifest(self):
+        """读取仓库根目录的 update.json 清单，返回 (清单, 错误信息)。
+        清单由发布脚本自动生成，内含版本号、下载地址、大小与 SHA256，可绕开 Releases 接口限流。"""
+        headers = {"User-Agent": f"{APP_ID}/{APP_VERSION}", "Accept": "application/json"}
+        try:
+            resp = requests.get(
+                UPDATE_MANIFEST_URL,
+                params={"t": int(time.time())},
+                headers=headers,
+                timeout=10,
+            )
+            if resp.status_code == 404:
+                return None, "清单不存在"
+            resp.raise_for_status()
+            data = resp.json()
+            if not isinstance(data, dict):
+                return None, "清单格式异常"
+            if not data.get("version") or not data.get("url"):
+                return None, "清单缺少必要字段"
+            return data, ""
+        except requests.exceptions.ConnectionError:
+            return None, "无法连接到 Gitee"
+        except requests.exceptions.Timeout:
+            return None, "请求超时"
+        except Exception as e:
+            return None, f"读取清单失败：{e}"
+
+    def _resolve_update(self):
+        """解析可用的更新目标：优先 update.json 清单，不可用时回退到 Releases 接口。
+        返回 (发布数据, 资源, 资源类型, 错误信息)。"""
+        manifest, manifest_error = self._fetch_manifest()
+        if manifest:
+            version = _parse_version(manifest.get("version"))
+            url = (manifest.get("url") or "").strip()
+            if version is not None and url:
+                file_name = (manifest.get("file") or "").strip()
+                if not file_name:
+                    file_name = os.path.basename(urllib.parse.urlparse(url).path) or "update.exe"
+                asset = {
+                    "name": file_name,
+                    "browser_download_url": url,
+                    "size": manifest.get("size") or 0,
+                    "sha256": (manifest.get("sha256") or "").strip().lower(),
+                }
+                asset_type = "exe" if file_name.lower().endswith(".exe") else "zip"
+                data = {
+                    "tag_name": manifest.get("tag") or f"v{_format_version(version)}",
+                    "name": manifest.get("title") or f"v{_format_version(version)}",
+                    "body": manifest.get("notes") or "",
+                    "created_at": manifest.get("published_at") or "",
+                    "assets": [asset],
+                }
+                return data, asset, asset_type, ""
+
+        releases, error = self._fetch_releases()
+        if releases is None:
+            return None, None, None, error or manifest_error or "获取版本信息失败"
+        data = self._pick_release(releases)
+        if not data:
+            return None, None, None, "仓库暂无可用发布版本"
+        asset, asset_type = self._find_update_asset(data)
+        if asset is None:
+            return None, None, None, "该版本未提供可下载的安装包"
+        return data, asset, asset_type, ""
+
     def _check_update_thread(self, manual=False):
         try:
-            data = self._fetch_latest_release()
+            data, exe_asset, asset_type, error = self._resolve_update()
             if data is None:
                 if manual:
-                    self.root.after(0, lambda: messagebox.showinfo("检查更新", "获取版本信息失败，请检查网络连接"))
+                    self.root.after(0, lambda: messagebox.showinfo("检查更新", error or "获取版本信息失败，请检查网络连接"))
                 return
-            
+
             self._mark_update_checked()
-            
-            exe_asset, asset_type = self._find_update_asset(data)
-            if exe_asset is None:
-                if manual:
-                    self.root.after(0, lambda: messagebox.showinfo("检查更新", "未找到发布的可执行文件"))
-                return
-            
+
             remote_version = self._extract_release_version(data, exe_asset)
             local_version = self.current_version
-            
+            local_ver_str = _format_version(local_version)
+            remote_ver_str = _format_version(remote_version)
+
             if _is_version_newer(remote_version, local_version):
                 self.update_available = True
                 self.latest_release_data = data
-                commit_messages = self._fetch_latest_commit_messages(3)
-                local_ver_str = _format_version(local_version)
-                remote_ver_str = _format_version(remote_version)
-                self.root.after(0, lambda: self._prompt_update(data, exe_asset, asset_type, local_ver_str, remote_ver_str, commit_messages))
+                if manual:
+                    commit_messages = self._fetch_latest_commit_messages(3)
+                    self.root.after(0, lambda: self._prompt_update(data, exe_asset, asset_type, local_ver_str, remote_ver_str, commit_messages))
+                else:
+                    self.root.after(0, lambda: self._tray.notify(
+                        f"发现新版本 {remote_ver_str}，可在设置页检查更新",
+                        f"{APP_NAME} - 版本更新"
+                    ))
             elif manual:
-                local_ver_str = _format_version(local_version)
-                remote_ver_str = _format_version(remote_version)
                 self.root.after(0, lambda: messagebox.showinfo(
                     "检查更新",
                     f"当前已是最新版本！\n\n当前版本: {local_ver_str}\n最新版本: {remote_ver_str}"
                 ))
         except requests.exceptions.ConnectionError:
-            self.root.after(0, lambda: messagebox.showwarning("检查更新", "无法连接到服务器，请检查网络连接"))
+            if manual:
+                self.root.after(0, lambda: messagebox.showwarning("检查更新", "无法连接到服务器，请检查网络连接"))
         except requests.exceptions.Timeout:
-            self.root.after(0, lambda: messagebox.showwarning("检查更新", "请求超时，请稍后重试"))
+            if manual:
+                self.root.after(0, lambda: messagebox.showwarning("检查更新", "请求超时，请稍后重试"))
         except Exception as e:
-            self.root.after(0, lambda: messagebox.showerror("检查更新失败", f"检查更新时出错:\n{e}"))
+            if manual:
+                self.root.after(0, lambda: messagebox.showerror("检查更新失败", f"检查更新时出错:\n{e}"))
     
     def _prompt_update(self, data, exe_asset, asset_type, local_ver_str, remote_ver_str, commit_messages=""):
         body = commit_messages.strip() or data.get("body", "").strip()
@@ -5512,21 +6133,22 @@ class ServerUI:
                 return
             remote_version = _parse_version(file_name)
             remote_label = _format_version(remote_version) if remote_version else file_name
-            self._download_and_replace(download_url, file_name, remote_label, asset_type)
+            expected_sha256 = (exe_asset.get("sha256") or "").strip().lower()
+            self._download_and_replace(download_url, file_name, remote_label, asset_type, expected_sha256)
         except Exception as e:
             messagebox.showerror("更新失败", f"更新过程中出错:\n{e}")
     
-    def _download_and_replace(self, download_url, file_name, remote_label, asset_type="exe"):
+    def _download_and_replace(self, download_url, file_name, remote_label, asset_type="exe", expected_sha256=""):
         current_exe = self._get_current_executable_path()
-        if current_exe:
-            exe_dir = os.path.dirname(os.path.abspath(current_exe))
-            base_name = os.path.basename(current_exe)
-            if asset_type == "zip":
-                download_path = os.path.join(exe_dir, "__update_new__.zip")
-            else:
-                download_path = os.path.join(exe_dir, "__update_new__" + base_name)
+        exe_dir = os.path.dirname(os.path.abspath(current_exe)) if current_exe else None
+        can_auto_replace = bool(exe_dir) and self._dir_writable(exe_dir)
+        target_dir = exe_dir if can_auto_replace else tempfile.mkdtemp(prefix="czt_update_")
+        if can_auto_replace:
+            self._cleanup_stale_update_files(target_dir)
+        if asset_type == "zip":
+            download_path = os.path.join(target_dir, "__update_new__.zip")
         else:
-            download_path = os.path.join(tempfile.gettempdir(), file_name)
+            download_path = os.path.join(target_dir, "__update_new__" + os.path.basename(file_name or "update.exe"))
         
         download_window = ctk.CTkToplevel(self.root)
         download_window.title("正在下载更新")
@@ -5559,10 +6181,29 @@ class ServerUI:
                         pass
                     return
 
+                if asset_type == "exe":
+                    with open(download_path, "rb") as f:
+                        magic = f.read(2)
+                    if magic != b"MZ":
+                        raise IOError("下载的文件不是有效的 Windows 程序，可能下载链接已失效")
+
+                if expected_sha256:
+                    self.root.after(0, lambda: status_label.configure(text="正在校验文件..."))
+                    actual_sha256 = self._sha256_of_file(download_path)
+                    if actual_sha256 != expected_sha256:
+                        try:
+                            os.remove(download_path)
+                        except Exception:
+                            pass
+                        raise IOError(
+                            "文件校验失败，下载内容可能被篡改或未完整下载\n"
+                            f"期望: {expected_sha256}\n实际: {actual_sha256}"
+                        )
+
                 final_exe_path = download_path
                 if asset_type == "zip" and current_exe:
                     self.root.after(0, lambda: status_label.configure(text="正在解压..."))
-                    extracted = self._extract_exe_from_zip(download_path, exe_dir)
+                    extracted = self._extract_exe_from_zip(download_path, target_dir)
                     try:
                         os.remove(download_path)
                     except Exception:
@@ -5574,12 +6215,16 @@ class ServerUI:
                     final_exe_path = extracted
 
                 self.root.after(0, lambda: download_window.destroy())
-                if current_exe:
-                    self._schedule_replace(current_exe, final_exe_path)
+                if current_exe and can_auto_replace:
+                    self.root.after(0, lambda: self._schedule_replace(current_exe, final_exe_path))
                 else:
-                    msg = "下载完成！(脚本模式)\n\n"
-                    msg += f"新文件已下载到:\n{final_exe_path}\n\n"
-                    msg += "请手动将新版本文件替换到程序目录"
+                    msg = "下载完成，但无法自动替换程序文件。\n\n"
+                    msg += f"新版本已保存到:\n{final_exe_path}\n\n"
+                    if current_exe:
+                        msg += f"程序当前位于:\n{current_exe}\n\n"
+                        msg += "该目录没有写入权限，请手动用新文件替换旧程序后重新启动。"
+                    else:
+                        msg += "当前为脚本运行模式，请手动将新版本文件替换到程序目录。"
                     self.root.after(0, lambda: messagebox.showinfo("下载完成", msg))
             except requests.exceptions.ConnectionError:
                 self.root.after(0, lambda: messagebox.showerror("下载失败", "无法连接到服务器，请检查网络连接"))
@@ -5595,49 +6240,56 @@ class ServerUI:
         downloaded = 0
         mode = "wb"
         total_size = 0
+        resp = None
 
-        initial_resp = requests.get(url, stream=True, timeout=30)
-        initial_resp.raise_for_status()
-        total_size = int(initial_resp.headers.get("content-length", 0))
-        accept_ranges = initial_resp.headers.get("accept-ranges") == "bytes"
+        try:
+            resp = requests.get(url, stream=True, timeout=30)
+            resp.raise_for_status()
+            total_size = int(resp.headers.get("content-length", 0) or 0)
+            accept_ranges = (resp.headers.get("accept-ranges") or "").lower() == "bytes"
 
-        if os.path.exists(dest_path) and accept_ranges:
-            try:
-                with open(dest_path, "rb") as f:
-                    downloaded = f.seek(0, 2)
-            except Exception:
-                downloaded = 0
+            if os.path.exists(dest_path) and total_size > 0:
+                try:
+                    existing_size = os.path.getsize(dest_path)
+                except OSError:
+                    existing_size = 0
+                if existing_size == total_size:
+                    self.root.after(0, lambda: progress_bar.set(1.0))
+                    self.root.after(0, lambda: status_label.configure(text="下载完成!"))
+                    return
+                if existing_size > total_size:
+                    try:
+                        os.remove(dest_path)
+                    except OSError:
+                        pass
 
-        if downloaded > 0 and accept_ranges:
-            initial_resp.close()
-            resp = requests.get(
-                url, stream=True, timeout=30,
-                headers={"Range": f"bytes={downloaded}-"}
-            )
-            try:
-                resp.raise_for_status()
-                if resp.status_code == 206:
-                    mode = "ab"
+            if accept_ranges and os.path.exists(dest_path):
+                try:
+                    downloaded = os.path.getsize(dest_path)
+                except OSError:
+                    downloaded = 0
+                if 0 < downloaded < total_size:
+                    resp.close()
+                    resp = requests.get(url, stream=True, timeout=30,
+                                        headers={"Range": f"bytes={downloaded}-"})
+                    resp.raise_for_status()
+                    if resp.status_code == 206:
+                        mode = "ab"
+                    else:
+                        downloaded = 0
+                        mode = "wb"
                 else:
                     downloaded = 0
                     mode = "wb"
-            except Exception:
-                resp.close()
-                resp = initial_resp = requests.get(url, stream=True, timeout=30)
-                resp.raise_for_status()
+            else:
                 downloaded = 0
                 mode = "wb"
-        else:
-            resp = initial_resp
-            downloaded = 0
-            mode = "wb"
 
-        try:
             self.root.after(0, lambda: status_label.configure(
-                text=f"下载中... {self._format_size(0)}/{self._format_size(total_size)}"
+                text=f"下载中... {self._format_size(downloaded)}/{self._format_size(total_size)}"
             ))
 
-            chunk_size = 8192
+            chunk_size = 65536
             last_progress = -1
             with open(dest_path, mode) as f:
                 for chunk in resp.iter_content(chunk_size=chunk_size):
@@ -5655,10 +6307,14 @@ class ServerUI:
                                     status_label.configure(text=f"下载中... {self._format_size(d)}/{self._format_size(t)} ({p}%)")
                                 ))
 
+            if total_size > 0 and downloaded < total_size:
+                raise IOError(f"下载不完整（{self._format_size(downloaded)}/{self._format_size(total_size)}）")
+
             self.root.after(0, lambda: progress_bar.set(1.0))
             self.root.after(0, lambda: status_label.configure(text="下载完成!"))
         finally:
-            resp.close()
+            if resp is not None:
+                resp.close()
     
     def _schedule_replace(self, current_exe, new_exe):
         result = messagebox.askyesno(
@@ -5673,11 +6329,13 @@ class ServerUI:
         bat_path = None
         try:
             bat_path = self._create_replace_script(current_exe, new_exe)
+            creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if sys.platform == "win32" else 0
             subprocess.Popen(
                 f'"{bat_path}"',
                 shell=True,
                 cwd=os.path.dirname(bat_path),
-                env=self._clean_pyi_env()
+                env=self._clean_pyi_env(),
+                creationflags=creationflags
             )
             self.root.after(300, self._force_exit)
         except Exception as e:
@@ -5691,7 +6349,8 @@ class ServerUI:
                 messagebox.showerror(
                     "更新失败",
                     f"无法启动更新脚本:\n{e}\n\n"
-                    f"请手动将以下文件复制到程序目录:\n{new_exe}"
+                    f"请手动将以下文件复制到程序目录:\n{new_exe}\n\n"
+                    f"程序目录:\n{os.path.dirname(os.path.abspath(current_exe))}"
                 )
     
     @staticmethod
@@ -5711,6 +6370,38 @@ class ServerUI:
         return None
     
     @staticmethod
+    def _sha256_of_file(path):
+        digest = hashlib.sha256()
+        with open(path, "rb") as f:
+            for chunk in iter(lambda: f.read(1024 * 1024), b""):
+                digest.update(chunk)
+        return digest.hexdigest()
+
+    @staticmethod
+    def _cleanup_stale_update_files(dir_path):
+        """清理上一次更新中断后遗留的临时文件，避免程序目录堆积垃圾文件。"""
+        try:
+            for name in os.listdir(dir_path):
+                if name.startswith("__update_new__") or name.startswith("__update_old__"):
+                    try:
+                        os.remove(os.path.join(dir_path, name))
+                    except OSError:
+                        pass
+        except Exception:
+            pass
+
+    @staticmethod
+    def _dir_writable(dir_path):
+        try:
+            probe = os.path.join(dir_path, "__update_probe__.tmp")
+            with open(probe, "w", encoding="utf-8") as f:
+                f.write("probe")
+            os.remove(probe)
+            return True
+        except Exception:
+            return False
+    
+    @staticmethod
     def _clean_pyi_env():
         env = {}
         for key, value in os.environ.items():
@@ -5727,58 +6418,44 @@ class ServerUI:
         except Exception:
             pass
     
-    @staticmethod
-    def _bat_escape(value):
-        special = ['&', '|', '>', '<', '(', ')', '%', '^']
-        result = value
-        for ch in special:
-            result = result.replace(ch, '^' + ch)
-        return result
-    
     def _create_replace_script(self, current_exe, new_exe):
         current_pid = os.getpid()
         dir_path = os.path.dirname(os.path.abspath(current_exe))
         old_name = os.path.basename(current_exe)
         temp_old_name = "__update_old__" + old_name
-        bat_path = os.path.join(dir_path, f"__update_script__{APP_ID}.bat")
+        bat_path = os.path.join(tempfile.gettempdir(), f"__update_script__{APP_ID}.bat")
         script_lines = [
             '@echo off',
             'chcp 65001 >nul',
-            'echo 正在更新 ' + self._bat_escape(APP_FULL_NAME) + ' ...',
-            'echo.',
-            '',
-            'set "PID=' + str(current_pid) + '"',
-            'set "DIR=' + self._bat_escape(dir_path) + '"',
-            'set "OLD_NAME=' + self._bat_escape(old_name) + '"',
-            'set "TEMP_OLD=' + self._bat_escape(temp_old_name) + '"',
-            'set "NEW=' + self._bat_escape(new_exe) + '"',
-            '',
-            'echo 等待当前程序关闭 (PID: %PID%) ...',
+            'setlocal',
+            f'set "PID={current_pid}"',
+            f'set "DIR={dir_path}"',
+            f'set "OLD={old_name}"',
+            f'set "TEMPOLD={temp_old_name}"',
+            f'set "NEW={new_exe}"',
+            'cd /d "%DIR%" || exit /b 1',
             ':wait_pid',
             'tasklist /fi "pid eq %PID%" 2>nul | find "%PID%" >nul',
-            'if %errorlevel%==0 (',
-            '    timeout /t 1 /nobreak >nul',
+            'if not errorlevel 1 (',
+            '    ping -n 2 127.0.0.1 >nul',
             '    goto wait_pid',
             ')',
-            '',
-            'timeout /t 2 /nobreak >nul',
-            '',
-            'cd /d "%DIR%"',
-            '',
-            'echo 正在替换文件...',
-            'if exist "%TEMP_OLD%" del /f /q "%TEMP_OLD%"',
-            'if exist "%OLD_NAME%" ren "%OLD_NAME%" "%TEMP_OLD%"',
-            'ren "%NEW%" "%OLD_NAME%"',
-            'del /f /q "%TEMP_OLD%"',
-            '',
-            'echo 正在重新启动...',
-            'start "" "%OLD_NAME%"',
-            '',
-            'del /f /q "%~f0"',
-            'exit',
+            'ping -n 2 127.0.0.1 >nul',
+            'if exist "%TEMPOLD%" del /f /q "%TEMPOLD%" >nul 2>&1',
+            'ren "%OLD%" "%TEMPOLD%"',
+            'if errorlevel 1 exit /b 1',
+            'move /y "%NEW%" "%OLD%" >nul',
+            'if errorlevel 1 (',
+            '    ren "%TEMPOLD%" "%OLD%" >nul 2>&1',
+            '    exit /b 1',
+            ')',
+            'del /f /q "%TEMPOLD%" >nul 2>&1',
+            'start "" "%OLD%"',
+            'del /f /q "%~f0" >nul 2>&1',
+            'exit /b 0',
         ]
         with open(bat_path, "w", encoding="utf-8") as f:
-            f.write("\n".join(script_lines))
+            f.write("\r\n".join(script_lines))
         return bat_path
     
     def on_close(self):
