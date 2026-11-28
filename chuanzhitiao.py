@@ -41,7 +41,7 @@ import ctypes
 
 MAX_FILE_SIZE_MB_DEFAULT = 500
 MAX_FILE_SIZE_MB_LIMIT = 10240
-APP_VERSION = "20261124"
+APP_VERSION = "20261128"
 APP_NAME = "传纸条"
 APP_SUBTITLE = "局域网快传"
 APP_FULL_NAME = f"{APP_NAME} · {APP_SUBTITLE}"
@@ -3319,10 +3319,11 @@ class TrayIcon:
         if not self.icon:
             return
         try:
+            save_dir = app_state.save_directory
             if self.ui.server_running and self.ui.url:
-                self.icon.title = f"{APP_NAME} - 运行中: {self.ui.url}"
+                self.icon.title = f"{APP_NAME}\n运行中: {self.ui.url}\n工作目录: {save_dir}"
             else:
-                self.icon.title = f"{APP_NAME} - 未启动"
+                self.icon.title = f"{APP_NAME}\n未启动\n工作目录: {save_dir}"
         except Exception:
             pass
 
@@ -3331,7 +3332,7 @@ class TrayIcon:
             return
         try:
             image = self._create_icon_image()
-            self.icon = pystray.Icon(APP_NAME, image, f"{APP_NAME} - 未启动", self._make_menu())
+            self.icon = pystray.Icon(APP_NAME, image, f"{APP_NAME} - 未启动\n工作目录: {app_state.save_directory}", self._make_menu())
             self._running = True
             self._thread = threading.Thread(target=self.icon.run, daemon=True)
             self._thread.start()
