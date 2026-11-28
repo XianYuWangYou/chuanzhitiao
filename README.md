@@ -4,9 +4,11 @@
 
 主机启动服务，其他设备扫描二维码或浏览器打开网址即可在同一局域网内快速上传/下载文件。
 
+<!-- preview:start -->
 ![预览](pic/pic1.PNG)
 ![预览](pic/pic2.PNG)
 ![预览](pic/pic3.PNG)
+<!-- preview:end -->
 
 ## 使用
 

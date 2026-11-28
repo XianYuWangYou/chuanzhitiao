@@ -1,0 +1,594 @@
+"""冒烟测试：不启动 GUI，只起 Web 服务并验证核心接口是否还能正常工作。
+
+用法:
+    python tools/smoke_test.py          # 跑一遍，全部通过则退出码为 0
+    python tools/smoke_test.py --keep   # 保留临时目录，方便排查失败现场
+
+设计原则:
+  * 只用标准库 + 项目已有依赖，不引入 pytest / httpx
+  * 全程使用临时目录，跑完后仓库里的 config.json / chat_history.json 保持原样
+  * 标为「已知问题」的检查失败不会让退出码非 0，只做提示（修好后请改成硬断言）
+"""
+
+import argparse
+import http.client
+import io
+import json
+import re
+import shutil
+import socket
+import sys
+import tempfile
+import threading
+import time
+import urllib.parse
+import uuid
+import zipfile
+from pathlib import Path
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+HOST = "127.0.0.1"
+
+
+class SmokeTest:
+
+    def __init__(self, keep: bool = False, verbose: bool = False):
+        self.keep = keep
+        self.verbose = verbose
+        self.czt = None
+        self.tmp = None
+        self.work = None
+        self.port = 0
+        self.server = None
+        self.thread = None
+        self.results = []
+        self._snapshot = {}
+        self._stream_data = b""
+
+    # ---------------- 环境准备 ----------------
+
+    def _free_port(self) -> int:
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+            s.bind((HOST, 0))
+            return s.getsockname()[1]
+
+    def _snapshot_repo_files(self):
+        for name in ("config.json", "chat_history.json"):
+            path = REPO_ROOT / name
+            self._snapshot[path] = path.read_bytes() if path.exists() else None
+
+    def _restore_repo_files(self):
+        for path, data in self._snapshot.items():
+            try:
+                if data is None:
+                    if path.exists():
+                        path.unlink()
+                elif not path.exists() or path.read_bytes() != data:
+                    path.write_bytes(data)
+                    print(f"[WARN] 已还原被导入过程改动的 {path.name}")
+            except Exception as e:
+                print(f"[WARN] 还原 {path.name} 失败: {e}")
+
+    def _setup(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="czt_smoke_"))
+        self.work = self.tmp / "work"
+        self.work.mkdir(parents=True, exist_ok=True)
+
+        # 导入 chuanzhitiao 会立刻创建 AppState 并检查工作目录，
+        # 这里先把仓库 config.json 临时指向隔离目录，导入完成后再还原原内容
+        (REPO_ROOT / "config.json").write_text(
+            json.dumps({"save_directory": str(self.work)}, ensure_ascii=False),
+            encoding="utf-8",
+        )
+
+        import chuanzhitiao as czt
+
+        self.czt = czt
+        czt.app_state.config = czt.ConfigManager(str(self.tmp / "config.json"))
+        czt.app_state.config.save_directory = str(self.work)
+        czt.app_state.chat_messages.clear()
+        czt.app_state._next_chat_id = 1
+        czt._thumbnail_cache.clear()
+
+        if not self.verbose:
+            czt.logger.append = lambda message, level="INFO": None
+
+    def _start_server(self):
+        import uvicorn
+
+        self.port = self._free_port()
+        config = uvicorn.Config(
+            self.czt.app, host=HOST, port=self.port,
+            log_level="warning", access_log=False,
+        )
+        self.server = uvicorn.Server(config)
+        self.thread = threading.Thread(target=self.server.run, name="smoke-uvicorn", daemon=True)
+        self.thread.start()
+
+        deadline = time.time() + 20
+        while time.time() < deadline:
+            if self.server.started:
+                return
+            if not self.thread.is_alive():
+                raise RuntimeError("uvicorn 启动失败（服务线程已退出）")
+            time.sleep(0.05)
+        raise RuntimeError("uvicorn 启动超时（20 秒）")
+
+    def _stop_server(self):
+        if self.server is None:
+            return
+        self.server.should_exit = True
+        if self.thread is not None:
+            self.thread.join(timeout=15)
+
+    def _teardown(self):
+        self._stop_server()
+        if self.tmp is not None and not self.keep:
+            shutil.rmtree(self.tmp, ignore_errors=True)
+        elif self.tmp is not None:
+            print(f"[INFO] 临时目录保留在: {self.tmp}")
+
+    # ---------------- HTTP 辅助 ----------------
+
+    def req(self, method, path, body=None, headers=None, timeout=20):
+        conn = http.client.HTTPConnection(HOST, self.port, timeout=timeout)
+        try:
+            conn.request(method, path, body=body, headers=headers or {})
+            resp = conn.getresponse()
+            data = resp.read()
+            hdrs = {k.lower(): v for k, v in resp.getheaders()}
+            return resp.status, hdrs, data
+        finally:
+            conn.close()
+
+    def jreq(self, method, path, obj=None):
+        body = None
+        headers = {}
+        if obj is not None:
+            body = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+            headers["Content-Type"] = "application/json"
+        status, hdrs, data = self.req(method, path, body, headers)
+        try:
+            payload = json.loads(data) if data else None
+        except Exception:
+            payload = None
+        return status, payload, data
+
+    def upload_multipart(self, files):
+        boundary = "----CZTSmoke" + uuid.uuid4().hex
+        chunks = []
+        for filename, data, ctype in files:
+            chunks.append(f"--{boundary}\r\n".encode())
+            chunks.append(
+                f'Content-Disposition: form-data; name="files"; filename="{filename}"\r\n'.encode())
+            chunks.append(f"Content-Type: {ctype}\r\n\r\n".encode())
+            chunks.append(data)
+            chunks.append(b"\r\n")
+        chunks.append(f"--{boundary}--\r\n".encode())
+        body = b"".join(chunks)
+        status, hdrs, data = self.req(
+            "POST", "/upload", body,
+            {"Content-Type": f"multipart/form-data; boundary={boundary}"})
+        try:
+            payload = json.loads(data) if data else None
+        except Exception:
+            payload = None
+        return status, payload
+
+    def upload_stream(self, filename, data):
+        query = urllib.parse.urlencode({"filename": filename, "size": len(data)})
+        status, hdrs, raw = self.req(
+            "POST", f"/upload?{query}", data,
+            {"Content-Type": "application/octet-stream"})
+        try:
+            payload = json.loads(raw) if raw else None
+        except Exception:
+            payload = None
+        return status, payload
+
+    def file_names(self):
+        status, payload, _ = self.jreq("GET", "/api/files")
+        assert status == 200, f"GET /api/files 返回 {status}"
+        return {f["name"] for f in payload["files"]}
+
+    # ---------------- 检查项 ----------------
+
+    def t_index(self):
+        status, _, body = self.req("GET", "/")
+        assert status == 200, f"GET / 返回 {status}"
+        text = body.decode("utf-8", "ignore")
+        assert "传纸条" in text, "首页缺少应用名"
+        assert "/upload" in text and "/api/chat" in text, "首页缺少关键接口引用"
+
+    def t_index_offline(self):
+        """首页不应从外部加载任何资源：开热点无外网时页面与预览必须仍可用"""
+        _, _, body = self.req("GET", "/")
+        text = body.decode("utf-8", "ignore")
+        assert not re.search(r'(?:src|href)\s*=\s*["\']https?://', text, re.I), \
+            "首页仍在从外部加载资源（script/link）"
+        assert not re.search(r'url\(\s*["\']?https?://', text, re.I), \
+            "首页 CSS 仍在引用外部资源"
+
+    def t_static_pdfjs(self):
+        status, _, body = self.req("GET", "/static/pdf/pdf.min.js")
+        assert status == 200, f"本地 pdf.min.js 返回 {status}"
+        assert len(body) > 50 * 1024, f"pdf.min.js 体积异常: {len(body)}"
+        status, _, body = self.req("GET", "/static/pdf/pdf.worker.min.js")
+        assert status == 200, f"本地 pdf.worker.min.js 返回 {status}"
+        assert len(body) > 200 * 1024, f"pdf.worker.min.js 体积异常: {len(body)}"
+
+    def t_status(self):
+        status, payload, _ = self.jreq("GET", "/api/status")
+        assert status == 200 and isinstance(payload, dict), f"/api/status 返回 {status}"
+        assert "pending_files" in payload and "save_directory" in payload, f"字段缺失: {payload}"
+
+    def t_files_empty(self):
+        assert self.file_names() == set(), "初始文件列表应为空"
+
+    def t_upload_multipart(self):
+        status, payload = self.upload_multipart([
+            ("alpha.txt", b"hello alpha", "text/plain"),
+            ("notes.txt", b"notes", "text/plain"),
+        ])
+        assert status == 200, f"multipart 上传返回 {status}: {payload}"
+        assert len(payload.get("files", [])) == 2, f"应保存 2 个文件: {payload}"
+        assert (self.work / "alpha.txt").read_bytes() == b"hello alpha", "文件内容不一致"
+
+    def t_upload_multipart_dup(self):
+        status, payload = self.upload_multipart([("alpha.txt", b"second", "text/plain")])
+        assert status == 200, f"重名上传返回 {status}: {payload}"
+        name = payload["files"][0]
+        assert name != "alpha.txt", "同名文件被直接覆盖，应自动改名"
+        assert (self.work / name).read_bytes() == b"second", "改名后的文件内容不一致"
+
+    def t_upload_stream(self):
+        self._stream_data = bytes(range(256)) * 400
+        status, payload = self.upload_stream("beta.bin", self._stream_data)
+        assert status == 200, f"流式上传返回 {status}: {payload}"
+        assert (self.work / "beta.bin").read_bytes() == self._stream_data, "流式上传内容不一致"
+
+    def t_list_after_upload(self):
+        names = self.file_names()
+        assert {"alpha.txt", "beta.bin", "notes.txt"} <= names, f"文件列表缺少文件: {names}"
+
+    def t_download(self):
+        status, headers, body = self.req("GET", "/download/beta.bin")
+        assert status == 200, f"下载返回 {status}"
+        assert body == self._stream_data, "下载内容与上传内容不一致"
+        assert "attachment" in headers.get("content-disposition", ""), "下载缺少 attachment"
+
+    def t_preview(self):
+        status, headers, body = self.req("GET", "/preview/alpha.txt")
+        assert status == 200, f"预览返回 {status}"
+        assert body == b"hello alpha", "预览内容不一致"
+
+    def t_thumbnail(self):
+        from PIL import Image
+        Image.new("RGB", (64, 64), (10, 20, 30)).save(self.work / "shot.png")
+        status, headers, body = self.req("GET", "/thumbnail/shot.png")
+        assert status == 200, f"缩略图返回 {status}"
+        assert headers.get("content-type", "").startswith("image/jpeg"), \
+            f"缩略图类型异常: {headers.get('content-type')}"
+        assert body[:2] == b"\xff\xd8", "缩略图不是合法 JPEG"
+
+    def t_thumbnail_non_image(self):
+        status, _, _ = self.req("GET", "/thumbnail/alpha.txt")
+        assert status == 415, f"非图片应返回 415，实际 {status}"
+
+    def t_view_mode(self):
+        status, payload, _ = self.jreq("POST", "/api/view", {"view": "details"})
+        assert status == 200 and payload.get("view") == "details", f"设置视图返回 {status}: {payload}"
+        status, payload, _ = self.jreq("GET", "/api/view")
+        assert payload.get("view") == "details", f"视图未持久化: {payload}"
+        status, _, _ = self.jreq("POST", "/api/view", {"view": "bogus"})
+        assert status == 400, f"非法视图应返回 400，实际 {status}"
+
+    def t_chat(self):
+        status, payload, _ = self.jreq("POST", "/api/chat", {"text": "smoke 你好"})
+        assert status == 200, f"发纸条返回 {status}: {payload}"
+        saved = payload.get("saved_file")
+        assert saved, f"纸条未按配置保存为文件: {payload}"
+        assert (self.work / saved).exists(), f"纸条文件不存在: {saved}"
+
+        status, payload, _ = self.jreq("GET", "/api/chat")
+        assert status == 200, f"拉取聊天返回 {status}"
+        assert any(m["text"] == "smoke 你好" for m in payload["messages"]), "聊天记录缺少刚发的纸条"
+        assert payload["max_id"] >= 1, f"max_id 异常: {payload}"
+
+        status, _, _ = self.jreq("POST", "/api/chat", {"text": "   "})
+        assert status == 400, f"空白纸条应返回 400，实际 {status}"
+
+    def t_delete(self):
+        status, payload, _ = self.jreq("DELETE", "/files/notes.txt")
+        assert status == 200, f"删除返回 {status}: {payload}"
+        assert "notes.txt" not in self.file_names(), "删除后文件仍在列表中"
+
+    def t_traversal(self):
+        status, _, _ = self.jreq("DELETE", "/files/..%2Fconfig.json")
+        assert status in (403, 404), f"删除路径穿越应被拒绝，实际 {status}"
+        status, _, _ = self.req("GET", "/download/%2e%2e%2fconfig.json")
+        assert status in (403, 404), f"下载路径穿越应被拒绝，实际 {status}"
+
+    def t_too_large_stream(self):
+        self.czt.app_state.config.max_file_size_mb = 1
+        try:
+            big = b"x" * (2 * 1024 * 1024)
+            status, _, _ = self.req(
+                "POST", f"/upload?filename=big.bin&size={len(big)}", big,
+                {"Content-Type": "application/octet-stream"})
+            assert status == 413, f"超限上传应返回 413，实际 {status}"
+            assert not (self.work / "big.bin").exists(), "超限文件未被清理"
+        finally:
+            self.czt.app_state.config.max_file_size_mb = 500
+
+    def t_too_large_multipart(self):
+        self.czt.app_state.config.max_file_size_mb = 1
+        try:
+            status, payload = self.upload_multipart(
+                [("big2.bin", b"y" * (2 * 1024 * 1024), "application/octet-stream")])
+            assert status == 413, f"multipart 超限应返回 413，实际 {status}: {payload}"
+            assert not (self.work / "big2.bin").exists(), "超限文件未被清理"
+        finally:
+            self.czt.app_state.config.max_file_size_mb = 500
+
+    def t_download_all(self):
+        status, _, body = self.req("GET", "/download_all")
+        assert status == 200, f"打包下载返回 {status}"
+        with zipfile.ZipFile(io.BytesIO(body)) as zf:
+            names = set(zf.namelist())
+        assert {"alpha.txt", "beta.bin"} <= names, f"压缩包内容异常: {names}"
+
+    def t_upload_atomic(self):
+        """上传进行中，半成品不应出现在文件列表（应写 .part 再原子改名）"""
+        total = 4 * 1024 * 1024
+        chunk = 256 * 1024
+        conn = socket.create_connection((HOST, self.port), timeout=30)
+        try:
+            head = (
+                f"POST /upload?filename=slow.bin&size={total} HTTP/1.1\r\n"
+                f"Host: {HOST}:{self.port}\r\n"
+                "Content-Type: application/octet-stream\r\n"
+                f"Content-Length: {total}\r\n"
+                "Connection: close\r\n\r\n"
+            )
+            conn.sendall(head.encode())
+            conn.sendall(b"z" * chunk)
+            time.sleep(0.8)
+
+            names = self.file_names()
+            assert "slow.bin" not in names, "上传中的半成品已出现在文件列表（应改为 .part + 原子重命名）"
+
+            sent = chunk
+            while sent < total:
+                size = min(chunk, total - sent)
+                conn.sendall(b"z" * size)
+                sent += size
+
+            conn.settimeout(30)
+            raw = b""
+            while True:
+                data = conn.recv(65536)
+                if not data:
+                    break
+                raw += data
+            assert b"200" in raw.split(b"\r\n")[0], f"补完上传后未返回 200: {raw[:80]}"
+        finally:
+            conn.close()
+        assert (self.work / "slow.bin").stat().st_size == total, "上传完成后文件大小不一致"
+        assert not self.part_files(), f"上传完成后仍残留临时文件: {self.part_files()}"
+
+    def t_upload_abort(self):
+        """上传中途断开，不应留下任何文件（包括半成品和临时文件）"""
+        conn = socket.create_connection((HOST, self.port), timeout=30)
+        try:
+            head = (
+                f"POST /upload?filename=aborted.bin&size={1024 * 1024} HTTP/1.1\r\n"
+                f"Host: {HOST}:{self.port}\r\n"
+                "Content-Type: application/octet-stream\r\n"
+                f"Content-Length: {1024 * 1024}\r\n"
+                "Connection: close\r\n\r\n"
+            )
+            conn.sendall(head.encode())
+            conn.sendall(b"q" * 1024)
+        finally:
+            conn.close()
+        time.sleep(0.6)
+        assert "aborted.bin" not in self.file_names(), "中断的上传留下了最终文件"
+        assert not self.part_files(), f"中断的上传留下临时文件: {self.part_files()}"
+
+    def t_upload_concurrent_same_name(self):
+        """两台设备同时传同名文件，应各自拿到不同文件名，内容都不丢失"""
+        results = {}
+
+        def worker(tag):
+            try:
+                results[tag] = self.upload_stream("race.bin", tag.encode() * 100)
+            except Exception as e:
+                results[tag] = ("error", str(e))
+
+        threads = [threading.Thread(target=worker, args=(t,)) for t in ("a", "b", "c")]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+
+        names = set()
+        for tag in ("a", "b", "c"):
+            status, payload = results[tag]
+            assert status == 200, f"并发上传 {tag} 返回 {status}: {payload}"
+            name = payload["files"][0]
+            assert name not in names, f"并发上传出现同名文件 {name}，说明发生了覆盖"
+            names.add(name)
+            assert (self.work / name).read_bytes() == tag.encode() * 100, f"{name} 内容被其他上传污染"
+
+    def part_files(self):
+        return [p.name for p in self.work.iterdir() if p.name.endswith(".part")]
+
+    def t_shutdown(self):
+        self.czt.app_state.server = self.server
+        status, payload, _ = self.jreq("POST", "/shutdown")
+        assert status == 200, f"/shutdown 返回 {status}: {payload}"
+        self.thread.join(timeout=15)
+        assert not self.thread.is_alive(), "调用 /shutdown 后服务未在 15 秒内退出"
+
+    def t_port_fallback(self):
+        """固定端口被占用时应向后顺延，而不是直接启动失败"""
+        blocker = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        try:
+            blocker.bind(("0.0.0.0", 0))
+            blocker.listen(1)
+            wanted = blocker.getsockname()[1]
+            port, sock, err = self.czt.open_listen_socket(wanted)
+            assert sock is not None, f"端口顺延失败: {err}"
+            assert port > wanted, f"顺延方向错误: 请求 {wanted} 却返回 {port}"
+            self.czt.close_listen_socket(sock)
+            self.czt.close_listen_socket(sock)
+        finally:
+            blocker.close()
+
+    def t_socket_handoff(self):
+        """已绑定的 socket 交给 uvicorn 直接监听，避免探测与监听之间被抢占"""
+        import uvicorn
+
+        port, sock, err = self.czt.open_listen_socket(None)
+        assert sock is not None, f"获取监听 socket 失败: {err}"
+        config = uvicorn.Config(
+            self.czt.app, host=HOST, port=port,
+            log_level="warning", access_log=False,
+        )
+        server = uvicorn.Server(config)
+        thread = threading.Thread(
+            target=server.run, kwargs={"sockets": [sock]}, name="smoke-handoff", daemon=True)
+        thread.start()
+        try:
+            deadline = time.time() + 20
+            while time.time() < deadline and not server.started:
+                if not thread.is_alive():
+                    raise AssertionError("uvicorn 使用外部 socket 启动失败（线程已退出）")
+                time.sleep(0.05)
+            assert server.started, "uvicorn 使用外部 socket 启动超时（20 秒）"
+            conn = http.client.HTTPConnection(HOST, port, timeout=10)
+            try:
+                conn.request("GET", "/api/status")
+                resp = conn.getresponse()
+                body = resp.read()
+                assert resp.status == 200, f"外部 socket 服务返回 {resp.status}"
+                assert body, "外部 socket 服务返回空响应"
+            finally:
+                conn.close()
+        finally:
+            server.should_exit = True
+            thread.join(timeout=15)
+
+    def t_poll_interval(self):
+        """网页端轮询间隔由配置注入，占位符必须被替换，越界值不得写入"""
+        status, _, body = self.req("GET", "/")
+        assert status == 200
+        text = body.decode("utf-8", "ignore")
+        assert "__CHAT_POLL_MS__" not in text, "首页轮询间隔占位符未被替换"
+        expected_ms = self.czt.app_state.config.chat_poll_interval_sec * 1000
+        assert f"const CHAT_POLL_MS = {expected_ms};" in text, \
+            f"首页注入的轮询间隔不是 {expected_ms}ms"
+
+        old = self.czt.app_state.config.chat_poll_interval_sec
+        try:
+            self.czt.app_state.config.chat_poll_interval_sec = 5
+            _, _, body = self.req("GET", "/")
+            assert "const CHAT_POLL_MS = 5000;" in body.decode("utf-8", "ignore"), \
+                "修改间隔后首页未同步"
+            self.czt.app_state.config.chat_poll_interval_sec = 999
+            assert self.czt.app_state.config.chat_poll_interval_sec == 5, "越界间隔值被接受"
+        finally:
+            self.czt.app_state.config.chat_poll_interval_sec = old
+
+    # ---------------- 运行 ----------------
+
+    def check(self, name, fn, known_issue=False):
+        try:
+            fn()
+        except AssertionError as e:
+            msg = str(e) or "断言失败"
+            self.results.append((name, False, msg, known_issue))
+            print(f"[{'KNOWN' if known_issue else 'FAIL'}] {name}: {msg}")
+        except Exception as e:
+            msg = f"{type(e).__name__}: {e}"
+            self.results.append((name, False, msg, known_issue))
+            print(f"[FAIL] {name}: {msg}")
+        else:
+            self.results.append((name, True, "", known_issue))
+            print(f"[PASS] {name}")
+
+    def run(self) -> int:
+        print(f"[INFO] 项目根目录: {REPO_ROOT}")
+        self._snapshot_repo_files()
+        try:
+            self._setup()
+            self._restore_repo_files()
+
+            self._start_server()
+            print(f"[INFO] 服务已启动: http://{HOST}:{self.port}（工作目录 {self.work}）")
+
+            self.check("首页可访问", self.t_index)
+            self.check("首页不依赖外网", self.t_index_offline)
+            self.check("网页轮询间隔可配置", self.t_poll_interval)
+            self.check("本地 pdf.js 资源", self.t_static_pdfjs)
+            self.check("服务状态接口", self.t_status)
+            self.check("初始文件列表为空", self.t_files_empty)
+            self.check("multipart 批量上传", self.t_upload_multipart)
+            self.check("同名文件自动改名", self.t_upload_multipart_dup)
+            self.check("流式(octet-stream)上传", self.t_upload_stream)
+            self.check("上传后文件列表", self.t_list_after_upload)
+            self.check("单文件下载", self.t_download)
+            self.check("文件预览", self.t_preview)
+            self.check("图片缩略图", self.t_thumbnail)
+            self.check("非图片缩略图拒绝", self.t_thumbnail_non_image)
+            self.check("视图模式读写", self.t_view_mode)
+            self.check("纸条收发与落盘", self.t_chat)
+            self.check("删除文件", self.t_delete)
+            self.check("路径穿越防护", self.t_traversal)
+            self.check("流式上传超限拒绝", self.t_too_large_stream)
+            self.check("multipart 上传超限拒绝", self.t_too_large_multipart)
+            self.check("打包下载", self.t_download_all)
+            self.check("上传中不暴露半成品（原子落盘）", self.t_upload_atomic)
+            self.check("中断上传不留垃圾", self.t_upload_abort)
+            self.check("并发同名上传不覆盖", self.t_upload_concurrent_same_name)
+            self.check("端口被占用自动顺延", self.t_port_fallback)
+            self.check("已绑定 socket 直接交给 uvicorn", self.t_socket_handoff)
+            self.check("关闭服务接口", self.t_shutdown)
+        finally:
+            self._restore_repo_files()
+            self._teardown()
+
+        passed = sum(1 for r in self.results if r[1])
+        failed = [r for r in self.results if not r[1] and not r[3]]
+        known = [r for r in self.results if not r[1] and r[3]]
+
+        print("\n" + "=" * 56)
+        print(f"通过 {passed} / {len(self.results)}"
+              f"，失败 {len(failed)}，已知问题 {len(known)}")
+        if failed:
+            print("失败项:")
+            for name, _, msg, _ in failed:
+                print(f"  - {name}: {msg}")
+        if known:
+            print("已知问题（不计入失败）:")
+            for name, _, msg, _ in known:
+                print(f"  - {name}: {msg}")
+        print("=" * 56)
+
+        return 0 if not failed else 1
+
+
+def main():
+    parser = argparse.ArgumentParser(description="传纸条 · 接口冒烟测试")
+    parser.add_argument("--keep", action="store_true", help="保留临时工作目录，便于排查")
+    parser.add_argument("--verbose", action="store_true", help="输出服务端日志")
+    args = parser.parse_args()
+    return SmokeTest(keep=args.keep, verbose=args.verbose).run()
+
+
+if __name__ == "__main__":
+    sys.exit(main())

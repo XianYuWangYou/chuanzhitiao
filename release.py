@@ -1,7 +1,7 @@
 """发布脚本：一键打包并发布新版本到 Gitee。
 
 流程：自动判定版本号 → 构建 → 上传安装包到新的 Release → 删除旧 Release（节省仓库空间）
-→ 生成 update.json 清单 → 提交并推送清单到仓库。
+→ 生成 update.json 清单 → 自动截图更新 pic/ 并同步 README 预览图 → 提交并推送清单到仓库。
 
 版本号由脚本自动决定，无需手动指定：读取 version.txt 的当前版本，再根据上次发布以来的
 提交记录判定递增类型（不兼容变更 → major，新功能 → minor，其余 → patch）。
@@ -36,7 +36,10 @@ ROOT = Path(__file__).resolve().parent
 SCRIPT = ROOT / "chuanzhitiao.py"
 ICON = ROOT / "app_icon.ico"
 VERSION_FILE = ROOT / "version.txt"
+STATIC_DIR = ROOT / "static"
 MANIFEST_FILE = ROOT / "update.json"
+README_FILE = ROOT / "README.md"
+PIC_DIR = ROOT / "pic"
 OUTPUT_DIR = ROOT / "output"
 BUILD_DIR = ROOT / "build"
 TOKEN_FILE = ROOT / ".gitee_token"
@@ -101,8 +104,105 @@ def sha256_of(path: Path) -> str:
     return digest.hexdigest()
 
 
+MIN_EXE_MB = 8
+MAX_EXE_MB = 120
+SIZE_DRIFT_WARN_RATIO = 0.25
+
+
+def validate_package(exe: Path) -> list:
+    """校验安装包是否完整：体积落在合理区间、静态资源存在、与上一版体积无异常跳变。
+    返回问题列表，空列表表示通过（体积跳变只提示，不算失败）。"""
+    problems = []
+    if not STATIC_DIR.exists() or not any(STATIC_DIR.iterdir()):
+        problems.append(f"前端静态资源目录为空: {STATIC_DIR}")
+
+    size = exe.stat().st_size
+    mb = size / 1024 / 1024
+    if mb < MIN_EXE_MB:
+        problems.append(
+            f"安装包仅 {mb:.1f} MB，低于 {MIN_EXE_MB} MB 下限，疑似缺少 --add-data 资源"
+        )
+    elif mb > MAX_EXE_MB:
+        problems.append(
+            f"安装包达 {mb:.1f} MB，超出 {MAX_EXE_MB} MB 上限，疑似误打包了构建缓存"
+        )
+
+    prev_size = 0
+    if MANIFEST_FILE.exists():
+        try:
+            prev = json.loads(MANIFEST_FILE.read_text(encoding="utf-8"))
+            prev_size = int(prev.get("size") or 0)
+        except (OSError, ValueError, TypeError):
+            prev_size = 0
+    if prev_size > 0:
+        drift = (size - prev_size) / prev_size
+        if abs(drift) > SIZE_DRIFT_WARN_RATIO:
+            word = "增大" if drift > 0 else "缩小"
+            print(
+                f"[!] 安装包体积较上一版{word} {abs(drift) * 100:.0f}%"
+                f"（{prev_size / 1024 / 1024:.1f} MB → {mb:.1f} MB），请确认 static/ 资源是否完整"
+            )
+    return problems
+
+
 def exe_path_of(version: str) -> Path:
     return OUTPUT_DIR / f"chuanzhitiao-v{version}.exe"
+
+
+_PREVIEW_LINE_RE = re.compile(r"^!\[预览\]\(pic/[^)]*\)$", re.IGNORECASE | re.MULTILINE)
+_PREVIEW_START = "<!-- preview:start -->"
+_PREVIEW_END = "<!-- preview:end -->"
+_IMAGE_SUFFIXES = {".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp"}
+
+
+def _natural_key(name: str):
+    """按文件名里的数字自然排序，让 pic2 排在 pic10 前面。"""
+    return [int(part) if part.isdigit() else part.lower() for part in re.split(r"(\d+)", name)]
+
+
+def collect_preview_images() -> list[str]:
+    if not PIC_DIR.exists():
+        return []
+    images = [p for p in PIC_DIR.iterdir() if p.is_file() and p.suffix.lower() in _IMAGE_SUFFIXES]
+    images.sort(key=lambda p: _natural_key(p.name))
+    return [p.name for p in images]
+
+
+def sync_readme_previews() -> tuple[bool, str]:
+    """把 README 的预览图列表同步为 pic/ 目录里的实际图片，返回 (是否有改动, 说明)。"""
+    if not README_FILE.exists():
+        return False, f"未找到 {README_FILE.name}，跳过预览图同步"
+    names = collect_preview_images()
+    if not names:
+        return False, f"{PIC_DIR.name}/ 中没有图片，跳过预览图同步"
+
+    block = "\n".join(f"![预览](pic/{name})" for name in names)
+    text = README_FILE.read_text(encoding="utf-8")
+
+    if _PREVIEW_START in text and _PREVIEW_END in text:
+        head, rest = text.split(_PREVIEW_START, 1)
+        _, tail = rest.split(_PREVIEW_END, 1)
+        new_text = f"{head}{_PREVIEW_START}\n{block}\n{_PREVIEW_END}{tail}"
+    else:
+        matches = list(_PREVIEW_LINE_RE.finditer(text))
+        if not matches:
+            return False, f"{README_FILE.name} 中没有预览图行，跳过同步"
+        new_text = text[:matches[0].start()] + block + text[matches[-1].end():]
+
+    if new_text == text:
+        return False, f"预览图已是最新（{len(names)} 张）"
+    README_FILE.write_text(new_text, encoding="utf-8")
+    return True, f"已同步 {README_FILE.name} 预览图（{len(names)} 张）"
+
+
+def capture_previews() -> int:
+    """调用 tools/capture_previews.py 自动截图，覆盖 pic/ 下的预览图，返回进程返回码。"""
+    script = ROOT / "tools" / "capture_previews.py"
+    if not script.exists():
+        print(f"[X] 找不到截图脚本: {script}")
+        return 1
+    print("[*] 自动截取预览图...")
+    return subprocess.run([sys.executable, str(script)], cwd=str(ROOT)).returncode
 
 
 def cleanup_build_artifacts() -> None:
@@ -134,6 +234,7 @@ def build_exe(version: str) -> int:
         "--icon", str(ICON),
         "--add-data", f"{ICON};.",
         "--add-data", f"{VERSION_FILE};.",
+        "--add-data", f"{STATIC_DIR};static",
         "--name", name,
         "--distpath", str(OUTPUT_DIR),
         "--workpath", str(BUILD_DIR),
@@ -377,7 +478,12 @@ def git_publish(version: str, skip_git: bool) -> bool:
     if branch != GITEE_BRANCH:
         print(f"[!] 当前分支为 {branch}，清单将推送到该分支（客户端读取的是 {GITEE_BRANCH} 分支）")
 
-    add = run_git(["add", str(VERSION_FILE.name), str(MANIFEST_FILE.name)])
+    add_paths = [str(VERSION_FILE.name), str(MANIFEST_FILE.name)]
+    if README_FILE.exists():
+        add_paths.append(README_FILE.name)
+    if PIC_DIR.exists():
+        add_paths.append(PIC_DIR.name)
+    add = run_git(["add", *add_paths])
     if add.returncode != 0:
         print(f"[X] git add 失败：{add.stderr.strip()}")
         return False
@@ -397,7 +503,7 @@ def git_publish(version: str, skip_git: bool) -> bool:
         print(f"    请手动执行: git push origin {branch}")
         return False
 
-    print(f"[OK] 已推送 version.txt 与 update.json 到 {branch} 分支")
+    print(f"[OK] 已推送 version.txt、update.json 与 README 预览图到 {branch} 分支")
     return True
 
 
@@ -485,15 +591,30 @@ def main() -> int:
             print(f"[X] 打包命令返回成功，但未找到输出文件: {exe}")
             return 1
         print(f"[OK] 打包完成: {exe}（{exe.stat().st_size / 1024 / 1024:.1f} MB）")
-        if args.pack_only:
-            print(f"[OK] SHA256: {sha256_of(exe)}")
-            print("[*] --pack-only 模式，不上传不发布")
-            return 0
 
     if not exe.exists():
         print(f"[X] 找不到安装包: {exe}")
         print(f"    请去掉 --no-build 让脚本自动打包，或先执行: python release.py --pack-only")
         return 1
+
+    problems = validate_package(exe)
+    if problems:
+        for item in problems:
+            print(f"[X] {item}")
+        print("[X] 安装包校验未通过，已中止发布")
+        return 1
+    print(f"[OK] 安装包校验通过（{exe.stat().st_size / 1024 / 1024:.1f} MB）")
+
+    if args.pack_only:
+        print(f"[OK] SHA256: {sha256_of(exe)}")
+        print("[*] --pack-only 模式，不上传不发布")
+        return 0
+
+    if capture_previews() != 0:
+        print("[!] 预览图截图失败，沿用 pic/ 中现有图片")
+
+    preview_changed, preview_msg = sync_readme_previews()
+    print(f"[{'OK' if preview_changed else '*'}] {preview_msg}")
 
     if args.notes_file:
         notes = Path(args.notes_file).read_text(encoding="utf-8").strip()

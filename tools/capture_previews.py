@@ -1,0 +1,281 @@
+r"""自动截取主窗口各页面，覆盖写入 pic/picN.PNG 预览图。
+
+release.py 在发布前会自动调用；也可单独运行：
+    .\.venv\Scripts\python.exe tools\capture_previews.py
+
+截图在临时配置目录下进行，不会读取或改动仓库里的 config.json / chat_history.json。
+"""
+
+from __future__ import annotations
+
+import ctypes
+import re
+import shutil
+import sys
+import tempfile
+import time
+from ctypes import wintypes
+from pathlib import Path
+
+from PIL import Image, ImageGrab
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(REPO_ROOT))
+
+import chuanzhitiao as app
+
+PIC_DIR = REPO_ROOT / "pic"
+_PREVIEW_NAME_RE = re.compile(r"^pic\d+\.(png|jpe?g)$", re.IGNORECASE)
+_PW_RENDERFULLCONTENT = 0x00000002
+
+
+class _BITMAPINFOHEADER(ctypes.Structure):
+    _fields_ = [
+        ("biSize", wintypes.DWORD),
+        ("biWidth", wintypes.LONG),
+        ("biHeight", wintypes.LONG),
+        ("biPlanes", wintypes.WORD),
+        ("biBitCount", wintypes.WORD),
+        ("biCompression", wintypes.DWORD),
+        ("biSizeImage", wintypes.DWORD),
+        ("biXPelsPerMeter", wintypes.LONG),
+        ("biYPelsPerMeter", wintypes.LONG),
+        ("biClrUsed", wintypes.DWORD),
+        ("biClrImportant", wintypes.DWORD),
+    ]
+
+
+def _patch_app() -> None:
+    """把截图场景不需要的副作用全部关掉：托盘、联网检查、更新检查、网卡监听。"""
+    real_set_mode = app.ctk.set_appearance_mode
+    app.ctk.set_appearance_mode = lambda mode: real_set_mode("light")
+
+    app.TrayIcon.start = lambda self: None
+    app.ServerUI._start_update_check = lambda self: None
+    app.ServerUI._check_net_access_async = lambda self: None
+    app.ServerUI._check_captive_async = lambda self: None
+    app.ServerUI._start_network_watch = lambda self: None
+    app.messagebox.showerror = lambda *a, **k: None
+
+
+def _pump(root, seconds: float) -> None:
+    """不进入 mainloop，手动驱动 Tk 事件循环，让 after 回调与重绘都跑起来。"""
+    end = time.monotonic() + seconds
+    while time.monotonic() < end:
+        try:
+            root.update()
+        except Exception:
+            return
+        time.sleep(0.01)
+
+
+def _top_hwnd(root) -> int:
+    user32 = ctypes.windll.user32
+    hwnd = root.winfo_id()
+    parent = user32.GetParent(hwnd)
+    return parent or hwnd
+
+
+def _window_rect(hwnd: int) -> wintypes.RECT:
+    rect = wintypes.RECT()
+    ctypes.windll.user32.GetWindowRect(hwnd, ctypes.byref(rect))
+    return rect
+
+
+def _visible_frame(hwnd: int, rect: wintypes.RECT) -> wintypes.RECT:
+    """DWM 可见边框：Windows 10/11 的 GetWindowRect 会带上左右透明的缩放边框。"""
+    frame = wintypes.RECT()
+    try:
+        ctypes.windll.dwmapi.DwmGetWindowAttribute(
+            hwnd, 9, ctypes.byref(frame), ctypes.sizeof(frame)
+        )
+    except Exception:
+        return rect
+    if frame.right <= frame.left or frame.bottom <= frame.top:
+        return rect
+    return frame
+
+
+def _capture_window(hwnd: int) -> Image.Image:
+    """用 PrintWindow 抓整窗（含标题栏），不受遮挡影响，也不需要窗口在最前。"""
+    user32 = ctypes.windll.user32
+    gdi32 = ctypes.windll.gdi32
+    rect = _window_rect(hwnd)
+    width = rect.right - rect.left
+    height = rect.bottom - rect.top
+    if width <= 0 or height <= 0:
+        raise RuntimeError(f"窗口尺寸异常: {width}x{height}")
+
+    hwnd_dc = user32.GetWindowDC(hwnd)
+    mem_dc = gdi32.CreateCompatibleDC(hwnd_dc)
+    bitmap = gdi32.CreateCompatibleBitmap(hwnd_dc, width, height)
+    old_obj = gdi32.SelectObject(mem_dc, bitmap)
+    try:
+        if not user32.PrintWindow(hwnd, mem_dc, _PW_RENDERFULLCONTENT):
+            user32.PrintWindow(hwnd, mem_dc, 0)
+
+        header = _BITMAPINFOHEADER()
+        header.biSize = ctypes.sizeof(_BITMAPINFOHEADER)
+        header.biWidth = width
+        header.biHeight = -height
+        header.biPlanes = 1
+        header.biBitCount = 32
+        header.biCompression = 0
+        buffer = ctypes.create_string_buffer(width * height * 4)
+        gdi32.GetDIBits(mem_dc, bitmap, 0, height, buffer, ctypes.byref(header), 0)
+        image = Image.frombuffer("RGB", (width, height), bytes(buffer), "raw", "BGRX", 0, 1)
+    finally:
+        gdi32.SelectObject(mem_dc, old_obj)
+        gdi32.DeleteObject(bitmap)
+        gdi32.DeleteDC(mem_dc)
+        user32.ReleaseDC(hwnd, hwnd_dc)
+
+    frame = _visible_frame(hwnd, rect)
+    left = max(frame.left - rect.left, 0)
+    top = max(frame.top - rect.top, 0)
+    right = max(rect.right - frame.right, 0)
+    bottom = max(rect.bottom - frame.bottom, 0)
+    if left or top or right or bottom:
+        image = image.crop((left, top, width - right, height - bottom))
+    return image
+
+
+def _looks_blank(img: Image.Image) -> bool:
+    gray = img.convert("L").resize((24, 24))
+    low, high = gray.getextrema()
+    return high - low < 8
+
+
+def _capture_page(root, hwnd: int, target: Path) -> tuple[int, int]:
+    image = _capture_window(hwnd)
+    if _looks_blank(image):
+        root.lift()
+        _pump(root, 0.4)
+        rect = _visible_frame(hwnd, _window_rect(hwnd))
+        image = ImageGrab.grab(
+            bbox=(rect.left, rect.top, rect.right, rect.bottom), all_screens=True
+        )
+    target.parent.mkdir(parents=True, exist_ok=True)
+    image.save(target, "PNG", optimize=True)
+    return image.size
+
+
+def _remove_stale_previews(keep: set[str]) -> list[str]:
+    removed: list[str] = []
+    if not PIC_DIR.exists():
+        return removed
+    for path in sorted(PIC_DIR.iterdir()):
+        if path.is_file() and _PREVIEW_NAME_RE.match(path.name) and path.name not in keep:
+            path.unlink()
+            removed.append(path.name)
+    return removed
+
+
+class _CaptureJob:
+    """在主线程 mainloop 里按顺序切页并截图。
+
+    必须用 mainloop 而不是 update()：uvicorn 线程里的 logger.append 会走 root.after，
+    主线程不在 mainloop 时 Tk 会抛 "main thread is not in main loop"，服务根本起不来。
+    三张图先写到暂存目录，全部成功后才覆盖 pic/，失败时旧图原样保留。
+    """
+
+    def __init__(self, ui, stage: Path):
+        self.ui = ui
+        self.stage = stage
+        self.hwnd = 0
+        self.failed = False
+        self.sizes: dict[str, tuple[int, int]] = {}
+
+    def start(self) -> None:
+        self._later(600, self._step_service)
+        self.ui.root.after(60000, self._on_timeout)
+
+    def _later(self, ms: int, fn) -> None:
+        def run() -> None:
+            try:
+                fn()
+            except Exception as e:
+                self.failed = True
+                print(f"[X] 截图失败: {e}")
+                self.ui.root.quit()
+
+        self.ui.root.after(ms, run)
+
+    def _on_timeout(self) -> None:
+        if self.sizes:
+            return
+        self.failed = True
+        print("[X] 截图超时，旧预览图保持不变")
+        self.ui.root.quit()
+
+    def _step_service(self) -> None:
+        self.hwnd = _top_hwnd(self.ui.root)
+        self.ui._show_page("service")
+        self.ui.start_server()
+        self._later(1200, self._shot_service)
+
+    def _shot_service(self) -> None:
+        if not self.ui.server_running:
+            print("[!] 服务未能启动（未检测到局域网地址），服务页将显示未启动状态")
+        self._save("pic1.PNG", "服务页")
+        self.ui._show_page("settings")
+        self._later(500, self._shot_settings)
+
+    def _shot_settings(self) -> None:
+        self._save("pic2.PNG", "设置页")
+        self.ui.stop_server()
+        self._later(1600, self._shot_log)
+
+    def _shot_log(self) -> None:
+        self.ui._show_page("log")
+        self._later(400, self._shot_log_final)
+
+    def _shot_log_final(self) -> None:
+        self._save("pic3.PNG", "日志页")
+        PIC_DIR.mkdir(parents=True, exist_ok=True)
+        for name in self.sizes:
+            shutil.move(str(self.stage / name), str(PIC_DIR / name))
+        removed = _remove_stale_previews(set(self.sizes))
+        if removed:
+            print(f"[OK] 已清理旧预览图: {', '.join(removed)}")
+        self.ui.root.quit()
+
+    def _save(self, name: str, label: str) -> None:
+        size = _capture_page(self.ui.root, self.hwnd, self.stage / name)
+        self.sizes[name] = size
+        print(f"[OK] pic/{name} {label} {size[0]}x{size[1]}")
+
+
+def main() -> int:
+    tmp_dir = Path(tempfile.mkdtemp(prefix="czt_preview_"))
+    ui = None
+    try:
+        _patch_app()
+
+        config = app.ConfigManager(str(tmp_dir / "config.json"))
+        app.app_state.config = config
+        app.app_state.chat_messages = []
+        app.app_state._next_chat_id = 1
+
+        ui = app.ServerUI()
+        ui.root.geometry("760x680")
+        stage = tmp_dir / "shots"
+        stage.mkdir()
+        job = _CaptureJob(ui, stage)
+        job.start()
+        ui.root.mainloop()
+        return 1 if job.failed else 0
+    except Exception as e:
+        print(f"[X] 截图失败: {e}")
+        return 1
+    finally:
+        if ui is not None:
+            try:
+                ui.root.destroy()
+            except Exception:
+                pass
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

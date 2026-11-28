@@ -32,6 +32,7 @@ import uvicorn
 from fastapi import FastAPI, UploadFile, File, HTTPException, Request, BackgroundTasks
 from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import HTMLResponse, FileResponse, Response
+from fastapi.staticfiles import StaticFiles
 import aiofiles
 import qrcode
 from PIL import Image, ImageOps
@@ -42,6 +43,10 @@ import ctypes
 
 MAX_FILE_SIZE_MB_DEFAULT = 500
 MAX_FILE_SIZE_MB_LIMIT = 10240
+
+CHAT_POLL_INTERVAL_DEFAULT = 2
+CHAT_POLL_INTERVAL_MIN = 1
+CHAT_POLL_INTERVAL_MAX = 30
 
 
 def _read_version_file() -> str:
@@ -337,7 +342,8 @@ class ConfigManager:
             "ui_font_family": "Segoe UI",
             "ui_font_size": 12,
             "hide_captive_network": True,
-            "save_text_as_file": True
+            "save_text_as_file": True,
+            "chat_poll_interval_sec": CHAT_POLL_INTERVAL_DEFAULT
         }
 
     _VALID_VIEW_MODES = ("large", "medium", "small", "details")
@@ -439,6 +445,24 @@ class ConfigManager:
     def save_text_as_file(self, value: bool):
         self.config["save_text_as_file"] = bool(value)
         self.save()
+
+    @property
+    def chat_poll_interval_sec(self) -> int:
+        try:
+            value = int(self.config.get("chat_poll_interval_sec", CHAT_POLL_INTERVAL_DEFAULT))
+        except (TypeError, ValueError):
+            value = CHAT_POLL_INTERVAL_DEFAULT
+        return max(CHAT_POLL_INTERVAL_MIN, min(CHAT_POLL_INTERVAL_MAX, value))
+
+    @chat_poll_interval_sec.setter
+    def chat_poll_interval_sec(self, value: int):
+        try:
+            value = int(value)
+        except (TypeError, ValueError):
+            return
+        if CHAT_POLL_INTERVAL_MIN <= value <= CHAT_POLL_INTERVAL_MAX:
+            self.config["chat_poll_interval_sec"] = value
+            self.save()
 
     @property
     def auto_start_server(self) -> bool:
@@ -762,7 +786,7 @@ def _make_upload_middleware(app):
             await _json_response(send, 403, {"detail": "非法的文件路径"})
             return
 
-        filename, filepath = _unique_filepath(save_dir, filename)
+        part_path = _make_part_path(save_dir)
         
         received = 0
         last_log_mb = [0]
@@ -771,7 +795,7 @@ def _make_upload_middleware(app):
         oversized = False
         
         try:
-            async with aiofiles.open(filepath, "wb") as out_f:
+            async with aiofiles.open(part_path, "wb") as out_f:
                 while True:
                     message = await receive()
                     msg_type = message.get("type")
@@ -806,18 +830,17 @@ def _make_upload_middleware(app):
                         break
             
             if aborted:
-                if os.path.exists(filepath):
-                    os.remove(filepath)
+                _discard_part_file(part_path)
                 logger.append(f"上传中断，已清理: {filename}", "WARN")
                 return
             
             if oversized:
-                if os.path.exists(filepath):
-                    os.remove(filepath)
+                _discard_part_file(part_path)
                 logger.append(f"文件过大已拒绝 ({filename})", "ERROR")
                 await _json_response(send, 413, {"detail": f"文件大小超过限制 ({app_state.config.max_file_size_mb}MB)"})
                 return
-            
+
+            filename, _ = _commit_part_file(save_dir, part_path, filename)
             logger.append(f"已保存: {filename} ({received / 1024 / 1024:.2f}MB)", "SUCCESS")
             
             await _json_response(send, 200, {
@@ -828,9 +851,8 @@ def _make_upload_middleware(app):
             })
             
         except Exception as e:
+            _discard_part_file(part_path)
             logger.append(f"写入失败: {e}", "ERROR")
-            if os.path.exists(filepath):
-                os.remove(filepath)
             await _json_response(send, 500, {"detail": f"写入失败: {str(e)}"})
     
     async def _json_response(send, status, data):
@@ -850,6 +872,7 @@ def _make_upload_middleware(app):
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     """应用生命周期管理"""
+    _cleanup_stale_parts(app_state.save_directory)
     logger.append(f"{APP_SUBTITLE}服务启动", "SUCCESS")
     logger.append(f"工作目录: {app_state.save_directory}", "INFO")
     
@@ -863,6 +886,25 @@ app = FastAPI(
     version=APP_VERSION,
     lifespan=lifespan
 )
+
+
+def _resolve_static_dir():
+    """定位前端静态资源目录，兼容源码运行与 PyInstaller 打包（_MEIPASS）。"""
+    candidates = []
+    meipass = getattr(sys, "_MEIPASS", None)
+    if meipass:
+        candidates.append(os.path.join(meipass, "static"))
+        candidates.append(os.path.join(os.path.dirname(sys.executable), "static"))
+    candidates.append(os.path.join(os.path.dirname(os.path.abspath(__file__)), "static"))
+    for path in candidates:
+        if os.path.isdir(path):
+            return path
+    return None
+
+
+STATIC_DIR = _resolve_static_dir()
+if STATIC_DIR:
+    app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
 
 # ============================================================
 # HTML 模板 - 现代化设计
@@ -1581,6 +1623,7 @@ MAIN_HTML = r"""
         .chat-box {
             flex: 1;
             overflow-y: auto;
+            -webkit-overflow-scrolling: touch;
             display: flex;
             flex-direction: column;
             gap: 10px;
@@ -1589,7 +1632,11 @@ MAIN_HTML = r"""
             background: var(--bg-content);
             border: 1px solid var(--border);
         }
-        .chat-msg { display: flex; }
+        .chat-msg {
+            display: flex;
+            align-items: flex-end;
+            gap: 4px;
+        }
         .chat-msg.out { justify-content: flex-end; }
         .chat-bubble {
             max-width: 75%;
@@ -1599,6 +1646,47 @@ MAIN_HTML = r"""
             line-height: 1.5;
             word-break: break-word;
             white-space: pre-wrap;
+            -webkit-user-select: text;
+            user-select: text;
+        }
+        .chat-copy-btn {
+            flex: none;
+            padding: 2px 8px;
+            font-size: 11px;
+            font-family: inherit;
+            line-height: 1.5;
+            white-space: nowrap;
+            border-radius: 6px;
+            border: 1px solid var(--border);
+            background: var(--bg-content);
+            color: var(--text-secondary);
+            cursor: pointer;
+            opacity: 0;
+            transition: opacity 0.15s, color 0.15s;
+            -webkit-user-select: none;
+            user-select: none;
+            -webkit-tap-highlight-color: transparent;
+        }
+        .chat-msg:hover .chat-copy-btn,
+        .chat-copy-btn:focus { opacity: 1; }
+        @media (hover: none) {
+            .chat-copy-btn { opacity: 0.9; }
+        }
+        .chat-toolbar {
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            gap: 8px;
+            margin-bottom: 8px;
+            flex-wrap: wrap;
+        }
+        .chat-toolbar .chat-tip {
+            color: var(--text-secondary);
+            font-size: 12px;
+        }
+        .chat-toolbar .btn {
+            padding: 6px 14px;
+            font-size: 12px;
         }
         .chat-msg.in .chat-bubble {
             background: var(--bg-card, #fff);
@@ -1615,6 +1703,8 @@ MAIN_HTML = r"""
             font-size: 10px;
             opacity: 0.75;
             margin-bottom: 2px;
+            -webkit-user-select: none;
+            user-select: none;
         }
         .chat-empty {
             margin: auto;
@@ -1643,8 +1733,8 @@ MAIN_HTML = r"""
             font-family: inherit;
         }
     </style>
-    <script src="https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js"></script>
-    <script>if (window.pdfjsLib) { window.pdfjsLib.GlobalWorkerOptions.workerSrc = 'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js'; }</script>
+    <script src="/static/pdf/pdf.min.js"></script>
+    <script>if (window.pdfjsLib) { window.pdfjsLib.GlobalWorkerOptions.workerSrc = '/static/pdf/pdf.worker.min.js'; }</script>
 </head>
 <body>
     <div class="container">
@@ -1708,6 +1798,10 @@ MAIN_HTML = r"""
             </div>
 
             <div id="chat" class="tab-content">
+                <div class="chat-toolbar">
+                    <span class="chat-tip">可拖选或长按选择文字，也可点消息旁的「复制」</span>
+                    <button class="btn btn-secondary" onclick="copyAllChat()">复制全部</button>
+                </div>
                 <div class="chat-box" id="chatBox">
                     <div class="chat-empty">还没有消息，发送一条试试吧</div>
                 </div>
@@ -1757,43 +1851,179 @@ MAIN_HTML = r"""
             }
         }
 
-        let _chatMaxId = 0;
+        let _chatMessages = [];
+
+        function fallbackCopy(text) {
+            let holder = null;
+            let ok = false;
+            const isIOS = /iPad|iPhone|iPod/.test(navigator.userAgent) ||
+                (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+            try {
+                if (isIOS) {
+                    holder = document.createElement('div');
+                    holder.textContent = text;
+                    holder.setAttribute('contenteditable', 'true');
+                    holder.style.cssText = 'position:fixed;top:0;left:0;width:1px;height:1px;overflow:hidden;opacity:0;white-space:pre-wrap;';
+                    document.body.appendChild(holder);
+                    holder.focus();
+                    const range = document.createRange();
+                    range.selectNodeContents(holder);
+                    const sel = window.getSelection();
+                    sel.removeAllRanges();
+                    sel.addRange(range);
+                } else {
+                    holder = document.createElement('textarea');
+                    holder.value = text;
+                    holder.setAttribute('readonly', 'readonly');
+                    holder.style.cssText = 'position:fixed;top:0;left:-9999px;width:1px;height:1px;opacity:0;';
+                    document.body.appendChild(holder);
+                    holder.focus();
+                    holder.select();
+                    if (typeof holder.setSelectionRange === 'function') {
+                        holder.setSelectionRange(0, text.length);
+                    }
+                }
+                ok = document.execCommand('copy');
+            } catch (e) {
+                ok = false;
+            }
+            if (holder && holder.parentNode) {
+                holder.parentNode.removeChild(holder);
+            }
+            return ok;
+        }
+
+        function copyTextToClipboard(text) {
+            return new Promise(function (resolve) {
+                if (!text) { resolve(false); return; }
+                if (navigator.clipboard && window.isSecureContext) {
+                    navigator.clipboard.writeText(text).then(function () {
+                        resolve(true);
+                    }).catch(function () {
+                        resolve(fallbackCopy(text));
+                    });
+                } else {
+                    resolve(fallbackCopy(text));
+                }
+            });
+        }
+
+        function showChatStatus(text, ok) {
+            const status = document.getElementById('chatSendStatus');
+            if (!status) return;
+            status.textContent = text;
+            status.style.color = ok ? '#27ae60' : '#e74c3c';
+            if (showChatStatus._timer) clearTimeout(showChatStatus._timer);
+            showChatStatus._timer = setTimeout(function () { status.textContent = ''; }, 2000);
+        }
+
+        function copyChatText(text, btn) {
+            copyTextToClipboard(text).then(function (ok) {
+                if (ok) {
+                    showChatStatus('已复制到剪贴板', true);
+                    if (btn) {
+                        const old = btn.textContent;
+                        btn.textContent = '已复制';
+                        setTimeout(function () { btn.textContent = old; }, 1200);
+                    }
+                } else {
+                    showChatStatus('复制失败，请长按或拖选文字后手动复制', false);
+                }
+            });
+        }
+
+        function copyAllChat() {
+            if (!_chatMessages.length) {
+                showChatStatus('暂无消息可复制', false);
+                return;
+            }
+            const lines = _chatMessages.map(function (m) {
+                const who = m.direction === 'in' ? '我' : '主机';
+                const t = (m.time && m.time.length >= 16) ? ' [' + m.time.slice(11, 16) + ']' : '';
+                return who + t + ': ' + (m.text || '');
+            });
+            copyChatText(lines.join('\n\n'));
+        }
+
+        function createChatRow(m) {
+            const out = m.direction === 'in';
+            const row = document.createElement('div');
+            row.className = 'chat-msg ' + (out ? 'out' : 'in');
+            row.dataset.chatId = String(m.id);
+            const bubble = document.createElement('div');
+            bubble.className = 'chat-bubble';
+            const meta = document.createElement('div');
+            meta.className = 'chat-meta';
+            meta.textContent = (out ? '我' : '主机') + (m.time ? ' · ' + m.time.slice(11) : '');
+            const txt = document.createElement('div');
+            txt.className = 'chat-text';
+            txt.textContent = m.text || '';
+            bubble.appendChild(meta);
+            bubble.appendChild(txt);
+            const btn = document.createElement('button');
+            btn.type = 'button';
+            btn.className = 'chat-copy-btn';
+            btn.textContent = '复制';
+            btn.addEventListener('click', function (e) {
+                e.stopPropagation();
+                copyChatText(m.text || '', btn);
+            });
+            if (out) {
+                row.appendChild(btn);
+                row.appendChild(bubble);
+            } else {
+                row.appendChild(bubble);
+                row.appendChild(btn);
+            }
+            return row;
+        }
+
+        function chatNearBottom(box) {
+            return box.scrollHeight - box.scrollTop - box.clientHeight < 80;
+        }
 
         function renderChat(messages) {
             const box = document.getElementById('chatBox');
             if (!messages || !messages.length) {
-                box.innerHTML = '<div class="chat-empty">还没有消息，发送一条试试吧</div>';
+                if (!box.querySelector('.chat-empty')) {
+                    box.innerHTML = '<div class="chat-empty">还没有消息，发送一条试试吧</div>';
+                }
+                _chatMessages = [];
                 return;
             }
-            box.innerHTML = '';
-            messages.forEach(m => {
-                const out = m.direction === 'in';
-                const row = document.createElement('div');
-                row.className = 'chat-msg ' + (out ? 'out' : 'in');
-                const bubble = document.createElement('div');
-                bubble.className = 'chat-bubble';
-                const meta = document.createElement('div');
-                meta.className = 'chat-meta';
-                meta.textContent = (out ? '我' : '主机') + (m.time ? ' · ' + m.time.slice(11) : '');
-                const txt = document.createElement('div');
-                txt.textContent = m.text || '';
-                bubble.appendChild(meta);
-                bubble.appendChild(txt);
-                row.appendChild(bubble);
-                box.appendChild(row);
+            const stick = chatNearBottom(box);
+            const emptyEl = box.querySelector('.chat-empty');
+            if (emptyEl) emptyEl.remove();
+
+            const ids = messages.map(function (m) { return String(m.id); });
+            const idSet = new Set(ids);
+            Array.prototype.slice.call(box.querySelectorAll('.chat-msg')).forEach(function (row) {
+                if (!idSet.has(row.dataset.chatId)) row.remove();
             });
-            box.scrollTop = box.scrollHeight;
+
+            const remaining = Array.prototype.slice.call(box.querySelectorAll('.chat-msg'));
+            let cursor = 0;
+            messages.forEach(function (m) {
+                const id = String(m.id);
+                if (cursor < remaining.length && remaining[cursor].dataset.chatId === id) {
+                    cursor++;
+                    return;
+                }
+                const row = createChatRow(m);
+                const ref = cursor < remaining.length ? remaining[cursor] : null;
+                box.insertBefore(row, ref);
+                remaining.splice(cursor, 0, row);
+                cursor++;
+            });
+            _chatMessages = messages;
+            if (stick) box.scrollTop = box.scrollHeight;
         }
 
         async function loadChat() {
             try {
                 const resp = await fetch('/api/chat');
                 const data = await resp.json();
-                const msgs = data.messages || [];
-                if (data.max_id !== _chatMaxId) {
-                    _chatMaxId = data.max_id || 0;
-                    renderChat(msgs);
-                }
+                renderChat(data.messages || []);
             } catch (e) {}
         }
 
@@ -1823,6 +2053,8 @@ MAIN_HTML = r"""
                     status.textContent = '已发送' + (data.saved_file ? `，并保存为 ${data.saved_file}` : '');
                     status.style.color = '#27ae60';
                     await loadChat();
+                    const box = document.getElementById('chatBox');
+                    box.scrollTop = box.scrollHeight;
                     setTimeout(() => { status.textContent = ''; }, 2500);
                 } else {
                     status.textContent = '发送失败: ' + (data.detail || resp.status);
@@ -1834,11 +2066,14 @@ MAIN_HTML = r"""
             }
         }
 
+        const CHAT_POLL_MS = __CHAT_POLL_MS__;
+
         setInterval(() => {
+            if (document.hidden) return;
             if (document.getElementById('chat').classList.contains('active')) {
                 loadChat();
             }
-        }, 2500);
+        }, CHAT_POLL_MS);
 
         // 拖拽上传
         const dropZone = document.getElementById('dropZone');
@@ -2445,7 +2680,8 @@ MAIN_HTML = r"""
 @app.get("/", response_class=HTMLResponse)
 async def index():
     """主页"""
-    return MAIN_HTML
+    poll_ms = app_state.config.chat_poll_interval_sec * 1000
+    return MAIN_HTML.replace("__CHAT_POLL_MS__", str(poll_ms))
 
 @app.post("/upload")
 async def upload_file(files: list[UploadFile] = File(...)):
@@ -2475,24 +2711,26 @@ async def upload_file(files: list[UploadFile] = File(...)):
         filename = _sanitize_filename(file.filename)
         if _resolve_safe_path(save_dir, filename) is None:
             raise HTTPException(status_code=403, detail="非法的文件路径")
-        filename, filepath = _unique_filepath(save_dir, filename)
-        
+
+        part_path = _make_part_path(save_dir)
         file_size = 0
-        async with aiofiles.open(filepath, 'wb') as f:
-            while True:
-                chunk = await file.read(1024 * 1024)
-                if not chunk:
-                    break
-                file_size += len(chunk)
-                if file_size > max_size:
-                    await f.close()
-                    if os.path.exists(filepath):
-                        os.remove(filepath)
-                    raise HTTPException(
-                        status_code=413,
-                        detail=f"文件大小超过限制 ({app_state.config.max_file_size_mb}MB)"
-                    )
-                await f.write(chunk)
+        try:
+            async with aiofiles.open(part_path, 'wb') as f:
+                while True:
+                    chunk = await file.read(1024 * 1024)
+                    if not chunk:
+                        break
+                    file_size += len(chunk)
+                    if file_size > max_size:
+                        raise HTTPException(
+                            status_code=413,
+                            detail=f"文件大小超过限制 ({app_state.config.max_file_size_mb}MB)"
+                        )
+                    await f.write(chunk)
+            filename, _ = _commit_part_file(save_dir, part_path, filename)
+        except BaseException:
+            _discard_part_file(part_path)
+            raise
         
         saved_files.append(filename)
         logger.append(f"已保存: {filename} ({file_size / 1024 / 1024:.2f}MB)", "SUCCESS")
@@ -2749,13 +2987,14 @@ async def _handle_incoming_text(text: str) -> dict:
         os.makedirs(save_dir, exist_ok=True)
         stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
         base = _sanitize_filename(f"纸条_{stamp}.txt")
-        filename, filepath = _unique_filepath(save_dir, base)
+        part_path = _make_part_path(save_dir)
         try:
-            async with aiofiles.open(filepath, "w", encoding="utf-8") as f:
+            async with aiofiles.open(part_path, "w", encoding="utf-8") as f:
                 await f.write(text)
-            saved_filename = filename
-            logger.append(f"已保存纸条: {filename}", "SUCCESS")
+            saved_filename, _ = _commit_part_file(save_dir, part_path, base)
+            logger.append(f"已保存纸条: {saved_filename}", "SUCCESS")
         except Exception as e:
+            _discard_part_file(part_path)
             logger.append(f"保存纸条失败: {e}", "ERROR")
 
     entry = app_state.record_incoming_chat(text)
@@ -2833,6 +3072,51 @@ def _unique_filepath(save_dir: str, filename: str):
         if not os.path.exists(candidate_path):
             return candidate, candidate_path
         counter += 1
+
+
+_NAME_ALLOC_LOCK = threading.Lock()
+
+_PART_PREFIX = ".czt-upload-"
+_PART_SUFFIX = ".part"
+
+
+def _make_part_path(save_dir: str) -> str:
+    """在 save_dir 内创建一个独占的临时文件，用于写入未完成的上传内容。
+    文件名以 . 开头，不会出现在 /api/files 列表，因此上传中的半成品对设备不可见。"""
+    os.makedirs(save_dir, exist_ok=True)
+    fd, part_path = tempfile.mkstemp(prefix=_PART_PREFIX, suffix=_PART_SUFFIX, dir=save_dir)
+    os.close(fd)
+    return part_path
+
+
+def _commit_part_file(save_dir: str, part_path: str, filename: str):
+    """把写好的临时文件原子重命名为最终文件名，返回 (filename, filepath)。
+    取名与重命名在同一把锁内完成，避免两台设备同时传同名文件时互相覆盖。"""
+    with _NAME_ALLOC_LOCK:
+        final_name, final_path = _unique_filepath(save_dir, filename)
+        os.replace(part_path, final_path)
+        return final_name, final_path
+
+
+def _discard_part_file(part_path: str):
+    """删除未完成的上传临时文件，忽略任何异常。"""
+    if not part_path:
+        return
+    try:
+        if os.path.exists(part_path):
+            os.remove(part_path)
+    except OSError:
+        pass
+
+
+def _cleanup_stale_parts(save_dir: str):
+    """清理上次异常退出遗留的临时上传文件（只处理本程序自己的命名前缀）。"""
+    try:
+        for name in os.listdir(save_dir):
+            if name.startswith(_PART_PREFIX) and name.endswith(_PART_SUFFIX):
+                _discard_part_file(os.path.join(save_dir, name))
+    except OSError:
+        pass
 
 
 def list_save_directory_files(save_dir: str) -> list[dict]:
@@ -2934,6 +3218,16 @@ def _classify_adapter(name: str) -> str:
     return "lan"
 
 
+def _decode_console_output(raw: bytes) -> str:
+    """控制台命令输出按系统代码页编码（中文 Windows 为 GBK）；UTF-8 模式下不能依赖默认解码。"""
+    for enc in ("utf-8", "gbk"):
+        try:
+            return raw.decode(enc)
+        except UnicodeDecodeError:
+            continue
+    return raw.decode("utf-8", "replace")
+
+
 def _parse_ipconfig() -> list[tuple[str, str]]:
     """解析 ipconfig 输出，返回 [(ip, 网卡类别)]。
     按适配器分块判断，热点网卡名为「Local Area Connection*」/「Wi-Fi Direct 虚拟适配器」，
@@ -2942,8 +3236,9 @@ def _parse_ipconfig() -> list[tuple[str, str]]:
     ip_re = re.compile(r"(\d{1,3}(?:\.\d{1,3}){3})")
     try:
         creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-        out = subprocess.run(["ipconfig"], capture_output=True, text=True,
-                             timeout=5, creationflags=creationflags).stdout
+        proc = subprocess.run(["ipconfig"], capture_output=True,
+                              timeout=5, creationflags=creationflags)
+        out = _decode_console_output(proc.stdout or b"")
     except Exception:
         return entries
     kind = "lan"
@@ -2962,10 +3257,8 @@ def _parse_ipconfig() -> list[tuple[str, str]]:
 
 
 def _scan_win_adapters(ttl: float = None) -> list[tuple[str, str]]:
-    """带短缓存的 Windows 网卡扫描，避免同一次操作重复调用 ipconfig。"""
+    """带短缓存的网卡扫描，避免同一次操作重复调用 ipconfig。"""
     global _ipconfig_cache
-    if sys.platform != "win32":
-        return []
     ttl = _IPCONFIG_CACHE_TTL if ttl is None else ttl
     now = time.monotonic()
     with _ipconfig_lock:
@@ -2996,32 +3289,12 @@ def _get_virtual_ips_from_adapters() -> list[str]:
     return ips
 
 
-def _get_ips_from_platform_cmd() -> list[str]:
-    """通过解析平台命令输出补充获取本机 IP（多网卡场景，已排除虚拟网卡）"""
+def _get_ips_from_adapters() -> list[str]:
+    """从网卡信息补充获取本机 IP（多网卡场景，已排除虚拟网卡）"""
     ips: list[str] = []
-    ip_re = re.compile(r"(\d{1,3}(?:\.\d{1,3}){3})")
-    try:
-        if sys.platform == "win32":
-            for ip, kind in _scan_win_adapters():
-                if kind != "virtual" and ip not in ips:
-                    ips.append(ip)
-        elif sys.platform == "darwin":
-            out = subprocess.run(["ifconfig"], capture_output=True, text=True, timeout=3).stdout
-            for line in out.splitlines():
-                m = re.search(r"inet\s+(\d{1,3}(?:\.\d{1,3}){3})", line)
-                if m and _is_valid_lan_ip(m.group(1)):
-                    ips.append(m.group(1))
-        else:
-            try:
-                out = subprocess.run(["ip", "-4", "-o", "addr", "show"], capture_output=True, text=True, timeout=3).stdout
-            except Exception:
-                out = subprocess.run(["ifconfig"], capture_output=True, text=True, timeout=3).stdout
-            for line in out.splitlines():
-                m = re.search(r"inet\s+(\d{1,3}(?:\.\d{1,3}){3})", line)
-                if m and _is_valid_lan_ip(m.group(1)):
-                    ips.append(m.group(1))
-    except Exception:
-        pass
+    for ip, kind in _scan_win_adapters():
+        if kind != "virtual" and ip not in ips:
+            ips.append(ip)
     return ips
 
 def get_all_local_ips() -> list[str]:
@@ -3067,7 +3340,7 @@ def get_all_local_ips() -> list[str]:
     except Exception:
         pass
 
-    found.extend(_get_ips_from_platform_cmd())
+    found.extend(_get_ips_from_adapters())
 
     seen: set[str] = set()
     result: list[str] = []
@@ -3083,20 +3356,44 @@ def get_all_local_ips() -> list[str]:
         result = skipped_virtual
     return result
 
-def find_available_port() -> int:
-    """查找一个可用的随机端口"""
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-        s.bind(("0.0.0.0", 0))
-        return s.getsockname()[1]
 
-def is_port_available(port: int) -> bool:
-    """检测端口是否可以被监听（Windows 下 SO_REUSEADDR 会误判，故不加该选项）"""
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+PORT_FALLBACK_ATTEMPTS = 16
+
+
+def open_listen_socket(preferred: int | None = None, attempts: int = PORT_FALLBACK_ATTEMPTS):
+    """绑定并监听端口，返回 (实际端口, socket, 错误信息)。
+
+    preferred 为 None 时由系统分配空闲端口；指定端口被占用时向后顺延，
+    最多尝试 attempts 个连续端口。返回的 socket 直接交给 uvicorn 复用，
+    这样「探测端口」和「真正监听」是同一个动作，不存在被其他进程抢走的间隙。
+    """
+    last_error = None
+    candidates = [0] if preferred is None else range(preferred, min(preferred + attempts, 65536))
+    for port in candidates:
+        sock = None
         try:
-            s.bind(("0.0.0.0", port))
-            return True
-        except OSError:
-            return False
+            sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            sock.bind(("0.0.0.0", port))
+            sock.listen(2048)
+            return sock.getsockname()[1], sock, None
+        except OSError as e:
+            last_error = e
+            if sock is not None:
+                try:
+                    sock.close()
+                except OSError:
+                    pass
+    return None, None, last_error
+
+
+def close_listen_socket(sock):
+    """关闭监听 socket，忽略重复关闭等异常。"""
+    if sock is None:
+        return
+    try:
+        sock.close()
+    except OSError:
+        pass
 
 # ============================================================
 # 门户认证网络检测（酒店/校园等需登录的网络，设备间通常无法互通）
@@ -3257,8 +3554,6 @@ def _write_ps_script(name: str, content: str) -> str | None:
 
 def _run_net_ps(script: str, args: list[str], timeout: float = 8.0) -> dict | None:
     """执行 PowerShell 脚本并把 stdout 解析为 JSON，失败返回 None"""
-    if sys.platform != "win32":
-        return None
     path = _write_ps_script("netcheck", script)
     if not path:
         return None
@@ -3290,7 +3585,7 @@ def check_lan_access(ips: list[str]) -> dict:
     """检测展示用 IP 所在网卡的网络类别与公用防火墙状态。
     返回 {"checked": bool, "firewall_public": bool, "public": [网卡信息...]}"""
     result = {"checked": False, "firewall_public": False, "public": []}
-    if sys.platform != "win32" or not ips:
+    if not ips:
         return result
     data = _run_net_ps(NET_CHECK_PS_SCRIPT, ["-Ips", ",".join(ips)])
     if not isinstance(data, dict):
@@ -3309,8 +3604,6 @@ def check_lan_access(ips: list[str]) -> dict:
 def fix_lan_access(indexes: list[int], timeout: float = 60.0) -> tuple[bool, str]:
     """提权把指定网卡改为专用网络，并为当前程序添加入站放行规则。
     通过 UAC 提权运行 PowerShell，结果写入临时文件后轮询读取。"""
-    if sys.platform != "win32":
-        return False, "仅支持 Windows 系统"
     if not indexes:
         return False, "未找到需要修复的网卡"
     script = NET_FIX_PS_SCRIPT.replace("@RULE@", _FIREWALL_RULE_NAME)
@@ -3458,13 +3751,10 @@ class HotspotManager:
     """通过 Windows 原生移动热点 API（WinRT）控制本机热点。
     仅支持 Windows 10/11，无需管理员权限。启停通过 PowerShell 调用 WinRT 实现。"""
 
-    SUPPORTED = sys.platform == "win32"
-
     _ERROR_MSGS = {
         "winrt_unavailable": "系统不支持移动热点 API（需要 Windows 10/11）",
         "no_profile": "未检测到可用的网络连接，无法开启热点",
         "no_ip": "热点已开启但未能获取到热点地址，请检查无线网卡是否支持",
-        "unsupported_platform": "热点功能仅支持 Windows 系统",
         "bad_mode": "内部错误：无效的热点指令",
     }
 
@@ -3491,9 +3781,6 @@ class HotspotManager:
 
     def _run(self, mode: str, ssid: str = "", passphrase: str = "", timeout: int = 45) -> dict:
         result = {"ok": False, "state": "", "ip": "", "error": ""}
-        if not self.SUPPORTED:
-            result["error"] = "unsupported_platform"
-            return result
         try:
             script = self._ensure_script()
         except Exception as e:
@@ -3556,8 +3843,6 @@ class HotspotManager:
 
     def stop_async(self):
         """触发关闭热点但不等待，用于程序退出等不能阻塞的场景。"""
-        if not self.SUPPORTED:
-            return
         try:
             script = self._ensure_script()
         except Exception:
@@ -3622,8 +3907,6 @@ def _migrate_legacy_auto_start() -> bool:
     return False
 
 def is_auto_start_enabled() -> bool:
-    if sys.platform != "win32":
-        return False
     try:
         with winreg.OpenKey(winreg.HKEY_CURRENT_USER, _RUN_KEY_PATH, 0, winreg.KEY_READ) as key:
             winreg.QueryValueEx(key, _REG_VALUE_NAME)
@@ -3635,8 +3918,6 @@ def is_auto_start_enabled() -> bool:
         return False
 
 def set_auto_start(enabled: bool) -> bool:
-    if sys.platform != "win32":
-        return False
     try:
         with winreg.OpenKey(winreg.HKEY_CURRENT_USER, _RUN_KEY_PATH, 0, winreg.KEY_SET_VALUE) as key:
             if enabled:
@@ -3738,7 +4019,6 @@ class TrayIcon:
         items.append(pystray.MenuItem(
             lambda item: "关闭热点" if app_state.config.hotspot_enabled else "开启热点",
             self._on_toggle_hotspot,
-            enabled=HotspotManager.SUPPORTED,
         ))
         items.append(pystray.Menu.SEPARATOR)
         items.append(pystray.MenuItem("打开工作目录", self._on_open_dir))
@@ -4340,8 +4620,6 @@ class ServerUI:
         )
         self.hotspot_switch.pack(side=tk.LEFT)
         self._bind_tooltip(self.hotspot_switch, "开启后立即创建本机热点，其他设备连接该热点即可访问服务（仅 Windows 10/11）")
-        if not HotspotManager.SUPPORTED:
-            self.hotspot_switch.configure(state="disabled")
         self.hotspot_status_label = ctk.CTkLabel(
             hs_switch_row, text="未开启", anchor="e",
             font=ctk.CTkFont(family="Segoe UI", size=12, weight="bold"),
@@ -4379,10 +4657,7 @@ class ServerUI:
         hs_tip.pack(fill=tk.X, padx=14, pady=(2, 8))
 
         self._refresh_main_hotspot_display()
-        if not HotspotManager.SUPPORTED:
-            self._set_hotspot_status("当前系统不支持", "#e74c3c")
-        else:
-            self._set_hotspot_status("未开启", self.TEXT_SECONDARY)
+        self._set_hotspot_status("未开启", self.TEXT_SECONDARY)
 
     def create_chat_page(self):
         self._add_nav_item("chat", "纸条", "")
@@ -4393,13 +4668,17 @@ class ServerUI:
         top = ctk.CTkFrame(page, fg_color="transparent")
         top.pack(fill=tk.X, pady=(0, 8))
         ctk.CTkLabel(
-            top, text="与已连接设备互传文字，对方发来的内容会显示在这里并可保存为文件",
+            top, text="与设备互传文字，内容可保存为文件；悬停气泡点「复制」或双击气泡复制",
             anchor="w", text_color=self.TEXT_SECONDARY,
             font=ctk.CTkFont(family="Segoe UI", size=12)).pack(side=tk.LEFT)
         ctk.CTkButton(
             top, text="清空聊天", width=90, height=28, corner_radius=4,
             fg_color=("#f0f0f0", "#333333"), hover_color=("#e0e0e0", "#444444"),
             text_color=self.TEXT_PRIMARY, command=self._clear_chat).pack(side=tk.RIGHT)
+        ctk.CTkButton(
+            top, text="复制全部", width=90, height=28, corner_radius=4,
+            fg_color=("#f0f0f0", "#333333"), hover_color=("#e0e0e0", "#444444"),
+            text_color=self.TEXT_PRIMARY, command=self._copy_all_chat).pack(side=tk.RIGHT, padx=(0, 6))
 
         wrap = ctk.CTkFrame(page, fg_color=self.BG_CARD, corner_radius=6,
                             border_width=1, border_color=("#e5e5e5", "#404040"))
@@ -4438,6 +4717,15 @@ class ServerUI:
         if cur_max == self._chat_last_id:
             return
         self._chat_last_id = cur_max
+        old_first = None
+        stick = True
+        try:
+            self._chat_scroll.update_idletasks()
+            first, last = self._chat_scroll._parent_canvas.yview()
+            old_first = first
+            stick = last >= 0.999
+        except Exception:
+            old_first = None
         for w in self._chat_scroll.winfo_children():
             w.destroy()
         if not msgs:
@@ -4450,12 +4738,18 @@ class ServerUI:
             for m in msgs:
                 self._render_chat_bubble(m)
         try:
-            self._chat_scroll._parent_canvas.yview_moveto(1.0)
+            if stick or old_first is None:
+                self._chat_scroll.update_idletasks()
+                self._chat_scroll._parent_canvas.yview_moveto(1.0)
+            else:
+                self._chat_scroll.update_idletasks()
+                self._chat_scroll._parent_canvas.yview_moveto(old_first)
         except Exception:
             pass
 
     def _render_chat_bubble(self, m: dict):
         out = m.get("direction") == "out"
+        text = m.get("text", "")
         row = ctk.CTkFrame(self._chat_scroll, fg_color="transparent")
         row.pack(fill=tk.X, pady=3)
         bubble = ctk.CTkFrame(
@@ -4470,11 +4764,100 @@ class ServerUI:
             font=ctk.CTkFont(family="Segoe UI", size=10))
         meta.pack(anchor="w", padx=10, pady=(6, 0))
         txt = ctk.CTkLabel(
-            bubble, text=m.get("text", ""), anchor="w", justify="left",
+            bubble, text=text, anchor="w", justify="left",
             wraplength=460,
             text_color="#ffffff" if out else self.TEXT_PRIMARY,
             font=ctk.CTkFont(family="Segoe UI", size=13))
         txt.pack(anchor="w", padx=10, pady=(2, 8))
+
+        copy_btn = ctk.CTkButton(
+            row, text="复制", width=46, height=22, corner_radius=4,
+            fg_color=("#ffffff", "#3a3a3a"), hover_color=("#e5e5e5", "#4a4a4a"),
+            border_width=1, border_color=("#dcdcdc", "#4a4a4a"),
+            text_color=self.TEXT_SECONDARY,
+            font=ctk.CTkFont(family="Segoe UI", size=10),
+            command=lambda t=text: self._copy_chat_text(t))
+        copy_btn.pack_forget()
+        side = tk.RIGHT if out else tk.LEFT
+        self._bind_chat_copy_hover(row, bubble, meta, txt, copy_btn, side)
+        for w in (bubble, meta, txt):
+            w.bind("<Double-Button-1>", lambda e, t=text: self._copy_chat_text(t))
+
+    def _bind_chat_copy_hover(self, row, bubble, meta, txt, btn, side):
+        state = {"after": None}
+
+        def _pointer_in_row():
+            try:
+                w = self.root.winfo_containing(
+                    self.root.winfo_pointerx(), self.root.winfo_pointery())
+                if w is None:
+                    return False
+                path = str(w)
+                row_path = str(row)
+            except Exception:
+                return False
+            return path == row_path or path.startswith(row_path + ".")
+
+        def _hide():
+            state["after"] = None
+            try:
+                if btn.winfo_exists() and btn.winfo_ismapped() and not _pointer_in_row():
+                    btn.pack_forget()
+            except Exception:
+                pass
+
+        def _schedule_hide(_e=None):
+            if state["after"] is not None:
+                try:
+                    self.root.after_cancel(state["after"])
+                except Exception:
+                    pass
+            state["after"] = self.root.after(90, _hide)
+
+        def _show(_e=None):
+            if state["after"] is not None:
+                try:
+                    self.root.after_cancel(state["after"])
+                except Exception:
+                    pass
+                state["after"] = None
+            try:
+                if btn.winfo_exists() and not btn.winfo_ismapped():
+                    btn.pack(side=side, padx=(2, 0) if side == tk.LEFT else (0, 2))
+            except Exception:
+                pass
+
+        for w in (row, bubble, meta, txt):
+            w.bind("<Enter>", _show)
+            w.bind("<Leave>", _schedule_hide)
+
+    def _copy_chat_text(self, text: str):
+        if not text:
+            return
+        try:
+            self.root.clipboard_clear()
+            self.root.clipboard_append(text)
+            self.root.update_idletasks()
+        except Exception as e:
+            logger.append(f"复制纸条内容失败: {e}", "ERROR")
+            self._chat_set_hint("复制失败，请稍后重试")
+            return
+        preview = text if len(text) <= 20 else text[:20] + "…"
+        self._chat_set_hint(f"已复制到剪贴板：{preview}")
+        logger.append(f"纸条内容已复制到剪贴板: {preview}", "INFO")
+
+    def _copy_all_chat(self):
+        msgs = app_state.chat_messages
+        if not msgs:
+            self._chat_set_hint("暂无消息可复制")
+            return
+        lines = []
+        for m in msgs:
+            who = "我" if m.get("direction") == "out" else "设备"
+            time_str = m.get("time") or ""
+            short = " [" + time_str[11:16] + "]" if len(time_str) >= 16 else ""
+            lines.append(f"{who}{short}: {m.get('text', '')}")
+        self._copy_chat_text("\n\n".join(lines))
 
     def _send_chat(self):
         text = self._chat_input.get("1.0", "end").strip()
@@ -4501,73 +4884,72 @@ class ServerUI:
         page = ctk.CTkScrollableFrame(self.page_container, fg_color="transparent", corner_radius=0)
         self._pages["settings"] = page
 
-        def _divider(parent):
-            ctk.CTkFrame(parent, height=1, fg_color=("#e5e5e5", "#3a3a3a")).pack(fill=tk.X, padx=14, pady=6)
+        _label_font = ctk.CTkFont(family="Segoe UI", size=13)
+        _entry_font = ctk.CTkFont(family="Segoe UI", size=12)
 
-        # ---------- 卡片1：服务与热点 ----------
-        svc_card = self._make_card(page, "服务与热点")
+        def _row(parent, first=False, pad=4):
+            row = ctk.CTkFrame(parent, fg_color="transparent")
+            row.pack(fill=tk.X, padx=14, pady=(5, pad) if first else (0, pad))
+            return row
 
-        # 端口
-        port_row = ctk.CTkFrame(svc_card, fg_color="transparent")
-        port_row.pack(fill=tk.X, padx=14, pady=(5, 2))
-        ctk.CTkLabel(port_row, text="固定端口", width=72, anchor="w",
-                     font=ctk.CTkFont(family="Segoe UI", size=13),
-                     text_color=self.TEXT_PRIMARY).pack(side=tk.LEFT)
+        def _label(parent, text, width=72):
+            return ctk.CTkLabel(parent, text=text, width=width, anchor="w",
+                                font=_label_font, text_color=self.TEXT_PRIMARY)
+
+        def _check(parent, text, var, command):
+            return ctk.CTkCheckBox(
+                parent, text=text, variable=var, command=command,
+                font=_label_font, checkbox_width=18, checkbox_height=18,
+            )
+
+        # ---------- 卡片1：传输与网络 ----------
+        net_card = self._make_card(page, "传输与网络")
+
+        # 端口 + 上限同一行（两个数值项，合并省一行）
+        net_row = _row(net_card, first=True)
+        port_label = _label(net_row, "固定端口")
+        port_label.pack(side=tk.LEFT)
+        self._bind_tooltip(port_label, "启用后使用固定端口，否则自动分配空闲端口")
         self.port_enabled_var = tk.BooleanVar(value=app_state.config.fixed_port_enabled)
-        ctk.CTkCheckBox(port_row, text="", variable=self.port_enabled_var,
+        ctk.CTkCheckBox(net_row, text="", variable=self.port_enabled_var,
                         command=self._on_port_changed, width=24,
                         checkbox_width=18, checkbox_height=18).pack(side=tk.LEFT)
-        self.port_entry = ctk.CTkEntry(port_row, width=100, height=28, corner_radius=4,
-                                       font=ctk.CTkFont(family="Segoe UI", size=12))
-        self.port_entry.pack(side=tk.LEFT, padx=8)
+        self.port_entry = ctk.CTkEntry(net_row, width=76, height=28, corner_radius=4, font=_entry_font)
+        self.port_entry.pack(side=tk.LEFT, padx=(6, 16))
         self.port_entry.insert(0, str(app_state.config.fixed_port))
         self.port_entry.bind("<KeyRelease>", lambda e: self._debounce("port", self._on_port_changed))
         self.port_entry.bind("<FocusOut>", lambda e: self._flush_debounce("port", self._on_port_changed))
         self._toggle_port_input()
-        self._bind_tooltip(port_row, "启用后使用固定端口，否则自动分配空闲端口")
 
-        _divider(svc_card)
-
-        # 传输限制
-        limit_row = ctk.CTkFrame(svc_card, fg_color="transparent")
-        limit_row.pack(fill=tk.X, padx=14, pady=(0, 6))
-        ctk.CTkLabel(limit_row, text="单文件上限", width=72, anchor="w",
-                     font=ctk.CTkFont(family="Segoe UI", size=13),
-                     text_color=self.TEXT_PRIMARY).pack(side=tk.LEFT)
+        _label(net_row, "单文件上限", width=76).pack(side=tk.LEFT)
         self.max_size_var = tk.StringVar(value=str(app_state.config.max_file_size_mb))
         self.max_size_spin = ctk.CTkEntry(
-            limit_row, width=100, height=28, corner_radius=4,
-            textvariable=self.max_size_var, font=ctk.CTkFont(family="Segoe UI", size=12))
-        self.max_size_spin.pack(side=tk.LEFT, padx=(0, 6))
+            net_row, width=70, height=28, corner_radius=4,
+            textvariable=self.max_size_var, font=_entry_font)
+        self.max_size_spin.pack(side=tk.LEFT, padx=(0, 4))
         self.max_size_spin.bind("<KeyRelease>", lambda e: self._debounce("max_size", self._on_max_size_changed))
         self.max_size_spin.bind("<FocusOut>", lambda e: self._flush_debounce("max_size", self._on_max_size_focus_out))
-        ctk.CTkLabel(limit_row, text="MB", anchor="w",
-                     font=ctk.CTkFont(family="Segoe UI", size=13),
+        ctk.CTkLabel(net_row, text="MB", anchor="w", font=_label_font,
                      text_color=self.TEXT_SECONDARY).pack(side=tk.LEFT)
         self._bind_tooltip(self.max_size_spin, f"超过该上限的文件将被拒绝上传（1-{MAX_FILE_SIZE_MB_LIMIT}MB）")
 
-        _divider(svc_card)
-
         # 热点凭据
-        hs_row = ctk.CTkFrame(svc_card, fg_color="transparent")
-        hs_row.pack(fill=tk.X, padx=14, pady=(0, 6))
-        ctk.CTkLabel(hs_row, text="热点名称", width=72, anchor="w",
-                     font=ctk.CTkFont(family="Segoe UI", size=13),
-                     text_color=self.TEXT_PRIMARY).pack(side=tk.LEFT)
+        hs_row = _row(net_card)
+        _label(hs_row, "热点名称").pack(side=tk.LEFT)
         self.hotspot_ssid_var = tk.StringVar(value=app_state.config.hotspot_ssid)
         self.hotspot_ssid_entry = ctk.CTkEntry(
-            hs_row, width=120, height=28, corner_radius=4,
-            textvariable=self.hotspot_ssid_var, font=ctk.CTkFont(family="Segoe UI", size=12))
-        self.hotspot_ssid_entry.pack(side=tk.LEFT, padx=(0, 10))
+            hs_row, width=130, height=28, corner_radius=4,
+            textvariable=self.hotspot_ssid_var, font=_entry_font)
+        self.hotspot_ssid_entry.pack(side=tk.LEFT, padx=(0, 12))
         self.hotspot_ssid_entry.bind("<KeyRelease>", lambda e: self._debounce("hotspot", self._on_hotspot_credentials_changed))
         self.hotspot_ssid_entry.bind("<FocusOut>", lambda e: self._flush_debounce("hotspot", self._on_hotspot_credentials_changed))
 
-        ctk.CTkLabel(hs_row, text="密码", font=ctk.CTkFont(family="Segoe UI", size=13),
+        ctk.CTkLabel(hs_row, text="密码", font=_label_font,
                      text_color=self.TEXT_PRIMARY).pack(side=tk.LEFT)
         self.hotspot_pwd_var = tk.StringVar(value=app_state.config.hotspot_password)
         self.hotspot_pwd_entry = ctk.CTkEntry(
             hs_row, width=100, height=28, corner_radius=4,
-            textvariable=self.hotspot_pwd_var, show="*", font=ctk.CTkFont(family="Segoe UI", size=12))
+            textvariable=self.hotspot_pwd_var, show="*", font=_entry_font)
         self.hotspot_pwd_entry.pack(side=tk.LEFT, padx=(6, 2))
         self.hotspot_pwd_entry.bind("<KeyRelease>", lambda e: self._debounce("hotspot", self._on_hotspot_credentials_changed))
         self.hotspot_pwd_entry.bind("<FocusOut>", lambda e: self._flush_debounce("hotspot", self._on_hotspot_credentials_changed))
@@ -4575,104 +4957,90 @@ class ServerUI:
         self.hotspot_show_var = tk.BooleanVar(value=False)
         self.hotspot_pwd_toggle = ctk.CTkLabel(
             hs_row, text="显示", cursor="hand2", width=32,
-            font=ctk.CTkFont(family="Segoe UI", size=12),
-            text_color=self.ACCENT_COLOR)
+            font=_entry_font, text_color=self.ACCENT_COLOR)
         self.hotspot_pwd_toggle.pack(side=tk.LEFT)
         self.hotspot_pwd_toggle.bind("<Button-1>", lambda e: self._toggle_hotspot_pwd_visibility())
 
         self._bind_tooltip(hs_row, "热点名称不超过 32 个字符，密码 8-63 个字符；\n开启或关闭热点请在「服务」页的「热点详情」中操作")
         self._refresh_hotspot_input_state()
 
-        _divider(svc_card)
-
+        # 两个行为开关同一行
+        behavior_row = _row(net_card)
         self.hide_captive_var = tk.BooleanVar(value=app_state.config.hide_captive_network)
-        self._hide_captive_cb = ctk.CTkCheckBox(
-            svc_card, text="隐藏需要认证的网络地址",
-            variable=self.hide_captive_var, command=self._on_hide_captive_toggle,
-            font=ctk.CTkFont(family="Segoe UI", size=13),
-            checkbox_width=18, checkbox_height=18,
-        )
-        self._hide_captive_cb.pack(fill=tk.X, padx=14, pady=(0, 6))
+        self._hide_captive_cb = _check(behavior_row, "隐藏需认证的网络", self.hide_captive_var,
+                                       self._on_hide_captive_toggle)
+        self._hide_captive_cb.pack(side=tk.LEFT)
         self._bind_tooltip(self._hide_captive_cb,
                            "酒店/校园等需登录认证的网络，设备间通常无法互通；开启后自动检测并隐藏这类地址")
 
         self.save_text_var = tk.BooleanVar(value=app_state.config.save_text_as_file)
-        self._save_text_cb = ctk.CTkCheckBox(
-            svc_card, text="收到的纸条同时保存为 .txt 文件",
-            variable=self.save_text_var, command=self._on_save_text_toggle,
-            font=ctk.CTkFont(family="Segoe UI", size=13),
-            checkbox_width=18, checkbox_height=18,
-        )
-        self._save_text_cb.pack(fill=tk.X, padx=14, pady=(0, 6))
+        self._save_text_cb = _check(behavior_row, "纸条另存为 .txt", self.save_text_var,
+                                    self._on_save_text_toggle)
+        self._save_text_cb.pack(side=tk.LEFT, padx=(24, 0))
         self._bind_tooltip(self._save_text_cb,
-                           "关闭后不再在工作目录生成 .txt 文件，纸条仍会显示在聊天窗口中")
+                           "关闭后不再在工作目录生成 .txt 文件，纸条仍会显示在「纸条」页")
+
+        self._poll_interval_var = tk.StringVar(value=str(app_state.config.chat_poll_interval_sec))
+        ctk.CTkLabel(behavior_row, text="网页刷新", height=24, font=_label_font,
+                     text_color=self.TEXT_PRIMARY).pack(side=tk.LEFT, padx=(24, 4))
+        ctk.CTkOptionMenu(
+            behavior_row, variable=self._poll_interval_var,
+            values=[str(i) for i in (1, 2, 3, 5, 10, 30)],
+            height=26, width=64, corner_radius=4, font=_entry_font,
+            command=self._on_poll_interval_changed,
+        ).pack(side=tk.LEFT)
+        ctk.CTkLabel(behavior_row, text="秒", height=24, font=_label_font,
+                     text_color=self.TEXT_PRIMARY).pack(side=tk.LEFT, padx=(4, 0))
+        self._bind_tooltip(behavior_row,
+                           "隐藏需认证的网络：酒店/校园等需登录的网络，设备间通常无法互通\n"
+                           "纸条另存为 .txt：关闭后不再生成 .txt，纸条仍显示在「纸条」页\n"
+                           "网页刷新：手机网页端拉取新纸条的间隔，调大更省电，仅在纸条页可见时生效")
 
         # ---------- 卡片2：启动与窗口 ----------
         start_card = self._make_card(page, "启动与窗口")
 
-        if sys.platform == "win32":
-            self.auto_start_windows_var = tk.BooleanVar(value=is_auto_start_enabled())
-            self._auto_start_windows_cb = ctk.CTkCheckBox(
-                start_card, text="开机自启动软件",
-                variable=self.auto_start_windows_var, command=self._on_auto_start_windows_toggle,
-                font=ctk.CTkFont(family="Segoe UI", size=13),
-                checkbox_width=18, checkbox_height=18,
-            )
-            self._auto_start_windows_cb.pack(fill=tk.X, padx=14, pady=(5, 2))
-            self._bind_tooltip(self._auto_start_windows_cb, "登录 Windows 后自动运行本程序")
+        # 三个启动开关同一行
+        boot_row = _row(start_card, first=True)
+        self.auto_start_windows_var = tk.BooleanVar(value=is_auto_start_enabled())
+        self._auto_start_windows_cb = _check(boot_row, "开机自启动", self.auto_start_windows_var,
+                                             self._on_auto_start_windows_toggle)
+        self._auto_start_windows_cb.pack(side=tk.LEFT, padx=(0, 22))
+        self._bind_tooltip(self._auto_start_windows_cb, "登录 Windows 后自动运行本程序")
 
         self.auto_start_var = tk.BooleanVar(value=app_state.config.auto_start_server)
-        self._auto_start_cb = ctk.CTkCheckBox(
-            start_card, text="启动时自动开启服务",
-            variable=self.auto_start_var, command=self._on_auto_start_toggle,
-            font=ctk.CTkFont(family="Segoe UI", size=13),
-            checkbox_width=18, checkbox_height=18,
-        )
-        self._auto_start_cb.pack(fill=tk.X, padx=14, pady=(1, 2))
+        self._auto_start_cb = _check(boot_row, "自动开启服务", self.auto_start_var,
+                                     self._on_auto_start_toggle)
+        self._auto_start_cb.pack(side=tk.LEFT, padx=(0, 22))
         self._bind_tooltip(self._auto_start_cb, "程序启动后自动开启局域网快传服务，无需手动点击")
 
         self.hide_main_window_var = tk.BooleanVar(value=app_state.config.hide_main_window_on_start)
-        self._hide_window_cb = ctk.CTkCheckBox(
-            start_card, text="启动时隐藏主窗口",
-            variable=self.hide_main_window_var, command=self._on_hide_main_window_toggle,
-            font=ctk.CTkFont(family="Segoe UI", size=13),
-            checkbox_width=18, checkbox_height=18,
-        )
-        self._hide_window_cb.pack(fill=tk.X, padx=14, pady=(1, 4))
+        self._hide_window_cb = _check(boot_row, "隐藏主窗口", self.hide_main_window_var,
+                                      self._on_hide_main_window_toggle)
+        self._hide_window_cb.pack(side=tk.LEFT)
         self._bind_tooltip(self._hide_window_cb, "启动后不显示主窗口，直接进入系统托盘运行")
 
-        _divider(start_card)
-
-        close_row = ctk.CTkFrame(start_card, fg_color="transparent")
-        close_row.pack(fill=tk.X, padx=14, pady=(0, 6))
-        ctk.CTkLabel(close_row, text="关闭窗口时", width=72, anchor="w",
-                     font=ctk.CTkFont(family="Segoe UI", size=13),
-                     text_color=self.TEXT_PRIMARY).pack(side=tk.LEFT)
+        close_row = _row(start_card)
+        _label(close_row, "关闭窗口时", width=76).pack(side=tk.LEFT)
         self.close_action_var = tk.BooleanVar(value=app_state.config.minimize_to_tray_on_close)
         ctk.CTkRadioButton(
             close_row, text="最小化到托盘",
             variable=self.close_action_var, value=True,
             command=lambda: self._on_close_action_toggle(True),
-            font=ctk.CTkFont(family="Segoe UI", size=13),
-            radiobutton_width=18, radiobutton_height=18,
-        ).pack(side=tk.LEFT, padx=(0, 14))
+            font=_label_font, radiobutton_width=18, radiobutton_height=18,
+        ).pack(side=tk.LEFT, padx=(0, 18))
         ctk.CTkRadioButton(
             close_row, text="直接退出程序",
             variable=self.close_action_var, value=False,
             command=lambda: self._on_close_action_toggle(False),
-            font=ctk.CTkFont(family="Segoe UI", size=13),
-            radiobutton_width=18, radiobutton_height=18,
+            font=_label_font, radiobutton_width=18, radiobutton_height=18,
         ).pack(side=tk.LEFT)
         self._bind_tooltip(close_row, "点击窗口关闭按钮时的行为：最小化到托盘可让服务继续运行")
 
-        # ---------- 卡片3：外观 ----------
-        look_card = self._make_card(page, "外观")
+        # ---------- 卡片3：界面 ----------
+        look_card = self._make_card(page, "界面")
 
-        font_row = ctk.CTkFrame(look_card, fg_color="transparent")
-        font_row.pack(fill=tk.X, padx=14, pady=(5, 6))
-        ctk.CTkLabel(font_row, text="界面字体", width=72, anchor="w",
-                     font=ctk.CTkFont(family="Segoe UI", size=13),
-                     text_color=self.TEXT_PRIMARY).pack(side=tk.LEFT)
+        font_row = _row(look_card, first=True)
+        _label(font_row, "界面字体", width=76).pack(side=tk.LEFT)
 
         try:
             import tkinter.font as tkfont
@@ -4703,18 +5071,18 @@ class ServerUI:
         self._font_family_var = tk.StringVar(value=current_font)
         font_menu = ctk.CTkOptionMenu(
             font_row, variable=self._font_family_var,
-            values=_available_fonts, height=32, width=200, corner_radius=4,
-            font=ctk.CTkFont(family="Segoe UI", size=12),
+            values=_available_fonts, height=28, width=180, corner_radius=4,
+            font=_entry_font,
         )
-        font_menu.pack(side=tk.LEFT, padx=(0, 12))
+        font_menu.pack(side=tk.LEFT, padx=(0, 14))
 
-        ctk.CTkLabel(font_row, text="字号", font=ctk.CTkFont(family="Segoe UI", size=13),
+        ctk.CTkLabel(font_row, text="字号", font=_label_font,
                      text_color=self.TEXT_PRIMARY).pack(side=tk.LEFT)
         self._font_size_var = tk.StringVar(value=str(app_state.config.ui_font_size))
         size_menu = ctk.CTkOptionMenu(
             font_row, variable=self._font_size_var,
-            values=[str(i) for i in range(9, 25)], height=32, width=70, corner_radius=4,
-            font=ctk.CTkFont(family="Segoe UI", size=12),
+            values=[str(i) for i in range(9, 25)], height=28, width=64, corner_radius=4,
+            font=_entry_font,
         )
         size_menu.pack(side=tk.LEFT, padx=(6, 0))
 
@@ -4725,65 +5093,54 @@ class ServerUI:
         # ---------- 卡片4：关于与更新 ----------
         about_card = self._make_card(page, "关于与更新")
 
-        name_row = ctk.CTkFrame(about_card, fg_color="transparent")
-        name_row.pack(fill=tk.X, padx=14, pady=(5, 2))
+        info_row = _row(about_card, first=True)
         ctk.CTkLabel(
-            name_row, text=APP_FULL_NAME, anchor="w",
+            info_row, text=APP_FULL_NAME, anchor="w",
             font=ctk.CTkFont(family="Segoe UI", size=14, weight="bold"),
             text_color=self.TEXT_PRIMARY,
         ).pack(side=tk.LEFT)
-
-        author_row = ctk.CTkFrame(about_card, fg_color="transparent")
-        author_row.pack(fill=tk.X, padx=14, pady=(0, 4))
         ctk.CTkLabel(
-            author_row, text=f"作者：{APP_AUTHOR}", anchor="w",
-            font=ctk.CTkFont(family="Segoe UI", size=12),
+            info_row, text=f"v{APP_VERSION}", anchor="w", font=_entry_font,
             text_color=self.TEXT_SECONDARY,
-        ).pack(side=tk.LEFT)
-        author_link = ctk.CTkLabel(
-            author_row, text=GITEE_OWNER, text_color=self.ACCENT_COLOR,
-            cursor="hand2", font=ctk.CTkFont(family="Segoe UI", size=12, underline=True))
-        author_link.pack(side=tk.LEFT, padx=(6, 0))
-        author_link.bind("<Button-1>", lambda e: webbrowser.open(GITEE_AUTHOR_URL))
-        self._bind_tooltip(author_link, "打开作者主页")
-
-        ver_row = ctk.CTkFrame(about_card, fg_color="transparent")
-        ver_row.pack(fill=tk.X, padx=14, pady=(0, 2))
-        ctk.CTkLabel(ver_row, text=f"版本 {APP_VERSION}", anchor="w",
-                     font=ctk.CTkFont(family="Segoe UI", size=13, weight="bold"),
-                     text_color=self.TEXT_PRIMARY).pack(side=tk.LEFT)
+        ).pack(side=tk.LEFT, padx=(8, 0))
         self.check_update_btn = ctk.CTkButton(
-            ver_row, text="立即检查更新", command=self._check_update_async,
-            height=28, corner_radius=4, width=100,
-            font=ctk.CTkFont(family="Segoe UI", size=12),
+            info_row, text="检查更新", command=self._check_update_async,
+            height=26, corner_radius=4, width=84, font=_entry_font,
             fg_color=self.ACCENT_COLOR, hover_color=self.ACCENT_HOVER,
         )
-        self.check_update_btn.pack(side=tk.LEFT, padx=(12, 0))
+        self.check_update_btn.pack(side=tk.LEFT, padx=(14, 0))
 
         last_check = app_state.config.update_last_check
         last_label_text = f"上次检查: {last_check}" if last_check else "上次检查: 从未"
         self.update_last_check_label = ctk.CTkLabel(
-            ver_row, text=last_label_text, text_color=self.TEXT_SECONDARY,
+            info_row, text=last_label_text, text_color=self.TEXT_SECONDARY,
             font=ctk.CTkFont(family="Segoe UI", size=11))
         self.update_last_check_label.pack(side=tk.RIGHT)
 
-        opt_row = ctk.CTkFrame(about_card, fg_color="transparent")
-        opt_row.pack(fill=tk.X, padx=14, pady=(2, 6))
+        link_row = _row(about_card)
+        ctk.CTkLabel(
+            link_row, text=f"作者 {APP_AUTHOR}", anchor="w", font=_entry_font,
+            text_color=self.TEXT_SECONDARY,
+        ).pack(side=tk.LEFT)
+        author_link = ctk.CTkLabel(
+            link_row, text=GITEE_OWNER, text_color=self.ACCENT_COLOR,
+            cursor="hand2", font=ctk.CTkFont(family="Segoe UI", size=12, underline=True))
+        author_link.pack(side=tk.LEFT, padx=(8, 0))
+        author_link.bind("<Button-1>", lambda e: webbrowser.open(GITEE_AUTHOR_URL))
+        self._bind_tooltip(author_link, "打开作者主页")
+
         self.auto_update_var = tk.BooleanVar(value=app_state.config.auto_update_enabled)
-        self._auto_update_cb = ctk.CTkCheckBox(
-            opt_row, text="启动时自动检查更新",
-            variable=self.auto_update_var, command=self._on_auto_update_toggle,
-            font=ctk.CTkFont(family="Segoe UI", size=13),
-            checkbox_width=18, checkbox_height=18,
-        )
-        self._auto_update_cb.pack(side=tk.LEFT)
+        self._auto_update_cb = _check(link_row, "自动检查更新", self.auto_update_var,
+                                      self._on_auto_update_toggle)
+        self._auto_update_cb.pack(side=tk.LEFT, padx=(24, 0))
         self._bind_tooltip(self._auto_update_cb, "启动时自动检查是否有新版本可用")
 
         repo_link = ctk.CTkLabel(
-            opt_row, text="查看项目主页", text_color=self.ACCENT_COLOR,
+            link_row, text="项目主页", text_color=self.ACCENT_COLOR,
             cursor="hand2", font=ctk.CTkFont(family="Segoe UI", size=12, underline=True))
         repo_link.pack(side=tk.RIGHT)
         repo_link.bind("<Button-1>", lambda e: webbrowser.open(GITEE_REPO_URL))
+        self._bind_tooltip(repo_link, "打开项目主页")
 
     def _on_font_changed(self):
         new_family = self._font_family_var.get()
@@ -4816,6 +5173,13 @@ class ServerUI:
             app_state.config.ui_font_size = old_size
             self._font_family_var.set(old_family)
             self._font_size_var.set(str(old_size))
+
+    def _on_poll_interval_changed(self, value):
+        try:
+            app_state.config.chat_poll_interval_sec = int(value)
+        except (TypeError, ValueError):
+            return
+        logger.append(f"网页刷新间隔已设为 {value} 秒，手机端刷新页面后生效", "INFO")
 
     def _restart_app(self):
         try:
@@ -4960,29 +5324,28 @@ class ServerUI:
         screen_h = self.root.winfo_screenheight()
 
         work_x, work_y, work_w, work_h = 0, 0, screen_w, screen_h
-        if sys.platform == "win32":
-            try:
-                import ctypes
-                from ctypes import wintypes
+        try:
+            import ctypes
+            from ctypes import wintypes
 
-                class RECT(ctypes.Structure):
-                    _fields_ = [
-                        ("left", wintypes.LONG),
-                        ("top", wintypes.LONG),
-                        ("right", wintypes.LONG),
-                        ("bottom", wintypes.LONG),
-                    ]
+            class RECT(ctypes.Structure):
+                _fields_ = [
+                    ("left", wintypes.LONG),
+                    ("top", wintypes.LONG),
+                    ("right", wintypes.LONG),
+                    ("bottom", wintypes.LONG),
+                ]
 
-                user32 = ctypes.windll.user32
-                work_rect = RECT()
-                SPI_GETWORKAREA = 0x0030
-                if user32.SystemParametersInfoW(SPI_GETWORKAREA, 0, ctypes.byref(work_rect), 0):
-                    work_x = work_rect.left
-                    work_y = work_rect.top
-                    work_w = work_rect.right - work_rect.left
-                    work_h = work_rect.bottom - work_rect.top
-            except Exception:
-                pass
+            user32 = ctypes.windll.user32
+            work_rect = RECT()
+            SPI_GETWORKAREA = 0x0030
+            if user32.SystemParametersInfoW(SPI_GETWORKAREA, 0, ctypes.byref(work_rect), 0):
+                work_x = work_rect.left
+                work_y = work_rect.top
+                work_w = work_rect.right - work_rect.left
+                work_h = work_rect.bottom - work_rect.top
+        except Exception:
+            pass
 
         center_x = work_x + work_w // 2
         center_y = work_y + work_h // 2
@@ -5066,12 +5429,7 @@ class ServerUI:
             messagebox.showerror("错误", f"工作目录不存在:\n{dir_path}")
             return
         try:
-            if sys.platform == "win32":
-                os.startfile(dir_path)
-            elif sys.platform == "darwin":
-                subprocess.Popen(["open", dir_path])
-            else:
-                subprocess.Popen(["xdg-open", dir_path])
+            os.startfile(dir_path)
             logger.append(f"已打开工作目录: {dir_path}", "INFO")
         except Exception as e:
             logger.append(f"打开工作目录失败: {e}", "ERROR")
@@ -5097,24 +5455,16 @@ class ServerUI:
             self._tray.notify(message, title)
 
     def _refresh_hotspot_input_state(self):
-        """同步凭据输入与开关的可用状态（凭据始终可编辑，仅系统不支持时禁用开关）。"""
+        """同步凭据输入与开关的可用状态（凭据始终可编辑）。"""
         if hasattr(self, "hotspot_ssid_entry"):
             self.hotspot_ssid_entry.configure(state="normal")
         if hasattr(self, "hotspot_pwd_entry"):
             self.hotspot_pwd_entry.configure(state="normal")
         if hasattr(self, "hotspot_pwd_toggle"):
             self.hotspot_pwd_toggle.configure(text_color=self.ACCENT_COLOR)
-        if hasattr(self, "hotspot_switch") and not HotspotManager.SUPPORTED:
-            self.hotspot_switch.configure(state="disabled")
 
     def _on_hotspot_toggle(self):
         enabled = bool(self.hotspot_enabled_var.get())
-        if enabled and not HotspotManager.SUPPORTED:
-            self.hotspot_enabled_var.set(False)
-            app_state.config.hotspot_enabled = False
-            self._set_hotspot_status("当前系统不支持", "#e74c3c")
-            self._hotspot_alert("热点模式", "热点功能仅支持 Windows 10/11 系统，当前系统不可用")
-            return
         app_state.config.hotspot_enabled = enabled
         self._refresh_main_hotspot_display()
         self._tray.update_menu()
@@ -5129,9 +5479,6 @@ class ServerUI:
             self._stop_hotspot_async()
 
     def _tray_toggle_hotspot(self):
-        if not HotspotManager.SUPPORTED:
-            self._tray.notify("当前系统不支持热点功能", APP_NAME)
-            return
         self.hotspot_enabled_var.set(not bool(app_state.config.hotspot_enabled))
         self._on_hotspot_toggle()
 
@@ -5171,8 +5518,6 @@ class ServerUI:
             logger.append("热点配置已修改，重新开启热点后生效", "INFO")
 
     def _validate_hotspot_credentials(self) -> tuple[str, str, str]:
-        if not HotspotManager.SUPPORTED:
-            return "", "", "热点功能仅支持 Windows 10/11 系统，当前系统不可用"
         ssid = self.hotspot_ssid_var.get().strip()
         pwd = self.hotspot_pwd_var.get()
         if not ssid or len(ssid) > 32:
@@ -5263,7 +5608,7 @@ class ServerUI:
         self._refresh_url_display()
 
     def _restore_hotspot_if_enabled(self):
-        if not HotspotManager.SUPPORTED or not app_state.config.hotspot_enabled:
+        if not app_state.config.hotspot_enabled:
             return
         if getattr(self, "_hotspot_busy", False):
             return
@@ -5285,6 +5630,7 @@ class ServerUI:
         if self.server_running:
             return
         
+        preferred = None
         if self.port_enabled_var.get():
             try:
                 port = int(self.port_entry.get())
@@ -5293,18 +5639,25 @@ class ServerUI:
             except ValueError:
                 messagebox.showerror("错误", "端口必须在 1-65535 范围内")
                 return
-            if not is_port_available(port):
-                fallback = find_available_port()
-                logger.append(f"端口 {port} 已被占用，已改用 {fallback}", "WARN")
-                port = fallback
-        else:
-            port = find_available_port()
+            preferred = port
 
-        self._do_start_server(port)
+        actual_port, sock, err = open_listen_socket(preferred)
+        if sock is None:
+            logger.append(f"端口分配失败: {err}", "ERROR")
+            messagebox.showerror("无法启动", f"未找到可用端口:\n{err}")
+            return
 
-    def _do_start_server(self, port, hotspot_ip: str = ""):
+        if preferred is not None and actual_port != preferred:
+            logger.append(
+                f"端口 {preferred} 已被占用，已顺延到 {actual_port}", "WARN"
+            )
+
+        self._do_start_server(actual_port, sock=sock)
+
+    def _do_start_server(self, port, hotspot_ip: str = "", sock=None):
         local_ips = self._build_display_ips(hotspot_ip)
         if not local_ips:
+            close_listen_socket(sock)
             self.start_button.configure(state="normal")
             self.status_text.configure(text="未启动", text_color="#e74c3c")
             logger.append("未检测到可用的局域网地址，请检查网络连接", "ERROR")
@@ -5328,7 +5681,7 @@ class ServerUI:
         app_state.server = None
         app_state.on_shutdown_request = lambda: self.root.after(0, self.stop_server)
         app_state.on_chat_received = lambda text: self.root.after(0, self._on_chat_received, text)
-        self.server_thread = threading.Thread(target=self._run_server, args=(port,), daemon=True)
+        self.server_thread = threading.Thread(target=self._run_server, args=(port, sock), daemon=True)
         self.server_thread.start()
         
         self.start_button.configure(state="disabled")
@@ -5344,7 +5697,7 @@ class ServerUI:
         self._check_net_access_async()
         self._check_captive_async()
 
-    def _run_server(self, port):
+    def _run_server(self, port, sock=None):
         try:
             config = uvicorn.Config(
                 app,
@@ -5357,11 +5710,13 @@ class ServerUI:
             self._server = server
             app_state.server = server
             try:
-                server.run()
+                server.run(sockets=[sock] if sock is not None else None)
             finally:
+                close_listen_socket(sock)
                 if app_state.server is server:
                     app_state.server = None
-        except Exception as e:
+        except BaseException as e:
+            close_listen_socket(sock)
             logger.append(f"服务异常: {e}", "ERROR")
             self.root.after(0, self._on_server_error)
     
@@ -5555,8 +5910,6 @@ class ServerUI:
 
     def _check_net_access_async(self):
         """后台检测网络类别，避免 PowerShell 调用阻塞界面。"""
-        if sys.platform != "win32":
-            return
         if getattr(self, "_net_check_busy", False):
             return
         now = time.monotonic()
@@ -5591,8 +5944,6 @@ class ServerUI:
         """后台检测各展示地址是否处于需认证 / 设备隔离的网络，命中则隐藏该地址。"""
         if not app_state.config.hide_captive_network:
             self._captive_hidden_ips.clear()
-            return
-        if sys.platform != "win32":
             return
         if getattr(self, "_captive_probe_busy", False):
             return
@@ -5813,7 +6164,7 @@ class ServerUI:
 
     def _start_network_watch(self):
         """启动网卡状态监听线程，用于同步系统侧手动开关热点等变化。"""
-        if self._net_watch_started or sys.platform != "win32":
+        if self._net_watch_started:
             return
         self._net_watch_started = True
         self._net_watch_stop = False
@@ -6134,11 +6485,16 @@ class ServerUI:
             remote_version = _parse_version(file_name)
             remote_label = _format_version(remote_version) if remote_version else file_name
             expected_sha256 = (exe_asset.get("sha256") or "").strip().lower()
-            self._download_and_replace(download_url, file_name, remote_label, asset_type, expected_sha256)
+            try:
+                expected_size = int(exe_asset.get("size") or 0)
+            except (TypeError, ValueError):
+                expected_size = 0
+            self._download_and_replace(download_url, file_name, remote_label, asset_type,
+                                       expected_sha256, expected_size)
         except Exception as e:
             messagebox.showerror("更新失败", f"更新过程中出错:\n{e}")
     
-    def _download_and_replace(self, download_url, file_name, remote_label, asset_type="exe", expected_sha256=""):
+    def _download_and_replace(self, download_url, file_name, remote_label, asset_type="exe", expected_sha256="", expected_size=0):
         current_exe = self._get_current_executable_path()
         exe_dir = os.path.dirname(os.path.abspath(current_exe)) if current_exe else None
         can_auto_replace = bool(exe_dir) and self._dir_writable(exe_dir)
@@ -6186,6 +6542,18 @@ class ServerUI:
                         magic = f.read(2)
                     if magic != b"MZ":
                         raise IOError("下载的文件不是有效的 Windows 程序，可能下载链接已失效")
+
+                if expected_size > 0:
+                    actual_size = os.path.getsize(download_path)
+                    if actual_size != expected_size:
+                        try:
+                            os.remove(download_path)
+                        except Exception:
+                            pass
+                        raise IOError(
+                            "文件大小与清单不一致，下载可能不完整或清单已过期\n"
+                            f"期望: {expected_size} 字节\n实际: {actual_size} 字节"
+                        )
 
                 if expected_sha256:
                     self.root.after(0, lambda: status_label.configure(text="正在校验文件..."))
@@ -6329,7 +6697,7 @@ class ServerUI:
         bat_path = None
         try:
             bat_path = self._create_replace_script(current_exe, new_exe)
-            creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if sys.platform == "win32" else 0
+            creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
             subprocess.Popen(
                 f'"{bat_path}"',
                 shell=True,
@@ -6477,12 +6845,67 @@ class ServerUI:
 app = _make_upload_middleware(app)
 
 
+_SINGLE_INSTANCE_MUTEX = "Local\\ChuanZhiTiao_SingleInstance"
+_ERROR_ALREADY_EXISTS = 183
+
+
+def _acquire_single_instance():
+    """Windows 命名互斥体，确保只运行一个实例。返回 (是否首个实例, 互斥体句柄)。"""
+    try:
+        kernel32 = ctypes.windll.kernel32
+        kernel32.SetLastError(0)
+        handle = kernel32.CreateMutexW(None, False, _SINGLE_INSTANCE_MUTEX)
+        if not handle:
+            return True, None
+        return (kernel32.GetLastError() != _ERROR_ALREADY_EXISTS), handle
+    except Exception:
+        return True, None
+
+
+def _activate_existing_window() -> bool:
+    """枚举顶层窗口，把已运行实例的主窗口拉到前台；找不到返回 False。"""
+    try:
+        user32 = ctypes.windll.user32
+        found: list[int] = []
+        wnd_enum_proc = ctypes.WINFUNCTYPE(ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p)
+
+        def _on_window(hwnd, _lparam):
+            length = user32.GetWindowTextLengthW(hwnd)
+            if length > 0:
+                buf = ctypes.create_unicode_buffer(length + 1)
+                user32.GetWindowTextW(hwnd, buf, length + 1)
+                if buf.value.startswith(APP_NAME):
+                    found.append(hwnd)
+                    return False
+            return True
+
+        user32.EnumWindows(wnd_enum_proc(_on_window), 0)
+        if not found:
+            return False
+        hwnd = found[0]
+        user32.ShowWindow(hwnd, 9)
+        user32.SetForegroundWindow(hwnd)
+        return True
+    except Exception:
+        return False
+
+
 def main():
     """主函数"""
     parser = argparse.ArgumentParser(description='传纸条 · 局域网快传')
     parser.add_argument('--dir', type=str, help='文件工作目录')
     parser.add_argument('--port', type=int, help='服务端口')
     args = parser.parse_args()
+
+    is_first, _mutex_handle = _acquire_single_instance()
+    if not is_first:
+        if not _activate_existing_window():
+            messagebox.showinfo(
+                APP_NAME,
+                f"{APP_NAME} 已在运行中。\n"
+                "如果主窗口已最小化到系统托盘，请点击托盘图标打开。"
+            )
+        return
     
     if args.dir:
         app_state.config.save_directory = args.dir

@@ -1,0 +1,82 @@
+# 传纸条 · 项目规则（给 AI 的护栏）
+
+## 项目定位
+
+- 个人自用的局域网文件快传小工具：Windows 桌面端（CustomTkinter）+ 内嵌网页端（手机浏览器）。
+- 使用者只有作者本人，设备都在同一局域网且可信。**不要**主动加鉴权、访问口令、HTTPS、CSP、限流等安全加固——投入产出比不成立。
+- 只跑 Windows。代码里的 `darwin` / `linux` / `ifconfig` / `xdg-open` 分支属于历史残留，不要基于它们做跨平台设计。
+
+## 代码结构约定
+
+- 所有逻辑集中在 `chuanzhitiao.py` 单文件。**不要为了"好维护"把它拆成多模块**：vibecoding 场景下跨文件追踪调用链比单文件更容易漏。
+- `MAIN_HTML` 是网页端全部内容，**必须保持 `r"""` 原始字符串**，禁止改成 `f"""`（JS 里的 `{}` 和 `${}` 会被当占位符，整份页面会炸）。
+- 版本号唯一来源是 `version.txt`，不要在别处硬编码版本号。
+- `config.json` / `chat_history.json` 与程序同级，明文 JSON；改配置项必须走 `ConfigManager`，不要直接改文件。
+- 新增设置项的标准动作：`_default_config()` 加默认值 → 加 property（getter+setter，setter 里 `save()`）→ 设置页加控件。
+- 单实例由 `_acquire_single_instance()`（Windows 命名互斥体）保证；第二次启动会调 `_activate_existing_window()` 把已有窗口拉回前台后退出。不要删除这段，否则两个实例会抢同一个端口和同一个工作目录。
+
+## 上传 / 下载必须遵守
+
+- **有两条上传路径，改一处必须同步另一处**：
+  - `_make_upload_middleware`：`application/octet-stream`，网页前端实际走这条（流式直写磁盘）。
+  - `upload_file`：`multipart/form-data`，FastAPI 会先把整个请求体缓冲完才调用该函数。
+- 所有文件读写前必须过 `_sanitize_filename` / `_resolve_safe_path`，禁止直接拼路径。
+- 文件名冲突用 `_unique_filepath`；工作目录只允许平铺文件，不支持子目录。
+- **上传必须原子落盘**：先 `_make_part_path()` 写临时文件（隐藏名 `.czt-upload-*.part`，不会出现在文件列表），成功后 `_commit_part_file()` 在锁内取名并 `os.replace` 改名；任何异常路径都要 `_discard_part_file()` 清理。新增上传入口必须复用这套 helper，不要直接 `aiofiles.open(最终路径)`。
+
+## UI 原则（作者明确要求，优先级高于「美观」）
+
+**信息密度优先。** 在有限空间里放更多内容、展示更多信息。留白是成本，不是品味。AI 的默认审美（大 padding、独立卡片、说明性副标题、居中留白）在本项目里是错的，冲突时一律以本节为准。
+
+**能不显示就不显示**——新增任何控件前依次尝试：
+
+1. 合并进已有的一行（先想「加一列」，不要「新起一行」）
+2. 降级到非 UI 位置：低频操作 → 托盘菜单 `TrayIcon._make_menu` 或右键菜单；一次性结果 → 状态栏或日志区；参数配置 → 设置页，不要出现在主页
+3. 干脆不显示：日志里已有、或能从其他字段推导的，不要重复展示（端口号已在状态栏，设置页就不必再显示一次）
+4. 用 tooltip / placeholder 替代说明文字
+
+四条都不成立，才允许新增可见控件。
+
+**间距沿用现有值，禁止发明新数值**：
+
+- 页面外边距 `padx=16`；卡片内左右 `padx=14`
+- 卡片之间 `pady=(0, 8)`；卡片内行间 `pady=(0, 2)` ~ `(0, 6)`
+- 同行元素横向 `padx=(0, 4)` ~ `(0, 8)`
+- `padx/pady >= 12` 的「呼吸空间」视为违规（页面外边距、分隔线两侧除外）
+- 禁止用空 `CTkFrame` 占位造间距
+
+**字号与尺寸沿用现有值**：页面标题 18-20 / 卡片标题 13 bold / 正文 12-13 / 元信息 10-11；按钮高度主操作 34、次操作 26；圆角统一 `corner_radius=4`。窗口基准 `760x680`（最小 `680x560`），新增内容不得在这个尺寸下撑出滚动条或被裁切。
+
+**验收**：760x680 下主页首屏无横向滚动条、无裁切；每新增一个控件都要能回答「不显示它会丢失什么信息」，答不出来就删掉。本节无法脚本验证，只能靠自查 + 作者肉眼验收。
+
+## GUI 约定
+
+- 后台线程禁止直接操作 Tk 控件，一律 `self.root.after(0, ...)`。
+- 托盘菜单由 `TrayIcon._make_menu` 统一生成，改完调用 `update_menu()`。
+- 日志统一走 `logger.append(msg, level)`，不要 `print`。
+
+## 依赖
+
+- 新增第三方依赖前先询问作者。确认后同步更新 `requirements.txt`，并在 `release.py` 的 PyInstaller 参数里补 `--hidden-import` / `--add-data`。
+- 运行环境是仓库内的 `.venv`，系统 Python 可能没装依赖，命令行请用 `.\.venv\Scripts\python.exe`。
+- 前端静态资源放在 `static/`，由 `_resolve_static_dir()` 定位后挂到 `/static`（兼容 `_MEIPASS`）。**首页禁止从外部 CDN 加载任何东西**：开热点无外网时页面和 PDF 缩略图必须照常可用。pdf.js 已本地化在 `static/pdf/`，不要改回 `cdnjs`。
+- 新增 `static/` 下的文件后，`release.py` 的 `--add-data {STATIC_DIR};static` 会自动带上整个目录，无需逐文件添加。
+
+## 每次改完必须验证
+
+```powershell
+.\.venv\Scripts\python.exe -m py_compile chuanzhitiao.py release.py tools\capture_previews.py
+.\.venv\Scripts\python.exe tools\smoke_test.py
+```
+
+- `smoke_test.py` 会真实起 uvicorn 并跑：首页与「不依赖外网」、网页轮询间隔注入、本地 pdf.js 资源、状态、两条上传路径、同名改名、下载、预览、缩略图、视图、纸条、删除、路径穿越、超限拒绝、打包下载、原子落盘、中断上传清理、并发同名上传、端口顺延、外部 socket 交给 uvicorn、关闭服务。
+- 它全程使用临时目录，不会改动仓库里的 `config.json` / `chat_history.json`。
+- 目前没有 `[KNOWN]` 项；若以后发现新的已知问题，用 `known_issue=True` 标记，修好后必须改成硬断言。
+- **改动了 GUI 时必须额外自查 UI 原则**：新增控件是否可合并/降级/省略、间距是否沿用基准值、`760x680` 下是否被撑出滚动条。这类问题脚本查不出来，只能人工看。
+
+## 发布
+
+- 版本号由 `release.py` 自动判定，不要手改 `version.txt`。
+- 发布前先 `python release.py --dry-run` 看版本号，确认后再执行 `python release.py`。
+- `update.json` 与 `version.txt` 由脚本自动维护并推送。
+- README 预览图由脚本自动维护：发布前 `tools/capture_previews.py` 会启动主窗口、切页截图并覆盖 `pic/picN.PNG`（用临时配置目录，不碰仓库里的 `config.json`），随后 `release.py` 按 `pic/` 目录同步 `<!-- preview:start -->` 与 `<!-- preview:end -->` 之间的行。**不要再手动截图或手删旧图**；改了 GUI 只需跑一次发布流程。
