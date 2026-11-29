@@ -2712,8 +2712,12 @@ _CHAT_GROUP_GAP = 180
 _CHAT_TIME_SEP_GAP = 300
 _CHAT_TEXT_MAX_LINES = 12
 _CHAT_TEXT_MAX_CHARS = 600
-_CHAT_INPUT_MIN_H = 64
-_CHAT_INPUT_MAX_H = 140
+_CHAT_SEND_FILE_LABEL = "＋"
+_CHAT_SEND_TEXT_LABEL = "发送 (Enter)"
+_CHAT_SEND_FILE_W = 48
+_CHAT_SEND_TEXT_W = 110
+_CHAT_INPUT_MIN_H = 44
+_CHAT_INPUT_MAX_H = 132
 _CHAT_INPUT_PLACEHOLDER = "输入文字 / 网址 / 代码，Enter 发送，Shift+Enter 换行"
 
 
@@ -3223,29 +3227,7 @@ class ServerUI:
             self.side_cache_label.bind("<Button-1>", lambda e: self.open_directory())
             self._bind_tooltip(self.side_cache_label, "缓存目录位于系统盘，建议把程序放到非系统盘后再运行")
 
-        self.qr_container = ctk.CTkFrame(panel, fg_color="transparent")
-        self.qr_container.pack(fill=tk.X)
-        self._show_qr_placeholder()
-
-        addr_row = ctk.CTkFrame(panel, fg_color="transparent")
-        addr_row.pack(fill=tk.X, pady=(2, 6))
-        self.addr_label = ctk.CTkLabel(
-            addr_row, text="", anchor="w", cursor="hand2", wraplength=104,
-            font=ctk.CTkFont(family="Segoe UI", size=10, weight="bold"),
-            text_color=self.TEXT_PRIMARY)
-        self.addr_label.pack(side=tk.LEFT, fill=tk.X, expand=True)
-        self.addr_label.bind("<Button-1>", lambda e: self.copy_url())
-        self._bind_tooltip(self.addr_label, "点击复制访问地址到剪贴板")
-        self.url_switch_btn = ctk.CTkButton(
-            addr_row, text="", width=34, height=20, corner_radius=4,
-            font=ctk.CTkFont(family="Segoe UI", size=10),
-            fg_color="transparent", hover_color=self.BG_NAV_HOVER,
-            text_color=self.ACCENT_COLOR, command=self._cycle_url)
-        self._bind_tooltip(self.url_switch_btn, "点击切换到下一个访问地址")
-        self.url_switch_btn.pack_forget()
-
         self.hotspot_qr_container = ctk.CTkFrame(panel, fg_color="transparent")
-        self.hotspot_qr_container.pack(fill=tk.X)
 
         hs_row = ctk.CTkFrame(panel, fg_color="transparent")
         hs_row.pack(fill=tk.X, pady=(2, 0))
@@ -3265,6 +3247,7 @@ class ServerUI:
             text_color=self.TEXT_SECONDARY)
         self.hotspot_status_label.pack(side=tk.RIGHT)
 
+        self.hotspot_qr_container.pack(fill=tk.X, pady=(6, 0))
         self._refresh_hotspot_qr()
 
     def _set_server_status(self, text: str, color):
@@ -3283,11 +3266,14 @@ class ServerUI:
         self._chat_scroll = ctk.CTkScrollableFrame(wrap, fg_color="transparent", corner_radius=0)
         self._chat_scroll.pack(fill=tk.BOTH, expand=True, padx=8, pady=8)
 
-        input_bar = ctk.CTkFrame(page, fg_color="transparent")
-        input_bar.pack(fill=tk.X, pady=(8, 0))
+        input_card = ctk.CTkFrame(page, fg_color=self.BG_CARD, corner_radius=6,
+                                  border_width=1, border_color=("#e5e5e5", "#404040"))
+        input_card.pack(fill=tk.X, pady=(8, 0))
+        input_bar = ctk.CTkFrame(input_card, fg_color="transparent")
+        input_bar.pack(fill=tk.X, padx=8, pady=(8, 6))
         self._chat_input = ctk.CTkTextbox(
-            input_bar, height=_CHAT_INPUT_MIN_H, corner_radius=6, wrap="word",
-            fg_color=self.BG_CARD, border_width=1, border_color=("#e5e5e5", "#404040"),
+            input_bar, height=_CHAT_INPUT_MIN_H, corner_radius=4, wrap="word",
+            fg_color=("#f7f7f7", "#343434"), border_width=0,
             text_color=self.TEXT_PRIMARY,
             font=ctk.CTkFont(family="Segoe UI", size=13))
         self._chat_input.pack(side=tk.LEFT, fill=tk.X, expand=True)
@@ -3297,27 +3283,58 @@ class ServerUI:
         self._chat_input.bind("<Control-V>", self._on_chat_paste)
         self._chat_input.bind("<KeyRelease>", self._on_chat_input_key)
         self._chat_placeholder = ctk.CTkLabel(
-            self._chat_input, text=_CHAT_INPUT_PLACEHOLDER, anchor="w",
+            self._chat_input, text=_CHAT_INPUT_PLACEHOLDER, anchor="w", height=20,
             text_color=("#9a9a9a", "#7a7a7a"),
             font=ctk.CTkFont(family="Segoe UI", size=12))
-        self._chat_placeholder.place(x=12, y=9)
+        self._chat_placeholder.place(x=10, y=5)
         self._chat_placeholder.bind("<Button-1>", self._focus_chat_input)
         self._chat_menu = tk.Menu(self.root, tearoff=0)
-        btn_col = ctk.CTkFrame(input_bar, fg_color="transparent")
-        btn_col.pack(side=tk.LEFT, padx=(8, 0))
-        ctk.CTkButton(
-            btn_col, text="发送 (Enter)", width=130, height=32, corner_radius=4,
-            command=self._send_chat).pack()
-        file_btn = ctk.CTkButton(
-            btn_col, text="发送文件", width=130, height=26, corner_radius=4,
-            fg_color=("#f0f0f0", "#333333"), hover_color=("#e0e0e0", "#444444"),
-            text_color=self.TEXT_PRIMARY, command=self._send_chat_files)
-        file_btn.pack(pady=(4, 0))
-        self._bind_tooltip(file_btn, "也可以把文件直接拖进窗口，或按 Ctrl+V 粘贴截图")
+        self._chat_send_btn = ctk.CTkButton(
+            input_bar, text=_CHAT_SEND_FILE_LABEL, width=_CHAT_SEND_FILE_W,
+            height=32, corner_radius=4, font=ctk.CTkFont(family="Segoe UI", size=15),
+            command=self._send_chat)
+        self._chat_send_btn.pack(side=tk.RIGHT, padx=(8, 0), pady=(0, 6), anchor="s")
+        self._chat_send_mode = "file"
+        self._bind_tooltip(
+            self._chat_send_btn,
+            "输入框为空时点这里选文件；有文字就变成发送按钮。文件也可直接拖进窗口或按 Ctrl+V 粘贴")
         self._chat_hint = ctk.CTkLabel(
-            page, text="", anchor="w", text_color=self.TEXT_SECONDARY,
+            input_card, text="", anchor="w", height=16, text_color=self.TEXT_SECONDARY,
             font=ctk.CTkFont(family="Segoe UI", size=11))
-        self._chat_hint.pack(fill=tk.X, pady=(4, 0))
+
+        access_card = ctk.CTkFrame(page, fg_color=self.BG_CARD, corner_radius=6,
+                                   border_width=1, border_color=("#e5e5e5", "#404040"))
+        access_card.pack(fill=tk.X, pady=(8, 0))
+        access_row = ctk.CTkFrame(access_card, fg_color="transparent")
+        access_row.pack(fill=tk.X, padx=8, pady=8)
+        self.qr_container = ctk.CTkFrame(access_row, fg_color="transparent")
+        self.qr_container.pack(side=tk.LEFT)
+        access_info = ctk.CTkFrame(access_row, fg_color="transparent")
+        access_info.pack(side=tk.LEFT, fill=tk.BOTH, expand=True, padx=(12, 0))
+        access_body = ctk.CTkFrame(access_info, fg_color="transparent")
+        access_body.pack(fill=tk.X, expand=True)
+        addr_row = ctk.CTkFrame(access_body, fg_color="transparent")
+        addr_row.pack(fill=tk.X)
+        self.addr_label = ctk.CTkLabel(
+            addr_row, text="", anchor="w", cursor="hand2",
+            font=ctk.CTkFont(family="Segoe UI", size=13, weight="bold"),
+            text_color=self.TEXT_PRIMARY)
+        self.addr_label.pack(side=tk.LEFT)
+        self.addr_label.bind("<Button-1>", lambda e: self.copy_url())
+        self._bind_tooltip(self.addr_label, "点击复制访问地址到剪贴板")
+        self.url_switch_btn = ctk.CTkButton(
+            addr_row, text="", width=40, height=22, corner_radius=4,
+            font=ctk.CTkFont(family="Segoe UI", size=11),
+            fg_color="transparent", hover_color=self.BG_NAV_HOVER,
+            text_color=self.ACCENT_COLOR, command=self._cycle_url)
+        self._bind_tooltip(self.url_switch_btn, "点击切换到下一个访问地址")
+        self.url_switch_btn.pack(side=tk.RIGHT)
+        self.url_switch_btn.pack_forget()
+        ctk.CTkLabel(
+            access_body, text="手机扫码，或点击地址复制到浏览器打开", anchor="w", height=18,
+            font=ctk.CTkFont(family="Segoe UI", size=11),
+            text_color=self.TEXT_SECONDARY).pack(fill=tk.X)
+        self._show_qr_placeholder()
 
         self._refresh_chat_ui()
 
@@ -3859,7 +3876,7 @@ class ServerUI:
             self._chat_set_hint("请选择工作目录以外的位置")
             return
         self._last_save_dir = target
-        self._chat_hint.configure(text=f"正在另存 {len(names)} 个文件…")
+        self._chat_hint_show(f"正在另存 {len(names)} 个文件…")
         threading.Thread(target=self._save_batch_files_thread,
                          args=(names, target), daemon=True).start()
 
@@ -3879,8 +3896,8 @@ class ServerUI:
             except Exception as e:
                 failed.append(name)
                 logger.append(f"另存失败 ({name}): {e}", "ERROR")
-            self.root.after(0, lambda i=i: self._chat_hint.configure(
-                text=f"正在另存 {i}/{total}…"))
+            self.root.after(0, lambda i=i: self._chat_hint_show(
+                f"正在另存 {i}/{total}…"))
         self.root.after(0, self._on_batch_saved, done, total, failed, target)
 
     def _on_batch_saved(self, done, total, failed, target):
@@ -3942,16 +3959,6 @@ class ServerUI:
             toggle.pack(anchor="w", padx=10, pady=(0, 8))
             toggle.bind("<Button-1>", lambda e, mid=m["id"]: self._toggle_chat_text(mid))
 
-        copy_btn = ctk.CTkButton(
-            row, text="复制", width=46, height=22, corner_radius=4,
-            fg_color=("#ffffff", "#3a3a3a"), hover_color=("#e5e5e5", "#4a4a4a"),
-            border_width=1, border_color=("#dcdcdc", "#4a4a4a"),
-            text_color=self.TEXT_SECONDARY,
-            font=ctk.CTkFont(family="Segoe UI", size=10),
-            command=lambda t=text: self._copy_chat_text(t))
-        copy_btn.pack_forget()
-        side = tk.RIGHT if out else tk.LEFT
-        self._bind_chat_copy_hover(row, bubble, [meta, txt], copy_btn, side)
         for w in (bubble, txt):
             w.bind("<Double-Button-1>", lambda e, t=text: self._copy_chat_text(t))
         self._bind_chat_menu(
@@ -3959,54 +3966,6 @@ class ServerUI:
             [("复制文字", lambda t=text: self._copy_chat_text(t))])
         row.pack(**opts)
         return row, opts
-
-    def _bind_chat_copy_hover(self, row, bubble, widgets, btn, side):
-        state = {"after": None}
-
-        def _pointer_in_row():
-            try:
-                w = self.root.winfo_containing(
-                    self.root.winfo_pointerx(), self.root.winfo_pointery())
-                if w is None:
-                    return False
-                path = str(w)
-                row_path = str(row)
-            except Exception:
-                return False
-            return path == row_path or path.startswith(row_path + ".")
-
-        def _hide():
-            state["after"] = None
-            try:
-                if btn.winfo_exists() and btn.winfo_ismapped() and not _pointer_in_row():
-                    btn.pack_forget()
-            except Exception:
-                pass
-
-        def _schedule_hide(_e=None):
-            if state["after"] is not None:
-                try:
-                    self.root.after_cancel(state["after"])
-                except Exception:
-                    pass
-            state["after"] = self.root.after(90, _hide)
-
-        def _show(_e=None):
-            if state["after"] is not None:
-                try:
-                    self.root.after_cancel(state["after"])
-                except Exception:
-                    pass
-                state["after"] = None
-            try:
-                if btn.winfo_exists() and not btn.winfo_ismapped():
-                    btn.pack(side=side, padx=(2, 0) if side == tk.LEFT else (0, 2))
-            except Exception:
-                pass
-
-        for w in [row, bubble] + [x for x in widgets if x is not None]:
-            w.bind("<Enter>", _show)
-            w.bind("<Leave>", _schedule_hide)
 
     def _copy_chat_text(self, text: str):
         if not text:
@@ -4018,14 +3977,12 @@ class ServerUI:
         except Exception as e:
             logger.append(f"复制纸条内容失败: {e}", "ERROR")
             self._chat_set_hint("复制失败，请稍后重试")
-            return
-        preview = text if len(text) <= 20 else text[:20] + "…"
-        self._chat_set_hint(f"已复制到剪贴板：{preview}")
-        logger.append(f"纸条内容已复制到剪贴板: {preview}", "INFO")
 
     def _on_chat_return(self, event=None):
         if event is not None and (event.state & 0x0001):
             return None
+        if not self._chat_input.get("1.0", "end").strip():
+            return "break"
         self._send_chat()
         return "break"
 
@@ -4057,6 +4014,26 @@ class ServerUI:
             self._chat_placeholder.place(x=12, y=9)
         elif not empty and shown:
             self._chat_placeholder.place_forget()
+        self._sync_chat_send_btn(empty)
+
+    def _sync_chat_send_btn(self, empty: bool):
+        """输入框为空时按钮是「＋」，点一下选文件；有文字时切成发送按钮。"""
+        btn = getattr(self, "_chat_send_btn", None)
+        if btn is None:
+            return
+        mode = "file" if empty else "text"
+        if mode == getattr(self, "_chat_send_mode", None):
+            return
+        self._chat_send_mode = mode
+        try:
+            if empty:
+                btn.configure(text=_CHAT_SEND_FILE_LABEL, width=_CHAT_SEND_FILE_W,
+                              font=ctk.CTkFont(family="Segoe UI", size=15))
+            else:
+                btn.configure(text=_CHAT_SEND_TEXT_LABEL, width=_CHAT_SEND_TEXT_W,
+                              font=ctk.CTkFont(family="Segoe UI", size=12))
+        except Exception:
+            pass
 
     def _resize_chat_input(self):
         try:
@@ -4117,6 +4094,7 @@ class ServerUI:
     def _send_chat(self):
         text = self._chat_input.get("1.0", "end").strip()
         if not text:
+            self._send_chat_files()
             return
         app_state.send_outgoing_chat(text)
         self._chat_input.delete("1.0", "end")
@@ -4130,7 +4108,8 @@ class ServerUI:
         paths = filedialog.askopenfilenames(title="选择要发送的文件")
         if not paths:
             return
-        threading.Thread(target=self._send_chat_files_thread, args=(list(paths),), daemon=True).start()
+        self._start_chat_file_send(list(paths))
+        self._chat_set_hint(f"正在发送 {len(paths)} 个文件…")
 
     def _start_chat_file_send(self, paths, cleanup=None):
         threading.Thread(
@@ -4276,11 +4255,16 @@ class ServerUI:
             logger.append(f"另存为失败: {e}", "ERROR")
             messagebox.showerror("另存为失败", str(e))
 
-    def _chat_set_hint(self, text: str):
+    def _chat_hint_show(self, text: str):
         try:
             self._chat_hint.configure(text=text)
+            if not self._chat_hint.winfo_ismapped():
+                self._chat_hint.pack(fill=tk.X, padx=12, pady=(0, 6))
         except Exception:
-            return
+            pass
+
+    def _chat_set_hint(self, text: str):
+        self._chat_hint_show(text)
         if self._chat_hint_job is not None:
             try:
                 self.root.after_cancel(self._chat_hint_job)
@@ -4292,6 +4276,7 @@ class ServerUI:
         self._chat_hint_job = None
         try:
             self._chat_hint.configure(text="")
+            self._chat_hint.pack_forget()
         except Exception:
             pass
 
@@ -4890,15 +4875,10 @@ class ServerUI:
         for w in self.hotspot_qr_container.winfo_children():
             w.destroy()
         if not getattr(self, "_hotspot_on", False):
-            box = ctk.CTkFrame(self.hotspot_qr_container, width=164, height=130,
-                               corner_radius=6, fg_color=("#f0f0f0", "#3a3a3a"))
-            box.pack()
-            box.pack_propagate(False)
             ctk.CTkLabel(
-                box, text="开启热点后\n扫码连接",
+                self.hotspot_qr_container, text="开启热点后可扫码连接",
                 text_color=self.TEXT_SECONDARY,
-                font=ctk.CTkFont(family="Segoe UI", size=11),
-                justify="center").place(relx=0.5, rely=0.5, anchor="center")
+                font=ctk.CTkFont(family="Segoe UI", size=10)).pack()
             return
         try:
             qr_img = get_qr_image(self._hotspot_wifi_payload()).resize((104, 104))
@@ -5275,23 +5255,23 @@ class ServerUI:
 
     def _show_qr_placeholder(self):
         self._reset_qr_container()
-        box = ctk.CTkFrame(self.qr_container, width=164, height=130, corner_radius=6, fg_color=("#f0f0f0", "#3a3a3a"))
+        box = ctk.CTkFrame(self.qr_container, width=84, height=84, corner_radius=4, fg_color=("#f0f0f0", "#3a3a3a"))
         box.pack()
         box.pack_propagate(False)
-        ctk.CTkLabel(box, text="暂无可用地址\n请检查网络连接", text_color=self.TEXT_SECONDARY, font=ctk.CTkFont(family="Segoe UI", size=11), justify="center").place(relx=0.5, rely=0.5, anchor="center")
+        ctk.CTkLabel(box, text="暂无\n可用地址", text_color=self.TEXT_SECONDARY, font=ctk.CTkFont(family="Segoe UI", size=10), justify="center").place(relx=0.5, rely=0.5, anchor="center")
 
     def _show_qr_captive_placeholder(self):
         """服务运行中，但所有展示地址都因认证网络 / 设备隔离被隐藏时的说明占位符。"""
         self._reset_qr_container()
-        box = ctk.CTkFrame(self.qr_container, width=164, height=130, corner_radius=6,
+        box = ctk.CTkFrame(self.qr_container, width=84, height=84, corner_radius=4,
                            fg_color=("#fff8e1", "#33291a"))
         box.pack()
         box.pack_propagate(False)
         ctk.CTkLabel(
             box,
-            text="当前网络需认证\n设备间无法互通\n请开启热点或切换网络",
+            text="网络需认证\n设备间不通\n请开热点",
             text_color=("#8a6d00", "#f0c36d"),
-            font=ctk.CTkFont(family="Segoe UI", size=10),
+            font=ctk.CTkFont(family="Segoe UI", size=9),
             justify="center").place(relx=0.5, rely=0.5, anchor="center")
 
     def _render_url_qr(self):
@@ -5308,15 +5288,15 @@ class ServerUI:
         addr = url.split("//")[-1]
         hotspot_ip = getattr(self, "_display_hotspot_ip", "")
         suffix = "（热点）" if hotspot_ip and addr.split(":")[0] == hotspot_ip else ""
-        box = ctk.CTkFrame(self.qr_container, width=164, height=130, corner_radius=6, fg_color=("#f0f0f0", "#3a3a3a"))
+        box = ctk.CTkFrame(self.qr_container, width=84, height=84, corner_radius=4, fg_color=("#ffffff", "#3a3a3a"))
         box.pack()
         box.pack_propagate(False)
         try:
-            qr_img = get_qr_image(url).resize((112, 112))
-            qr_ctk = ctk.CTkImage(light_image=qr_img, dark_image=qr_img, size=(112, 112))
+            qr_img = get_qr_image(url).resize((76, 76))
+            qr_ctk = ctk.CTkImage(light_image=qr_img, dark_image=qr_img, size=(76, 76))
             lbl = ctk.CTkLabel(box, image=qr_ctk, text="")
             lbl.image = qr_ctk
-            lbl.pack(pady=(9, 0))
+            lbl.pack(pady=(4, 0))
             self._bind_tooltip(lbl, "手机扫码即可打开网页端")
         except Exception as e:
             logger.append(f"生成二维码失败: {e}", "ERROR")
