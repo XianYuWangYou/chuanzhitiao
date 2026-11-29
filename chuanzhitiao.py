@@ -2598,7 +2598,7 @@ class TrayIcon:
 
         self._qr_prev_btn = ctk.CTkButton(
             win, text="‹", width=btn_size, height=btn_size,
-            font=ctk.CTkFont(family="Segoe UI", size=20, weight="bold"),
+            font=ctk.CTkFont(family="Segoe UI", size=20),
             fg_color="transparent", hover_color=("#e0e0e0", "#3a3a3a"),
             text_color=self.ui.TEXT_PRIMARY, corner_radius=btn_size // 2,
             command=lambda: self._qr_go(-1),
@@ -2615,7 +2615,7 @@ class TrayIcon:
 
         self._qr_next_btn = ctk.CTkButton(
             win, text="›", width=btn_size, height=btn_size,
-            font=ctk.CTkFont(family="Segoe UI", size=20, weight="bold"),
+            font=ctk.CTkFont(family="Segoe UI", size=20),
             fg_color="transparent", hover_color=("#e0e0e0", "#3a3a3a"),
             text_color=self.ui.TEXT_PRIMARY, corner_radius=btn_size // 2,
             command=lambda: self._qr_go(1),
@@ -2624,7 +2624,7 @@ class TrayIcon:
 
         self._qr_url_label = ctk.CTkLabel(
             win, text="", anchor="center", justify="center",
-            font=ctk.CTkFont(family="Segoe UI", size=12, weight="bold"),
+            font=ctk.CTkFont(family="Segoe UI", size=12),
             text_color=self.ui.ACCENT_COLOR, cursor="hand2", wraplength=url_w,
         )
         self._qr_url_label.grid(row=1, column=0, columnspan=3, sticky="ew",
@@ -2713,12 +2713,16 @@ _CHAT_TIME_SEP_GAP = 300
 _CHAT_TEXT_MAX_LINES = 12
 _CHAT_TEXT_MAX_CHARS = 600
 _CHAT_SEND_FILE_LABEL = "＋"
-_CHAT_SEND_TEXT_LABEL = "发送 (Enter)"
-_CHAT_SEND_FILE_W = 48
-_CHAT_SEND_TEXT_W = 110
-_CHAT_INPUT_MIN_H = 44
+_CHAT_SEND_TEXT_LABEL = "发送"
+_CHAT_SEND_W = 64
+_CHAT_INPUT_MIN_H = 32
 _CHAT_INPUT_MAX_H = 132
 _CHAT_INPUT_PLACEHOLDER = "输入文字 / 网址 / 代码，Enter 发送，Shift+Enter 换行"
+_HOTSPOT_QR_SIZE = 116
+_ACCESS_QR_SIZE = 96
+_ACCESS_TILE_H = 132
+_ACCESS_GAP = 8
+_ACCESS_PAGING_W = 56
 
 
 def _chat_ts(m: dict):
@@ -2918,7 +2922,7 @@ class ServerUI:
         self.url = ""
         self.urls: list[str] = []
         self.current_port = 0
-        self._url_index = 0
+        self._access_page = 0
         self.update_available = False
         self.latest_release_data = None
         self.current_version = _get_current_version()
@@ -3023,7 +3027,7 @@ class ServerUI:
         ctk.CTkLabel(
             brand,
             text=APP_NAME,
-            font=ctk.CTkFont(family="Segoe UI", size=15, weight="bold"),
+            font=ctk.CTkFont(family="Segoe UI", size=15),
             text_color=self.TEXT_PRIMARY,
         ).pack(anchor="w", padx=18)
         ctk.CTkLabel(
@@ -3040,19 +3044,6 @@ class ServerUI:
 
         self.content_frame = ctk.CTkFrame(body, fg_color="transparent")
         self.content_frame.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
-
-        self.header = ctk.CTkFrame(self.content_frame, fg_color="transparent", height=44)
-        self.header.pack(fill=tk.X, padx=16, pady=(10, 0))
-        self.header.pack_propagate(False)
-
-        self.page_title = ctk.CTkLabel(
-            self.header,
-            text="",
-            font=ctk.CTkFont(family="Segoe UI", size=18, weight="bold"),
-            text_color=self.TEXT_PRIMARY,
-            anchor="w",
-        )
-        self.page_title.pack(side=tk.LEFT, anchor="s")
 
         self.page_container = ctk.CTkFrame(self.content_frame, fg_color="transparent")
         self.page_container.pack(fill=tk.BOTH, expand=True, padx=16, pady=(8, 8))
@@ -3094,8 +3085,6 @@ class ServerUI:
                 btn.configure(fg_color="transparent", text_color=self.TEXT_PRIMARY)
         if key in self._pages:
             self._pages[key].pack(fill=tk.BOTH, expand=True)
-        titles = {"chat": "纸条", "settings": "设置", "log": "日志"}
-        self.page_title.configure(text=titles.get(key, ""))
         self._current_page = key
         if key == "chat" and self._unread_chat:
             self._unread_chat = 0
@@ -3108,7 +3097,7 @@ class ServerUI:
             ctk.CTkLabel(
                 card,
                 text=title,
-                font=ctk.CTkFont(family="Segoe UI", size=13, weight="bold"),
+                font=ctk.CTkFont(family="Segoe UI", size=13),
                 text_color=self.TEXT_PRIMARY,
             ).pack(anchor="w", padx=14, pady=(9, 3))
         return card
@@ -3190,7 +3179,7 @@ class ServerUI:
         return f"{head}...{tail}"
     
     def _build_conn_panel(self):
-        """侧栏底部的连接区：服务状态、访问二维码、热点二维码与开关。"""
+        """侧栏底部的连接区：网络提示 + 热点卡片（二维码 / 名称密码 / 开关状态）。"""
         panel = ctk.CTkFrame(self.sidebar, fg_color="transparent")
         panel.pack(side=tk.BOTTOM, fill=tk.X, padx=8, pady=(4, 8))
 
@@ -3205,32 +3194,49 @@ class ServerUI:
         self._net_warn_label.pack(side=tk.LEFT, fill=tk.X, expand=True)
         self._net_fix_btn = ctk.CTkButton(
             warn_row, text="修复", width=40, height=20, corner_radius=4,
-            font=ctk.CTkFont(family="Segoe UI", size=10, weight="bold"),
+            font=ctk.CTkFont(family="Segoe UI", size=10),
             fg_color="#e0a800", hover_color="#c99a00", text_color="#1a1a1a",
             command=self._fix_net_access)
         self._net_fix_btn.pack(side=tk.RIGHT, padx=(4, 0))
         self._net_warn_card.pack(fill=tk.X, pady=(0, 6))
         self._net_warn_card.pack_forget()
 
-        self._conn_status_row = ctk.CTkFrame(panel, fg_color="transparent")
-        self._conn_status_row.pack(fill=tk.X, pady=(0, 4))
-        self.side_status_label = ctk.CTkLabel(
-            self._conn_status_row, text="启动中", anchor="w",
-            font=ctk.CTkFont(family="Segoe UI", size=11, weight="bold"),
-            text_color=self.TEXT_SECONDARY)
-        self.side_status_label.pack(side=tk.LEFT)
         if app_state.cache_drive_warning:
             self.side_cache_label = ctk.CTkLabel(
-                self._conn_status_row, text="系统盘缓存", anchor="e", cursor="hand2",
+                panel, text="缓存目录在系统盘", anchor="w", cursor="hand2",
                 font=ctk.CTkFont(family="Segoe UI", size=10), text_color="#e0a800")
-            self.side_cache_label.pack(side=tk.RIGHT)
+            self.side_cache_label.pack(fill=tk.X, pady=(0, 4))
             self.side_cache_label.bind("<Button-1>", lambda e: self.open_directory())
             self._bind_tooltip(self.side_cache_label, "缓存目录位于系统盘，建议把程序放到非系统盘后再运行")
 
-        self.hotspot_qr_container = ctk.CTkFrame(panel, fg_color="transparent")
+        self._hotspot_card = ctk.CTkFrame(
+            panel, fg_color=self.BG_CARD, corner_radius=6,
+            border_width=1, border_color=("#e5e5e5", "#404040"))
+        self._hotspot_card.pack(fill=tk.X)
 
-        hs_row = ctk.CTkFrame(panel, fg_color="transparent")
-        hs_row.pack(fill=tk.X, pady=(2, 0))
+        self.hotspot_qr_container = ctk.CTkFrame(self._hotspot_card, fg_color="transparent")
+        self.hotspot_qr_container.pack(fill=tk.X, pady=(8, 0))
+
+        self.hotspot_hint_label = ctk.CTkLabel(
+            self._hotspot_card, text="", anchor="center", height=14,
+            font=ctk.CTkFont(family="Segoe UI", size=10),
+            text_color=self.TEXT_SECONDARY)
+        self.hotspot_hint_label.pack(fill=tk.X, pady=(4, 0))
+
+        self.hotspot_cred_label = ctk.CTkLabel(
+            self._hotspot_card, text="未启动热点\n开启后显示名称与密码", anchor="center",
+            justify="center", wraplength=148,
+            font=ctk.CTkFont(family="Segoe UI", size=11),
+            text_color=self.TEXT_SECONDARY)
+        self.hotspot_cred_label.pack(fill=tk.X, padx=4, pady=(2, 6))
+
+        self._hotspot_sep = ctk.CTkFrame(
+            self._hotspot_card, height=1, fg_color=("#e5e5e5", "#404040"))
+        self._hotspot_sep.pack(fill=tk.X, padx=8)
+
+        hs_row = self._hotspot_switch_row = ctk.CTkFrame(
+            self._hotspot_card, fg_color="transparent")
+        hs_row.pack(fill=tk.X, padx=8, pady=(6, 8))
         self.hotspot_enabled_var = tk.BooleanVar(value=app_state.config.hotspot_enabled)
         self.hotspot_switch = ctk.CTkSwitch(
             hs_row, text="热点", variable=self.hotspot_enabled_var,
@@ -3243,16 +3249,11 @@ class ServerUI:
             lambda: f"开启后创建热点「{app_state.config.hotspot_ssid}」，密码 {app_state.config.hotspot_password}（可在设置页修改）")
         self.hotspot_status_label = ctk.CTkLabel(
             hs_row, text="未开启", anchor="e",
-            font=ctk.CTkFont(family="Segoe UI", size=10, weight="bold"),
+            font=ctk.CTkFont(family="Segoe UI", size=10),
             text_color=self.TEXT_SECONDARY)
         self.hotspot_status_label.pack(side=tk.RIGHT)
 
-        self.hotspot_qr_container.pack(fill=tk.X, pady=(6, 0))
         self._refresh_hotspot_qr()
-
-    def _set_server_status(self, text: str, color):
-        if hasattr(self, "side_status_label"):
-            self.side_status_label.configure(text=text, text_color=color)
 
     def create_chat_page(self):
         self._add_nav_item("chat", "纸条", "")
@@ -3286,14 +3287,15 @@ class ServerUI:
             self._chat_input, text=_CHAT_INPUT_PLACEHOLDER, anchor="w", height=20,
             text_color=("#9a9a9a", "#7a7a7a"),
             font=ctk.CTkFont(family="Segoe UI", size=12))
-        self._chat_placeholder.place(x=10, y=5)
+        self._chat_placeholder.place(x=10, y=4)
         self._chat_placeholder.bind("<Button-1>", self._focus_chat_input)
         self._chat_menu = tk.Menu(self.root, tearoff=0)
         self._chat_send_btn = ctk.CTkButton(
-            input_bar, text=_CHAT_SEND_FILE_LABEL, width=_CHAT_SEND_FILE_W,
-            height=32, corner_radius=4, font=ctk.CTkFont(family="Segoe UI", size=15),
+            input_bar, text=_CHAT_SEND_FILE_LABEL, width=_CHAT_SEND_W,
+            height=_CHAT_INPUT_MIN_H, corner_radius=4,
+            font=ctk.CTkFont(family="Segoe UI", size=13),
             command=self._send_chat)
-        self._chat_send_btn.pack(side=tk.RIGHT, padx=(8, 0), pady=(0, 6), anchor="s")
+        self._chat_send_btn.pack(side=tk.RIGHT, padx=(8, 0), anchor="s")
         self._chat_send_mode = "file"
         self._bind_tooltip(
             self._chat_send_btn,
@@ -3302,38 +3304,35 @@ class ServerUI:
             input_card, text="", anchor="w", height=16, text_color=self.TEXT_SECONDARY,
             font=ctk.CTkFont(family="Segoe UI", size=11))
 
-        access_card = ctk.CTkFrame(page, fg_color=self.BG_CARD, corner_radius=6,
-                                   border_width=1, border_color=("#e5e5e5", "#404040"))
-        access_card.pack(fill=tk.X, pady=(8, 0))
-        access_row = ctk.CTkFrame(access_card, fg_color="transparent")
-        access_row.pack(fill=tk.X, padx=8, pady=8)
-        self.qr_container = ctk.CTkFrame(access_row, fg_color="transparent")
-        self.qr_container.pack(side=tk.LEFT)
-        access_info = ctk.CTkFrame(access_row, fg_color="transparent")
-        access_info.pack(side=tk.LEFT, fill=tk.BOTH, expand=True, padx=(12, 0))
-        access_body = ctk.CTkFrame(access_info, fg_color="transparent")
-        access_body.pack(fill=tk.X, expand=True)
-        addr_row = ctk.CTkFrame(access_body, fg_color="transparent")
-        addr_row.pack(fill=tk.X)
-        self.addr_label = ctk.CTkLabel(
-            addr_row, text="", anchor="w", cursor="hand2",
-            font=ctk.CTkFont(family="Segoe UI", size=13, weight="bold"),
-            text_color=self.TEXT_PRIMARY)
-        self.addr_label.pack(side=tk.LEFT)
-        self.addr_label.bind("<Button-1>", lambda e: self.copy_url())
-        self._bind_tooltip(self.addr_label, "点击复制访问地址到剪贴板")
-        self.url_switch_btn = ctk.CTkButton(
-            addr_row, text="", width=40, height=22, corner_radius=4,
-            font=ctk.CTkFont(family="Segoe UI", size=11),
+        self._access_row = ctk.CTkFrame(page, fg_color="transparent")
+        self._access_row.pack(fill=tk.X, pady=(8, 0))
+        self._access_prev_btn = ctk.CTkButton(
+            self._access_row, text="‹", width=24, height=26, corner_radius=4,
+            font=ctk.CTkFont(family="Segoe UI", size=15),
             fg_color="transparent", hover_color=self.BG_NAV_HOVER,
-            text_color=self.ACCENT_COLOR, command=self._cycle_url)
-        self._bind_tooltip(self.url_switch_btn, "点击切换到下一个访问地址")
-        self.url_switch_btn.pack(side=tk.RIGHT)
-        self.url_switch_btn.pack_forget()
-        ctk.CTkLabel(
-            access_body, text="手机扫码，或点击地址复制到浏览器打开", anchor="w", height=18,
-            font=ctk.CTkFont(family="Segoe UI", size=11),
-            text_color=self.TEXT_SECONDARY).pack(fill=tk.X)
+            text_color=self.ACCENT_COLOR,
+            command=lambda: self._cycle_access_page(-1))
+        self._bind_tooltip(self._access_prev_btn, "上一页二维码")
+        self._access_next_btn = ctk.CTkButton(
+            self._access_row, text="›", width=24, height=26, corner_radius=4,
+            font=ctk.CTkFont(family="Segoe UI", size=15),
+            fg_color="transparent", hover_color=self.BG_NAV_HOVER,
+            text_color=self.ACCENT_COLOR,
+            command=lambda: self._cycle_access_page(1))
+        self._bind_tooltip(self._access_next_btn, "下一页二维码")
+        self._access_tiles = ctk.CTkFrame(self._access_row, fg_color="transparent",
+                                          height=_ACCESS_TILE_H)
+        self._access_tiles.pack_propagate(False)
+        self._access_prev_btn.pack(side=tk.LEFT, padx=(0, 4))
+        self._access_next_btn.pack(side=tk.RIGHT, padx=(4, 0))
+        self._access_tiles.pack(side=tk.LEFT, fill=tk.X, expand=True)
+        self._access_prev_btn.pack_forget()
+        self._access_next_btn.pack_forget()
+        self._access_tiles.bind("<Configure>", lambda e: self._layout_access_tiles())
+        self._access_tiles_children = []
+        self._access_tile_w = _ACCESS_QR_SIZE + 12
+        self._access_page = 0
+        self._access_pages = 1
         self._show_qr_placeholder()
 
         self._refresh_chat_ui()
@@ -3519,7 +3518,7 @@ class ServerUI:
             text=f"{'▾' if expanded else '▸'} {len(files)} 个文件 · {_human_size(total)}{short_time}",
             anchor="w", cursor="hand2",
             text_color="#ffffff" if out else self.TEXT_PRIMARY,
-            font=ctk.CTkFont(family="Segoe UI", size=12, weight="bold"))
+            font=ctk.CTkFont(family="Segoe UI", size=12))
         title.pack(side=tk.LEFT)
         title.bind("<Button-1>", lambda e, b=batch: self._toggle_chat_batch(b))
         ctk.CTkButton(
@@ -3576,7 +3575,7 @@ class ServerUI:
         name_label = ctk.CTkLabel(
             info, text=name, anchor="w", justify="left", wraplength=wraplength,
             text_color="#ffffff" if out else self.TEXT_PRIMARY,
-            font=ctk.CTkFont(family="Segoe UI", size=12, weight="bold"))
+            font=ctk.CTkFont(family="Segoe UI", size=12))
         name_label.pack(anchor="w")
         ctk.CTkLabel(
             info,
@@ -3732,7 +3731,7 @@ class ServerUI:
         top.pack(fill=tk.X, padx=12, pady=(10, 0))
         ctk.CTkLabel(
             top, text=name, anchor="w", text_color="#e6e6e6",
-            font=ctk.CTkFont(family="Segoe UI", size=12, weight="bold")).pack(side=tk.LEFT)
+            font=ctk.CTkFont(family="Segoe UI", size=12)).pack(side=tk.LEFT)
         ctk.CTkButton(
             top, text="关闭", width=56, height=26, corner_radius=4,
             fg_color="#ffffff", hover_color="#e8e8e8", text_color="#333333",
@@ -4017,7 +4016,7 @@ class ServerUI:
         self._sync_chat_send_btn(empty)
 
     def _sync_chat_send_btn(self, empty: bool):
-        """输入框为空时按钮是「＋」，点一下选文件；有文字时切成发送按钮。"""
+        """输入框为空时按钮是「＋」，点一下选文件；有文字时切成「发送」，尺寸不变。"""
         btn = getattr(self, "_chat_send_btn", None)
         if btn is None:
             return
@@ -4026,12 +4025,7 @@ class ServerUI:
             return
         self._chat_send_mode = mode
         try:
-            if empty:
-                btn.configure(text=_CHAT_SEND_FILE_LABEL, width=_CHAT_SEND_FILE_W,
-                              font=ctk.CTkFont(family="Segoe UI", size=15))
-            else:
-                btn.configure(text=_CHAT_SEND_TEXT_LABEL, width=_CHAT_SEND_TEXT_W,
-                              font=ctk.CTkFont(family="Segoe UI", size=12))
+            btn.configure(text=_CHAT_SEND_FILE_LABEL if empty else _CHAT_SEND_TEXT_LABEL)
         except Exception:
             pass
 
@@ -4043,13 +4037,14 @@ class ServerUI:
             lines = int(lines or 0)
         except Exception:
             lines = 0
-        lines = max(1, min(lines, 8))
+        lines = max(1, min(int(lines) + 1, 8))
         try:
             line_h = tkfont.Font(
                 font=self._chat_input._textbox.cget("font")).metrics("linespace")
         except Exception:
             line_h = 20
-        height = max(_CHAT_INPUT_MIN_H, min(_CHAT_INPUT_MAX_H, lines * int(line_h) + 18))
+        height = max(_CHAT_INPUT_MIN_H,
+                     min(_CHAT_INPUT_MAX_H, (lines - 1) * int(line_h) + _CHAT_INPUT_MIN_H))
         if height == self._chat_input_height:
             return
         self._chat_input_height = height
@@ -4493,7 +4488,7 @@ class ServerUI:
         info_row = _row(about_card, first=True)
         ctk.CTkLabel(
             info_row, text=APP_FULL_NAME, anchor="w",
-            font=ctk.CTkFont(family="Segoe UI", size=14, weight="bold"),
+            font=ctk.CTkFont(family="Segoe UI", size=14),
             text_color=self.TEXT_PRIMARY,
         ).pack(side=tk.LEFT)
         ctk.CTkLabel(
@@ -4870,26 +4865,49 @@ class ServerUI:
         return f"WIFI:T:WPA;S:{esc(ssid)};P:{esc(pwd)};;"
 
     def _refresh_hotspot_qr(self):
+        """热点卡片：未开启时只留开关行，开启后才展开二维码、扫码提示与名称密码。"""
         if not hasattr(self, "hotspot_qr_container"):
             return
+        on = bool(getattr(self, "_hotspot_on", False))
+        ssid, pwd = self._hotspot_applied if on else ("", "")
+        if on and not ssid:
+            ssid, pwd = app_state.config.hotspot_ssid, app_state.config.hotspot_password
+        if hasattr(self, "hotspot_cred_label"):
+            self.hotspot_cred_label.configure(
+                text=f"热点名：{ssid}\n密码：{pwd}" if on else "未启动热点\n开启后显示名称与密码",
+                text_color=self.TEXT_PRIMARY if on else self.TEXT_SECONDARY)
+        if hasattr(self, "hotspot_hint_label"):
+            self.hotspot_hint_label.configure(text="扫码连接热点" if on else "")
+        if on:
+            # pack_forget 后重新 pack 会排到卡片末尾，必须用 before 钉回原顺序
+            self._hotspot_sep.pack(fill=tk.X, padx=8, before=self._hotspot_switch_row)
+            self.hotspot_cred_label.pack(
+                fill=tk.X, padx=4, pady=(2, 6), before=self._hotspot_sep)
+            self.hotspot_hint_label.pack(
+                fill=tk.X, pady=(4, 0), before=self.hotspot_cred_label)
+            self.hotspot_qr_container.pack(
+                fill=tk.X, pady=(8, 0), before=self.hotspot_hint_label)
+        else:
+            for w in (self.hotspot_qr_container, self.hotspot_hint_label,
+                      self.hotspot_cred_label, self._hotspot_sep):
+                w.pack_forget()
         for w in self.hotspot_qr_container.winfo_children():
             w.destroy()
-        if not getattr(self, "_hotspot_on", False):
-            ctk.CTkLabel(
-                self.hotspot_qr_container, text="开启热点后可扫码连接",
-                text_color=self.TEXT_SECONDARY,
-                font=ctk.CTkFont(family="Segoe UI", size=10)).pack()
+        if not on:
             return
+        box = ctk.CTkFrame(
+            self.hotspot_qr_container, width=_HOTSPOT_QR_SIZE, height=_HOTSPOT_QR_SIZE,
+            corner_radius=4, fg_color=("#ffffff", "#3a3a3a"))
+        box.pack()
+        box.pack_propagate(False)
         try:
-            qr_img = get_qr_image(self._hotspot_wifi_payload()).resize((104, 104))
-            qr_ctk = ctk.CTkImage(light_image=qr_img, dark_image=qr_img, size=(104, 104))
-            lbl = ctk.CTkLabel(self.hotspot_qr_container, image=qr_ctk, text="")
+            qr_size = _HOTSPOT_QR_SIZE - 8
+            qr_img = get_qr_image(self._hotspot_wifi_payload()).resize((qr_size, qr_size))
+            qr_ctk = ctk.CTkImage(light_image=qr_img, dark_image=qr_img,
+                                  size=(qr_size, qr_size))
+            lbl = ctk.CTkLabel(box, image=qr_ctk, text="")
             lbl.image = qr_ctk
-            lbl.pack(pady=(6, 0))
-            ctk.CTkLabel(
-                self.hotspot_qr_container, text="扫码加入热点",
-                font=ctk.CTkFont(family="Segoe UI", size=10),
-                text_color=self.TEXT_SECONDARY).pack(pady=(2, 0))
+            lbl.place(relx=0.5, rely=0.5, anchor="center")
             self._bind_tooltip(lbl, "手机扫码可直接加入该热点，无需手动输入密码")
         except Exception as e:
             logger.append(f"生成热点二维码失败: {e}", "ERROR")
@@ -5062,7 +5080,7 @@ class ServerUI:
         self.urls = [f"http://{ip}:{port}" for ip in local_ips]
         self.url = self.urls[0] if self.urls else ""
         self.current_port = port
-        self._url_index = 0
+        self._access_page = 0
 
         if self.port_enabled_var.get():
             self.port_entry.configure(state="normal")
@@ -5082,10 +5100,8 @@ class ServerUI:
         self.server_running = True
 
         if self.urls:
-            self._set_server_status("运行中", "#27ae60")
             self._render_url_qr()
         else:
-            self._set_server_status("无可用网络", "#e74c3c")
             self._show_qr_placeholder()
             logger.append("服务已启动，但当前没有可用的局域网地址", "WARN")
 
@@ -5123,7 +5139,6 @@ class ServerUI:
         self._server = None
         app_state.server = None
         app_state.on_shutdown_request = None
-        self._set_server_status("异常，10 秒后重启", "#e74c3c")
         self._show_qr_placeholder()
         self._tray.update_menu()
         self._tray.update_tooltip()
@@ -5135,7 +5150,6 @@ class ServerUI:
 
         logger.append("正在停止服务...", "WARN")
         self.server_running = False
-        self._set_server_status("正在停止", self.TEXT_SECONDARY)
 
         if self._server is not None:
             try:
@@ -5181,7 +5195,6 @@ class ServerUI:
             self.hotspot_started_by_us = False
 
     def _finish_stop_server(self):
-        self._set_server_status("已停止", "#e74c3c")
         self._show_qr_placeholder()
         self._hide_net_warning()
         self._captive_hidden_ips.clear()
@@ -5239,80 +5252,152 @@ class ServerUI:
                 self._show_qr_captive_placeholder()
             else:
                 self._show_qr_placeholder()
-            self.addr_label.configure(text="")
-            self.url_switch_btn.pack_forget()
-            self._set_server_status("无可用网络", "#e74c3c")
         else:
             self._render_url_qr()
-            self._set_server_status("运行中", "#27ae60")
         self._tray.update_menu()
         self._tray.update_tooltip()
         self._check_captive_async()
 
-    def _reset_qr_container(self):
-        for w in self.qr_container.winfo_children():
-            w.destroy()
+    def _reset_access_tiles(self):
+        for tile in getattr(self, "_access_tiles_children", []):
+            tile.destroy()
+        self._access_tiles_children = []
+        self._access_page = 0
+        self._access_pages = 1
+
+    def _render_access_tiles(self, entries):
+        """每个访问地址一张卡片：二维码在上、地址在下，横向依次排列，放不下时才分页。"""
+        self._reset_access_tiles()
+        if not entries:
+            return
+        try:
+            measure = tkfont.Font(family="Segoe UI", size=-10)
+            scale = ctk.ScalingTracker.get_widget_scaling(self._access_tiles)
+            text_w = max(measure.measure(e.get("text") or "") for e in entries) * scale
+        except Exception:
+            text_w = 0
+        self._access_tile_w = max(_ACCESS_QR_SIZE + 12, int(text_w) + 12)
+        for i, entry in enumerate(entries):
+            tile = ctk.CTkFrame(
+                self._access_tiles, fg_color=self.BG_CARD, corner_radius=6,
+                border_width=1, border_color=("#e5e5e5", "#404040"),
+                width=self._access_tile_w, height=_ACCESS_TILE_H)
+            tile.place(x=i * (self._access_tile_w + _ACCESS_GAP), y=0)
+            self._access_tiles_children.append(tile)
+
+            placeholder = entry.get("placeholder")
+            warn = bool(entry.get("warn"))
+            if warn:
+                box_color = ("#fff8e1", "#33291a")
+            elif placeholder:
+                box_color = ("#f0f0f0", "#3a3a3a")
+            else:
+                box_color = ("#ffffff", "#3a3a3a")
+            box = ctk.CTkFrame(
+                tile, width=_ACCESS_QR_SIZE, height=_ACCESS_QR_SIZE, corner_radius=4,
+                fg_color=box_color)
+            box.place(relx=0.5, y=8, anchor="n")
+            box.pack_propagate(False)
+            if placeholder:
+                ctk.CTkLabel(
+                    box, text=placeholder, justify="center",
+                    text_color=("#8a6d00", "#f0c36d") if warn else self.TEXT_SECONDARY,
+                    font=ctk.CTkFont(family="Segoe UI", size=9 if warn else 10)).place(
+                    relx=0.5, rely=0.5, anchor="center")
+            else:
+                try:
+                    qr_size = _ACCESS_QR_SIZE - 8
+                    qr_img = get_qr_image(entry["url"]).resize((qr_size, qr_size))
+                    qr_ctk = ctk.CTkImage(light_image=qr_img, dark_image=qr_img,
+                                          size=(qr_size, qr_size))
+                    lbl = ctk.CTkLabel(box, image=qr_ctk, text="")
+                    lbl.image = qr_ctk
+                    lbl.place(relx=0.5, rely=0.5, anchor="center")
+                    self._bind_tooltip(lbl, "手机扫码即可打开网页端")
+                except Exception as e:
+                    logger.append(f"生成二维码失败: {e}", "ERROR")
+            text = entry.get("text") or ""
+            if text:
+                lbl = ctk.CTkLabel(
+                    tile, text=text, anchor="center", cursor="hand2",
+                    width=self._access_tile_w - 8, height=18,
+                    font=ctk.CTkFont(family="Segoe UI", size=10),
+                    text_color=self.TEXT_PRIMARY)
+                lbl.place(relx=0.5, y=8 + _ACCESS_QR_SIZE + 2, anchor="n")
+                lbl.bind("<Button-1>", lambda e, u=entry["url"]: self.copy_url(u))
+                self._bind_tooltip(lbl, "点击复制访问地址到剪贴板")
+        self._layout_access_tiles()
+
+    def _layout_access_tiles(self):
+        """按可用宽度决定每页卡片数：全部放得下就铺满，放不下才出现上/下一页按钮。"""
+        tiles = getattr(self, "_access_tiles_children", [])
+        if not tiles:
+            return
+        row_w = self._access_row.winfo_width()
+        if row_w <= 1:
+            return
+        gap = _ACCESS_GAP
+        tile_w = max(1, getattr(self, "_access_tile_w", _ACCESS_QR_SIZE + 16))
+        total = len(tiles)
+
+        def _per(avail):
+            return max(1, min(total, int((avail + gap) // (tile_w + gap))))
+
+        # 先按整行宽度试排；若需要分页，再按扣掉按钮后的宽度重算，
+        # 否则按钮一出现可用宽度就变小，页数永远回不去 1（窗口放大后按钮不消失）。
+        per = _per(row_w)
+        pages = (total + per - 1) // per
+        if pages > 1:
+            per = _per(row_w - _ACCESS_PAGING_W)
+            pages = (total + per - 1) // per
+        self._access_pages = max(1, pages)
+        self._access_page %= self._access_pages
+        start = self._access_page * per
+        for i, tile in enumerate(tiles):
+            if start <= i < start + per:
+                tile.place(x=(i - start) * (tile_w + gap), y=0)
+            else:
+                tile.place_forget()
+        paging = self._access_pages > 1
+        for btn, side, padx in ((self._access_prev_btn, tk.LEFT, (0, 4)),
+                                (self._access_next_btn, tk.RIGHT, (4, 0))):
+            if paging:
+                if not btn.winfo_manager():
+                    btn.pack(side=side, padx=padx)
+            elif btn.winfo_manager():
+                btn.pack_forget()
+        if paging:
+            self._access_prev_btn.configure(
+                state="normal" if self._access_page > 0 else "disabled")
+            self._access_next_btn.configure(
+                state="normal" if self._access_page < self._access_pages - 1 else "disabled")
+
+    def _cycle_access_page(self, step: int):
+        if getattr(self, "_access_pages", 1) <= 1:
+            return
+        self._access_page = max(0, min(self._access_pages - 1, self._access_page + step))
+        self._layout_access_tiles()
 
     def _show_qr_placeholder(self):
-        self._reset_qr_container()
-        box = ctk.CTkFrame(self.qr_container, width=84, height=84, corner_radius=4, fg_color=("#f0f0f0", "#3a3a3a"))
-        box.pack()
-        box.pack_propagate(False)
-        ctk.CTkLabel(box, text="暂无\n可用地址", text_color=self.TEXT_SECONDARY, font=ctk.CTkFont(family="Segoe UI", size=10), justify="center").place(relx=0.5, rely=0.5, anchor="center")
+        self._render_access_tiles([{"placeholder": "暂无\n可用地址"}])
 
     def _show_qr_captive_placeholder(self):
         """服务运行中，但所有展示地址都因认证网络 / 设备隔离被隐藏时的说明占位符。"""
-        self._reset_qr_container()
-        box = ctk.CTkFrame(self.qr_container, width=84, height=84, corner_radius=4,
-                           fg_color=("#fff8e1", "#33291a"))
-        box.pack()
-        box.pack_propagate(False)
-        ctk.CTkLabel(
-            box,
-            text="网络需认证\n设备间不通\n请开热点",
-            text_color=("#8a6d00", "#f0c36d"),
-            font=ctk.CTkFont(family="Segoe UI", size=9),
-            justify="center").place(relx=0.5, rely=0.5, anchor="center")
+        self._render_access_tiles([{"placeholder": "网络需认证\n设备间不通\n请开热点", "warn": True}])
 
     def _render_url_qr(self):
-        """侧栏只展示一个访问地址的二维码，多地址时用切换按钮翻页。"""
-        self._reset_qr_container()
+        """每个访问地址一张二维码卡片，横向排列；热点地址额外标注。"""
         urls = self.urls or []
         if not urls:
             self._show_qr_placeholder()
-            self.addr_label.configure(text="")
-            self.url_switch_btn.pack_forget()
             return
-        self._url_index %= len(urls)
-        url = urls[self._url_index]
-        addr = url.split("//")[-1]
         hotspot_ip = getattr(self, "_display_hotspot_ip", "")
-        suffix = "（热点）" if hotspot_ip and addr.split(":")[0] == hotspot_ip else ""
-        box = ctk.CTkFrame(self.qr_container, width=84, height=84, corner_radius=4, fg_color=("#ffffff", "#3a3a3a"))
-        box.pack()
-        box.pack_propagate(False)
-        try:
-            qr_img = get_qr_image(url).resize((76, 76))
-            qr_ctk = ctk.CTkImage(light_image=qr_img, dark_image=qr_img, size=(76, 76))
-            lbl = ctk.CTkLabel(box, image=qr_ctk, text="")
-            lbl.image = qr_ctk
-            lbl.pack(pady=(4, 0))
-            self._bind_tooltip(lbl, "手机扫码即可打开网页端")
-        except Exception as e:
-            logger.append(f"生成二维码失败: {e}", "ERROR")
-        self.addr_label.configure(text=f"{addr}{suffix}")
-        if len(urls) > 1:
-            self.url_switch_btn.configure(text=f"{self._url_index + 1}/{len(urls)}")
-            self.url_switch_btn.pack(side=tk.RIGHT)
-        else:
-            self.url_switch_btn.pack_forget()
-
-    def _cycle_url(self):
-        if len(self.urls or []) <= 1:
-            return
-        self._url_index = (self._url_index + 1) % len(self.urls)
-        self.url = self.urls[self._url_index]
-        self._render_url_qr()
+        entries = []
+        for url in urls:
+            addr = url.split("//")[-1]
+            suffix = "（热点）" if hotspot_ip and addr.split(":")[0] == hotspot_ip else ""
+            entries.append({"url": url, "text": f"{addr}{suffix}"})
+        self._render_access_tiles(entries)
 
     def _check_net_access_async(self):
         """后台检测网络类别，避免 PowerShell 调用阻塞界面。"""
@@ -5441,7 +5526,7 @@ class ServerUI:
         except Exception:
             packed = False
         if not packed:
-            self._net_warn_card.pack(fill=tk.X, pady=(0, 6), before=self._conn_status_row)
+            self._net_warn_card.pack(fill=tk.X, pady=(0, 6), before=self._hotspot_card)
 
     def _hide_net_warning(self):
         try:
