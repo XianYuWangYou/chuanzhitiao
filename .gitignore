@@ -25,6 +25,7 @@ Thumbs.db
 config.json
 chat_history.json
 /output/
+/work/
 *.log
 
 # Release

@@ -115,35 +115,6 @@
         .tab-content.active {
             display: block;
         }
-        .upload-zone {
-            border: 2px dashed var(--border);
-            border-radius: var(--radius);
-            padding: 48px 20px;
-            text-align: center;
-            transition: all 0.15s;
-            cursor: pointer;
-            background: var(--bg-content);
-        }
-        .upload-zone:hover, .upload-zone.dragover {
-            border-color: var(--accent);
-            background: var(--accent-active-bg);
-        }
-        .upload-zone .zone-icon {
-            font-size: 40px;
-            margin-bottom: 12px;
-        }
-        .upload-zone h2 {
-            font-size: 16px;
-            font-weight: 600;
-            margin-bottom: 6px;
-        }
-        .upload-zone p {
-            font-size: 12px;
-            color: var(--text-secondary);
-        }
-        .upload-zone input[type="file"] {
-            display: none;
-        }
         .btn {
             background: var(--accent);
             color: white;
@@ -172,26 +143,6 @@
         }
         .btn-secondary:hover {
             background: var(--bg-hover);
-        }
-        .progress-bar {
-            width: 100%;
-            height: 4px;
-            background: var(--border);
-            border-radius: 2px;
-            overflow: hidden;
-            margin: 16px 0;
-            display: none;
-        }
-        .progress-fill {
-            height: 100%;
-            background: var(--accent);
-            width: 0%;
-            transition: width 0.2s;
-        }
-        .progress-text {
-            font-size: 12px;
-            color: var(--text-secondary);
-            margin-top: 8px;
         }
         .view-switcher {
             display: flex;
@@ -719,6 +670,9 @@
             background: var(--bg-content);
             border: 1px solid var(--border);
         }
+        .chat-box.dragover {
+            border-color: var(--accent);
+        }
         .chat-msg {
             display: flex;
             align-items: flex-end;
@@ -759,22 +713,6 @@
         @media (hover: none) {
             .chat-copy-btn { opacity: 0.9; }
         }
-        .chat-toolbar {
-            display: flex;
-            align-items: center;
-            justify-content: space-between;
-            gap: 8px;
-            margin-bottom: 8px;
-            flex-wrap: wrap;
-        }
-        .chat-toolbar .chat-tip {
-            color: var(--text-secondary);
-            font-size: 12px;
-        }
-        .chat-toolbar .btn {
-            padding: 6px 14px;
-            font-size: 12px;
-        }
         .chat-msg.in .chat-bubble {
             background: var(--bg-card, #fff);
             border: 1px solid var(--border);
@@ -792,6 +730,48 @@
             margin-bottom: 2px;
             -webkit-user-select: none;
             user-select: none;
+        }
+        .chat-file {
+            display: flex;
+            align-items: center;
+            gap: 10px;
+            min-width: 180px;
+        }
+        .chat-file-icon {
+            flex: none;
+            font-size: 20px;
+            line-height: 1;
+        }
+        .chat-file-info {
+            flex: 1;
+            min-width: 0;
+        }
+        .chat-file-name {
+            font-size: 13px;
+            font-weight: 600;
+            word-break: break-all;
+        }
+        .chat-file-size {
+            font-size: 11px;
+            opacity: 0.75;
+            margin-top: 2px;
+        }
+        .chat-file-dl {
+            flex: none;
+            padding: 4px 10px;
+            font-size: 12px;
+            font-family: inherit;
+            border-radius: 6px;
+            border: 1px solid var(--border);
+            background: var(--bg-content);
+            color: var(--text-primary);
+            text-decoration: none;
+            white-space: nowrap;
+        }
+        .chat-msg.out .chat-file-dl {
+            border-color: rgba(255, 255, 255, 0.5);
+            background: rgba(255, 255, 255, 0.18);
+            color: #fff;
         }
         .chat-empty {
             margin: auto;
@@ -835,27 +815,25 @@
         
         <div class="card">
             <div class="tabs">
-                <div class="tab active" onclick="switchTab('upload', event)">传到主机</div>
-                <div class="tab" onclick="switchTab('download', event)">传到本设备</div>
-                <div class="tab" onclick="switchTab('chat', event)">纸条</div>
+                <div class="tab active" onclick="switchTab('chat', event)">聊天</div>
+                <div class="tab" onclick="switchTab('download', event)">文件列表</div>
             </div>
-            
-            <div id="upload" class="tab-content active">
-                <div class="upload-zone" id="dropZone" onclick="document.getElementById('fileInput').click()">
-                    <input type="file" id="fileInput" multiple onchange="handleFiles(this.files)">
-                    <div class="zone-icon">📤</div>
-                    <h2>选择文件传到主机</h2>
-                    <p>文件将保存到主机的工作目录，也可拖拽文件到此区域</p>
+
+            <div id="chat" class="tab-content active">
+                <div class="chat-box" id="chatBox">
+                    <div class="chat-empty">还没有消息，发送一条试试吧</div>
                 </div>
-                
-                <div class="progress-bar" id="progressBar">
-                    <div class="progress-fill" id="progressFill"></div>
+
+                <div class="chat-input-bar">
+                    <input type="file" id="fileInput" multiple onchange="handleFiles(this.files); this.value='';" style="display:none;">
+                    <button class="btn btn-secondary" onclick="document.getElementById('fileInput').click()"
+                            style="height:44px;flex-shrink:0;padding:0 14px;" title="发送文件到主机">📎</button>
+                    <textarea id="chatInput" placeholder="输入文字 / 网址 / 代码，回车发送，Shift+回车换行，也可拖入文件" onkeydown="onChatInputKey(event)"></textarea>
+                    <button class="btn" onclick="sendChatMessage()" style="height:44px;">发送</button>
                 </div>
-                <div class="progress-text" id="progressText"></div>
-                
-                <div id="uploadStatus"></div>
+                <span id="chatSendStatus" style="color:var(--text-secondary);font-size:12px;margin-top:4px;"></span>
             </div>
-            
+
             <div id="download" class="tab-content">
                 <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:16px;flex-wrap:wrap;gap:12px;">
                     <div class="stat-card" style="margin:0;padding:12px 20px;text-align:left;border-radius:var(--radius);">
@@ -868,7 +846,7 @@
                 </div>
 
                 <div class="alert alert-info" style="margin-bottom:16px;">
-                    提示：这里显示的是主机工作目录中的文件（不含子目录），点击图标/文件名可预览，点击下载保存到本设备
+                    提示：这里显示主机缓存目录中的全部文件，点击图标/文件名可预览，点击下载保存到本设备
                 </div>
 
                 <div class="view-switcher">
@@ -882,22 +860,6 @@
                 <div class="file-area view-large" id="fileArea">
                     <ul class="file-list" id="fileList"></ul>
                 </div>
-            </div>
-
-            <div id="chat" class="tab-content">
-                <div class="chat-toolbar">
-                    <span class="chat-tip">可拖选或长按选择文字，也可点消息旁的「复制」</span>
-                    <button class="btn btn-secondary" onclick="copyAllChat()">复制全部</button>
-                </div>
-                <div class="chat-box" id="chatBox">
-                    <div class="chat-empty">还没有消息，发送一条试试吧</div>
-                </div>
-
-                <div class="chat-input-bar">
-                    <textarea id="chatInput" placeholder="输入文字 / 网址 / 代码，回车发送，Shift+回车换行" onkeydown="onChatInputKey(event)"></textarea>
-                    <button class="btn" onclick="sendChatMessage()" style="height:44px;">发送</button>
-                </div>
-                <span id="chatSendStatus" style="color:var(--text-secondary);font-size:12px;margin-top:4px;"></span>
             </div>
         </div>
     </div>
@@ -939,6 +901,8 @@
         }
 
         let _chatMessages = [];
+        let _chatMaxId = 0;
+        let _chatRevision = -1;
 
         function fallbackCopy(text) {
             let holder = null;
@@ -1019,19 +983,6 @@
             });
         }
 
-        function copyAllChat() {
-            if (!_chatMessages.length) {
-                showChatStatus('暂无消息可复制', false);
-                return;
-            }
-            const lines = _chatMessages.map(function (m) {
-                const who = m.direction === 'in' ? '我' : '主机';
-                const t = (m.time && m.time.length >= 16) ? ' [' + m.time.slice(11, 16) + ']' : '';
-                return who + t + ': ' + (m.text || '');
-            });
-            copyChatText(lines.join('\n\n'));
-        }
-
         function createChatRow(m) {
             const out = m.direction === 'in';
             const row = document.createElement('div');
@@ -1042,10 +993,42 @@
             const meta = document.createElement('div');
             meta.className = 'chat-meta';
             meta.textContent = (out ? '我' : '主机') + (m.time ? ' · ' + m.time.slice(11) : '');
+            bubble.appendChild(meta);
+
+            if (m.file && m.file.name) {
+                const name = m.file.name;
+                const fileBox = document.createElement('div');
+                fileBox.className = 'chat-file';
+                const icon = document.createElement('span');
+                icon.className = 'chat-file-icon';
+                icon.textContent = getFileIcon(name);
+                const info = document.createElement('div');
+                info.className = 'chat-file-info';
+                const nameEl = document.createElement('div');
+                nameEl.className = 'chat-file-name';
+                nameEl.textContent = name;
+                const sizeEl = document.createElement('div');
+                sizeEl.className = 'chat-file-size';
+                sizeEl.textContent = formatFileSize(m.file.size || 0) + (m.file.deleted ? ' · 已删除' : '');
+                info.appendChild(nameEl);
+                info.appendChild(sizeEl);
+                if (!m.file.deleted) {
+                    const dl = document.createElement('a');
+                    dl.className = 'chat-file-dl';
+                    dl.href = '/download/' + encodeURIComponent(name);
+                    dl.textContent = '下载';
+                    fileBox.appendChild(dl);
+                }
+                fileBox.appendChild(icon);
+                fileBox.appendChild(info);
+                bubble.appendChild(fileBox);
+                row.appendChild(bubble);
+                return row;
+            }
+
             const txt = document.createElement('div');
             txt.className = 'chat-text';
             txt.textContent = m.text || '';
-            bubble.appendChild(meta);
             bubble.appendChild(txt);
             const btn = document.createElement('button');
             btn.type = 'button';
@@ -1106,11 +1089,31 @@
             if (stick) box.scrollTop = box.scrollHeight;
         }
 
-        async function loadChat() {
+        async function loadChat(forceFull) {
             try {
-                const resp = await fetch('/api/chat');
+                const since = forceFull ? 0 : _chatMaxId;
+                const url = since > 0 ? '/api/chat?since_id=' + since : '/api/chat';
+                const resp = await fetch(url);
                 const data = await resp.json();
-                renderChat(data.messages || []);
+                if (data.reset) {
+                    _chatMaxId = 0;
+                    _chatMessages = [];
+                    return loadChat(true);
+                }
+                const incoming = data.messages || [];
+                const revChanged = data.revision !== undefined && data.revision !== _chatRevision;
+                if (since > 0) {
+                    if (incoming.length) {
+                        _chatMessages = _chatMessages.concat(incoming).slice(-500);
+                        renderChat(_chatMessages);
+                    } else if (revChanged) {
+                        return loadChat(true);
+                    }
+                } else {
+                    renderChat(incoming);
+                }
+                _chatMaxId = data.max_id || 0;
+                if (data.revision !== undefined) _chatRevision = data.revision;
             } catch (e) {}
         }
 
@@ -1162,85 +1165,79 @@
             }
         }, CHAT_POLL_MS);
 
-        // 拖拽上传
-        const dropZone = document.getElementById('dropZone');
-        
-        dropZone.addEventListener('dragover', (e) => {
+        // 拖拽文件到聊天区即发送到主机
+        const chatBoxEl = document.getElementById('chatBox');
+
+        chatBoxEl.addEventListener('dragover', (e) => {
             e.preventDefault();
-            dropZone.classList.add('dragover');
+            chatBoxEl.classList.add('dragover');
         });
-        
-        dropZone.addEventListener('dragleave', () => {
-            dropZone.classList.remove('dragover');
+
+        chatBoxEl.addEventListener('dragleave', () => {
+            chatBoxEl.classList.remove('dragover');
         });
-        
-        dropZone.addEventListener('drop', (e) => {
+
+        chatBoxEl.addEventListener('drop', (e) => {
             e.preventDefault();
-            dropZone.classList.remove('dragover');
+            chatBoxEl.classList.remove('dragover');
             handleFiles(e.dataTransfer.files);
         });
-        
+
         async function handleFiles(files) {
-            if (files.length === 0) return;
-            
-            const progressBar = document.getElementById('progressBar');
-            const progressFill = document.getElementById('progressFill');
-            const progressText = document.getElementById('progressText');
-            const status = document.getElementById('uploadStatus');
-            
-            progressBar.style.display = 'block';
-            progressText.style.display = 'block';
-            
+            if (!files || files.length === 0) return;
+            const status = document.getElementById('chatSendStatus');
+            let okCount = 0;
+
             for (let i = 0; i < files.length; i++) {
                 const file = files[i];
-                progressFill.style.width = '0%';
-                progressText.textContent = `[${i + 1}/${files.length}] ${file.name} - 0%`;
-                
-                await new Promise((resolve) => {
+                status.style.color = 'var(--text-secondary)';
+                status.textContent = `上传中 ${i + 1}/${files.length}：${file.name} 0%`;
+
+                const ok = await new Promise((resolve) => {
                     const xhr = new XMLHttpRequest();
-                    const encodedName = encodeURIComponent(file.name);
-                    xhr.open('POST', `/upload?filename=${encodedName}&size=${file.size}`);
+                    xhr.open('POST', `/upload?filename=${encodeURIComponent(file.name)}&size=${file.size}`);
                     xhr.setRequestHeader('Content-Type', 'application/octet-stream');
-                    
+
                     xhr.upload.addEventListener('progress', (e) => {
                         if (e.lengthComputable) {
                             const percent = Math.round((e.loaded / e.total) * 100);
-                            progressFill.style.width = percent + '%';
-                            progressText.textContent = `[${i + 1}/${files.length}] ${file.name} - ${percent}%`;
+                            status.textContent = `上传中 ${i + 1}/${files.length}：${file.name} ${percent}%`;
                         }
                     });
-                    
+
                     xhr.addEventListener('load', () => {
                         if (xhr.status === 200) {
-                            status.innerHTML = `<div class="alert alert-success">已上传 ${escapeHtml(file.name)}（${i + 1}/${files.length}）</div>`;
-                            if (i === files.length - 1) {
-                                setTimeout(() => {
-                                    progressBar.style.display = 'none';
-                                    progressText.style.display = 'none';
-                                    status.innerHTML = '<div class="alert alert-success">全部上传完成</div>';
-                                }, 1500);
-                            }
-                        } else {
-                            try {
-                                const data = JSON.parse(xhr.responseText);
-                                status.innerHTML = `<div class="alert alert-warning">${escapeHtml(file.name)}: ${escapeHtml(data.detail || '传输失败')}</div>`;
-                            } catch {
-                                status.innerHTML = `<div class="alert alert-warning">${escapeHtml(file.name)}: 传输失败</div>`;
-                            }
+                            resolve(true);
+                            return;
                         }
-                        resolve();
+                        let detail = '传输失败';
+                        try { detail = JSON.parse(xhr.responseText).detail || detail; } catch (e) {}
+                        status.textContent = `${file.name}：${detail}`;
+                        status.style.color = '#e74c3c';
+                        resolve(false);
                     });
-                    
+
                     xhr.addEventListener('error', () => {
-                        status.innerHTML = `<div class="alert alert-warning">${escapeHtml(file.name)}: 网络错误</div>`;
-                        resolve();
+                        status.textContent = `${file.name}：网络错误`;
+                        status.style.color = '#e74c3c';
+                        resolve(false);
                     });
-                    
+
                     xhr.send(file);
                 });
+                if (ok) okCount++;
+            }
+
+            if (okCount) {
+                status.style.color = '#27ae60';
+                status.textContent = `已发送 ${okCount} 个文件`;
+                await loadChat();
+                const box = document.getElementById('chatBox');
+                box.scrollTop = box.scrollHeight;
+                setTimeout(() => { status.textContent = ''; }, 2500);
             }
         }
-        
+
         let currentView = 'large';
 
         function switchView(view) {
@@ -1754,6 +1751,7 @@
             }
             switchView(currentView);
             loadFileList();
+            loadChat(true);
         });
     </script>
 </body>

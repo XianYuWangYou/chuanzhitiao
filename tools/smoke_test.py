@@ -306,6 +306,69 @@ class SmokeTest:
         assert status == 200, f"删除返回 {status}: {payload}"
         assert "notes.txt" not in self.file_names(), "删除后文件仍在列表中"
 
+    def t_chat_file_message(self):
+        """上传完成应自动生成带 file 字段的聊天消息，删除文件后该引用被标记失效"""
+        status, payload, _ = self.jreq("GET", "/api/chat")
+        assert status == 200, f"拉取聊天返回 {status}"
+        files = [m["file"] for m in payload["messages"] if isinstance(m.get("file"), dict)]
+        assert any(f["name"] == "beta.bin" and f.get("size") == len(self._stream_data) for f in files), \
+            f"流式上传未生成文件消息: {files}"
+        assert any(f["name"] == "alpha.txt" for f in files), f"multipart 上传未生成文件消息: {files}"
+        notes = [f for f in files if f["name"] == "notes.txt"]
+        assert notes and notes[0].get("deleted") is True, f"已删除文件的聊天引用未标记失效: {files}"
+
+    def t_chat_incremental(self):
+        """since_id 增量拉取；记录被清空时返回 reset 让网页端重拉全量"""
+        status, payload, _ = self.jreq("GET", "/api/chat")
+        max_id = payload["max_id"]
+        rev = payload.get("revision")
+        assert isinstance(rev, int), f"聊天接口缺少 revision 字段: {payload}"
+
+        status, payload, _ = self.jreq("GET", f"/api/chat?since_id={max_id}")
+        assert payload["messages"] == [], f"无新消息时增量拉取应为空: {payload}"
+
+        status, _, _ = self.jreq("POST", "/api/chat", {"text": "增量测试"})
+        assert status == 200, f"发纸条返回 {status}"
+        status, payload, _ = self.jreq("GET", f"/api/chat?since_id={max_id}")
+        assert [m["text"] for m in payload["messages"]] == ["增量测试"], \
+            f"增量拉取未精确返回新增消息: {payload}"
+
+        self.czt.app_state.clear_chat()
+        status, payload, _ = self.jreq("GET", f"/api/chat?since_id={max_id}")
+        assert payload["reset"] is True, f"清空聊天后未返回 reset 标记: {payload}"
+
+    def t_cache_clean(self):
+        """按保留时长删过期文件、按总量上限从最旧开始删，并把聊天引用标记失效"""
+        import os
+        cfg = self.czt.app_state.config
+        old = (cfg.cache_clean_enabled, cfg.cache_clean_hours, cfg.cache_max_mb)
+        try:
+            cfg.cache_clean_enabled = True
+            cfg.cache_clean_hours = 1
+            cfg.cache_max_mb = 1024 * 100
+
+            old_path = self.work / "old_cache.bin"
+            old_path.write_bytes(b"old!")
+            ts = time.time() - 2 * 3600
+            os.utime(old_path, (ts, ts))
+            self.czt.app_state.send_outgoing_chat("", {"name": "old_cache.bin", "size": 4})
+
+            self.czt.app_state.clean_cache()
+            assert not old_path.exists(), "超过保留时长的缓存文件未被清理"
+            msgs = self.czt.app_state.chat_messages
+            assert any(m.get("file", {}).get("name") == "old_cache.bin"
+                       and m["file"].get("deleted") is True for m in msgs), \
+                "被清理文件的聊天引用未标记失效"
+
+            cfg.cache_clean_hours = 720
+            cfg.cache_max_mb = 1
+            self.czt.app_state.clean_cache()
+            total = sum(p.stat().st_size for p in self.work.iterdir()
+                        if p.is_file() and not p.name.startswith("."))
+            assert total <= 1024 * 1024, f"缓存总量未降到上限内: {total}"
+        finally:
+            cfg.cache_clean_enabled, cfg.cache_clean_hours, cfg.cache_max_mb = old
+
     def t_traversal(self):
         status, _, _ = self.jreq("DELETE", "/files/..%2Fconfig.json")
         assert status in (403, 404), f"删除路径穿越应被拒绝，实际 {status}"
@@ -548,6 +611,8 @@ class SmokeTest:
             self.check("视图模式读写", self.t_view_mode)
             self.check("纸条收发与落盘", self.t_chat)
             self.check("删除文件", self.t_delete)
+            self.check("聊天附件消息", self.t_chat_file_message)
+            self.check("聊天增量拉取", self.t_chat_incremental)
             self.check("路径穿越防护", self.t_traversal)
             self.check("流式上传超限拒绝", self.t_too_large_stream)
             self.check("multipart 上传超限拒绝", self.t_too_large_multipart)
@@ -557,6 +622,7 @@ class SmokeTest:
             self.check("并发同名上传不覆盖", self.t_upload_concurrent_same_name)
             self.check("端口被占用自动顺延", self.t_port_fallback)
             self.check("已绑定 socket 直接交给 uvicorn", self.t_socket_handoff)
+            self.check("缓存自动清理", self.t_cache_clean)
             self.check("关闭服务接口", self.t_shutdown)
         finally:
             self._restore_repo_files()

@@ -24,7 +24,7 @@ from datetime import datetime
 from contextlib import asynccontextmanager
 
 import tkinter as tk
-from tkinter import filedialog, messagebox
+from tkinter import messagebox
 import customtkinter as ctk
 
 import requests
@@ -75,6 +75,19 @@ def _read_version_file() -> str:
         except Exception:
             continue
     return ""
+
+
+def _app_base_dir() -> Path:
+    """程序所在目录：打包后取 exe 同级，开发时取源码同级。"""
+    if getattr(sys, "frozen", False):
+        return Path(sys.executable).parent
+    return Path(__file__).parent
+
+
+def _user_data_dir() -> Path:
+    """程序目录不可写时的回退位置。不能用 _MEIPASS：那是打包后的临时解包目录，退出即消失。"""
+    local = os.environ.get("LOCALAPPDATA")
+    return Path(local) / APP_NAME if local else Path.home() / APP_NAME
 
 
 def _derive_app_version() -> str:
@@ -296,14 +309,7 @@ class ConfigManager:
 
     def __init__(self, config_file: str = None):
         if config_file is None:
-            # 使用可执行文件所在目录作为配置文件路径
-            if getattr(sys, 'frozen', False):
-                # 打包后的 EXE
-                base_dir = Path(sys.executable).parent
-            else:
-                # 开发环境
-                base_dir = Path(__file__).parent
-            self.config_file = base_dir / "config.json"
+            self.config_file = _app_base_dir() / "config.json"
         else:
             self.config_file = Path(config_file)
         self.config = self._load_config()
@@ -323,14 +329,13 @@ class ConfigManager:
     
     def _default_config(self) -> dict:
         return {
-            "save_directory": str(Path.home() / "Downloads" / APP_NAME),
-            "fixed_port_enabled": False,
+            "save_directory": str(_app_base_dir() / "work"),
+            "fixed_port_enabled": True,
             "fixed_port": 8000,
             "auto_update_enabled": True,
             "update_last_check": "",
             "max_file_size_mb": MAX_FILE_SIZE_MB_DEFAULT,
             "view_mode": "large",
-            "auto_start_server": False,
             "hotspot_enabled": False,
             "hotspot_ssid": "",
             "hotspot_password": "",
@@ -341,6 +346,9 @@ class ConfigManager:
             "ui_font_size": 12,
             "hide_captive_network": True,
             "save_text_as_file": True,
+            "cache_clean_enabled": True,
+            "cache_clean_hours": 24,
+            "cache_max_mb": 2048,
             "chat_poll_interval_sec": CHAT_POLL_INTERVAL_DEFAULT
         }
 
@@ -355,7 +363,7 @@ class ConfigManager:
     
     @property
     def save_directory(self) -> str:
-        return self.config.get("save_directory", str(Path.home() / "Downloads" / APP_NAME))
+        return self.config.get("save_directory", str(_app_base_dir() / "work"))
     
     @save_directory.setter
     def save_directory(self, value: str):
@@ -444,6 +452,51 @@ class ConfigManager:
         self.save()
 
     @property
+    def cache_clean_enabled(self) -> bool:
+        return bool(self.config.get("cache_clean_enabled", True))
+
+    @cache_clean_enabled.setter
+    def cache_clean_enabled(self, value: bool):
+        self.config["cache_clean_enabled"] = bool(value)
+        self.save()
+
+    @property
+    def cache_clean_hours(self) -> int:
+        try:
+            value = int(self.config.get("cache_clean_hours", 24))
+        except (TypeError, ValueError):
+            value = 24
+        return max(1, min(720, value))
+
+    @cache_clean_hours.setter
+    def cache_clean_hours(self, value: int):
+        try:
+            value = int(value)
+        except (TypeError, ValueError):
+            return
+        if 1 <= value <= 720:
+            self.config["cache_clean_hours"] = value
+            self.save()
+
+    @property
+    def cache_max_mb(self) -> int:
+        try:
+            value = int(self.config.get("cache_max_mb", 2048))
+        except (TypeError, ValueError):
+            value = 2048
+        return max(1, min(1024 * 100, value))
+
+    @cache_max_mb.setter
+    def cache_max_mb(self, value: int):
+        try:
+            value = int(value)
+        except (TypeError, ValueError):
+            return
+        if 1 <= value <= 1024 * 100:
+            self.config["cache_max_mb"] = value
+            self.save()
+
+    @property
     def chat_poll_interval_sec(self) -> int:
         try:
             value = int(self.config.get("chat_poll_interval_sec", CHAT_POLL_INTERVAL_DEFAULT))
@@ -460,15 +513,6 @@ class ConfigManager:
         if CHAT_POLL_INTERVAL_MIN <= value <= CHAT_POLL_INTERVAL_MAX:
             self.config["chat_poll_interval_sec"] = value
             self.save()
-
-    @property
-    def auto_start_server(self) -> bool:
-        return self.config.get("auto_start_server", False)
-    
-    @auto_start_server.setter
-    def auto_start_server(self, value: bool):
-        self.config["auto_start_server"] = value
-        self.save()
 
     @property
     def hotspot_enabled(self) -> bool:
@@ -596,7 +640,9 @@ class AppState:
         self.on_chat_received = None
         self._chat_lock = threading.Lock()
         self.chat_messages: list[dict] = []
+        self.chat_revision = 0
         self._next_chat_id = 1
+        self.cache_drive_warning = False
         self._load_chat()
         self._ensure_save_directory()
 
@@ -627,14 +673,23 @@ class AppState:
                 if isinstance(data, list):
                     msgs = []
                     for m in data:
-                        if not isinstance(m, dict) or "text" not in m:
+                        if not isinstance(m, dict):
                             continue
-                        msgs.append({
+                        if "text" not in m and not isinstance(m.get("file"), dict):
+                            continue
+                        entry = {
                             "id": 0,
                             "direction": m.get("direction", "in"),
-                            "text": m["text"],
+                            "text": m.get("text", ""),
                             "time": m.get("time", ""),
-                        })
+                        }
+                        file_info = m.get("file")
+                        if isinstance(file_info, dict) and file_info.get("name"):
+                            entry["file"] = {
+                                "name": str(file_info["name"]),
+                                "size": int(file_info.get("size") or 0),
+                            }
+                        msgs.append(entry)
                     self.chat_messages = msgs
         except Exception:
             self.chat_messages = []
@@ -645,19 +700,22 @@ class AppState:
         self._next_chat_id = nid
 
     def _save_chat(self):
+        self.chat_revision += 1
         try:
             with open(self._chat_file(), "w", encoding="utf-8") as f:
                 json.dump(self.chat_messages, f, ensure_ascii=False)
         except Exception as e:
             logger.append(f"保存聊天记录失败: {e}", "ERROR")
 
-    def _append_chat(self, direction: str, text: str) -> dict:
+    def _append_chat(self, direction: str, text: str, file: dict | None = None) -> dict:
         entry = {
             "id": self._next_chat_id,
             "direction": direction,
             "text": text,
             "time": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
         }
+        if file:
+            entry["file"] = file
         self._next_chat_id += 1
         self.chat_messages.append(entry)
         if len(self.chat_messages) > self.CHAT_LIMIT:
@@ -665,21 +723,83 @@ class AppState:
         self._save_chat()
         return entry
 
-    def record_incoming_chat(self, text: str) -> dict:
+    def record_incoming_chat(self, text: str, file: dict | None = None) -> dict:
         """设备 → 主机：记入聊天并通知桌面端刷新/托盘提示（存文件由调用方处理）。"""
         with self._chat_lock:
-            entry = self._append_chat("in", text)
+            entry = self._append_chat("in", text, file)
         if self.on_chat_received is not None:
             try:
-                self.on_chat_received(text)
+                self.on_chat_received(entry)
             except Exception as e:
                 logger.append(f"纸条回调异常: {e}", "WARN")
         return entry
 
-    def send_outgoing_chat(self, text: str) -> dict:
+    def send_outgoing_chat(self, text: str, file: dict | None = None) -> dict:
         """主机 → 设备：主机发出的消息，供网页端拉取显示。"""
         with self._chat_lock:
-            return self._append_chat("out", text)
+            return self._append_chat("out", text, file)
+
+    def mark_file_deleted(self, names) -> bool:
+        """文件被删除后给引用它的聊天消息打标，避免聊天框继续给出已失效的下载入口。
+        批量传入名字时只落盘一次，缓存清理会一次删掉几十个文件。"""
+        if isinstance(names, str):
+            names = [names]
+        names = set(names)
+        if not names:
+            return False
+        changed = False
+        with self._chat_lock:
+            for m in self.chat_messages:
+                f = m.get("file")
+                if isinstance(f, dict) and f.get("name") in names and not f.get("deleted"):
+                    f["deleted"] = True
+                    changed = True
+            if changed:
+                self._save_chat()
+        return changed
+
+    def clean_cache(self):
+        """按设置清理工作目录：先按保留时长删过期文件，再按总量上限从最旧删到不超限。
+        上传中的 .part 临时文件不参与，避免删掉正在写入的半成品。"""
+        save_dir = self.save_directory
+        if not os.path.isdir(save_dir):
+            return
+        entries = []
+        for name in os.listdir(save_dir):
+            if name.startswith(".") or name.endswith(_PART_SUFFIX):
+                continue
+            path = os.path.join(save_dir, name)
+            if not os.path.isfile(path):
+                continue
+            try:
+                st = os.stat(path)
+            except OSError:
+                continue
+            entries.append((st.st_mtime, st.st_size, name))
+        if not entries:
+            return
+        cfg = self.config
+        max_age = cfg.cache_clean_hours * 3600 if cfg.cache_clean_enabled else None
+        max_total = cfg.cache_max_mb * 1024 * 1024
+        total = sum(e[1] for e in entries)
+        now = time.time()
+        removed = []
+        freed = 0
+        for mtime, size, name in sorted(entries):
+            expired = max_age is not None and (now - mtime) > max_age
+            if not expired and total <= max_total:
+                break
+            try:
+                os.remove(os.path.join(save_dir, name))
+            except OSError:
+                continue
+            total -= size
+            freed += size
+            removed.append(name)
+        if removed:
+            logger.append(
+                f"缓存清理：删除 {len(removed)} 个文件，释放 {_human_size(freed)}", "INFO")
+            self.mark_file_deleted(removed)
 
     def clear_chat(self):
         with self._chat_lock:
@@ -696,16 +816,21 @@ class AppState:
                 f.write("test")
             os.remove(test_file)
             logger.append(f"工作目录已就绪: {save_dir}", "INFO")
-        except PermissionError:
-            logger.append(f"工作目录 {save_dir} 没有写入权限，使用默认目录", "WARN")
-            fallback_dir = str(Path.home() / "Downloads" / APP_NAME)
-            self.config.save_directory = fallback_dir
-            os.makedirs(fallback_dir, exist_ok=True)
         except Exception as e:
-            logger.append(f"创建工作目录失败: {e}，使用默认目录", "ERROR")
-            fallback_dir = str(Path.home() / APP_NAME)
+            logger.append(f"工作目录 {save_dir} 不可写（{e}），改用用户目录", "WARN")
+            fallback_dir = str(_user_data_dir() / "work")
             self.config.save_directory = fallback_dir
             os.makedirs(fallback_dir, exist_ok=True)
+        self._check_cache_drive()
+
+    def _check_cache_drive(self):
+        """缓存目录在系统盘时只标记，不阻断启动：打包到 C: 盘是常见用法。"""
+        try:
+            drive = os.path.splitdrive(self.save_directory)[0].upper()
+            system_drive = os.environ.get("SystemDrive", "C:").upper()
+            self.cache_drive_warning = bool(drive) and drive == system_drive
+        except Exception:
+            self.cache_drive_warning = False
 
 # ============================================================
 # FastAPI 应用
@@ -838,6 +963,7 @@ def _make_upload_middleware(app):
 
             filename, _ = _commit_part_file(save_dir, part_path, filename)
             logger.append(f"已保存: {filename} ({received / 1024 / 1024:.2f}MB)", "SUCCESS")
+            app_state.record_incoming_chat("", {"name": filename, "size": received})
             
             await _json_response(send, 200, {
                 "status": "success",
@@ -975,6 +1101,7 @@ async def upload_file(files: list[UploadFile] = File(...)):
         
         saved_files.append(filename)
         logger.append(f"已保存: {filename} ({file_size / 1024 / 1024:.2f}MB)", "SUCCESS")
+        app_state.record_incoming_chat("", {"name": filename, "size": file_size})
     
     return {
         "status": "success",
@@ -1005,6 +1132,8 @@ async def delete_file(filename: str):
         for key in [k for k in _thumbnail_cache if k[0] == real_filepath]:
             _thumbnail_cache.pop(key, None)
         logger.append(f"已删除文件: {filename}", "WARN")
+        if app_state.mark_file_deleted(filename):
+            logger.append(f"聊天记录已标记文件失效: {filename}", "INFO")
         return {"status": "success", "message": f"已删除 {filename}"}
     except PermissionError:
         raise HTTPException(status_code=500, detail="没有权限删除该文件")
@@ -1157,11 +1286,11 @@ async def download_all(background_tasks: BackgroundTasks):
 
 @app.post("/shutdown")
 async def shutdown(request: Request):
-    """关闭服务（仅允许本地访问）"""
+    """退出程序（仅允许本地访问）；服务常驻，没有单独的「只关服务」语义。"""
     client_ip = request.client.host
     if client_ip not in ("127.0.0.1", "::1", "localhost"):
         raise HTTPException(status_code=403, detail="仅允许本地访问")
-    logger.append("收到关闭服务请求", "WARN")
+    logger.append("收到退出程序请求", "WARN")
     if app_state.on_shutdown_request is not None:
         app_state.on_shutdown_request()
     elif app_state.server is not None:
@@ -1257,11 +1386,19 @@ async def post_chat(request: Request):
 
 
 @app.get("/api/chat")
-async def get_chat():
-    """返回全部聊天消息（网页端轮询拉取，桌面端直接读内存）"""
+async def get_chat(since_id: int = 0):
+    """返回聊天消息；带 since_id 时只返回新增部分（网页端增量轮询）。
+    reset=True 表示记录被清空或重建，客户端需丢弃本地缓存全量重拉。"""
+    msgs = app_state.chat_messages
+    max_id = msgs[-1]["id"] if msgs else 0
+    rev = app_state.chat_revision
+    if since_id <= 0:
+        return {"messages": list(msgs), "max_id": max_id, "reset": False, "revision": rev}
     return {
-        "messages": list(app_state.chat_messages),
-        "max_id": app_state.chat_messages[-1]["id"] if app_state.chat_messages else 0,
+        "messages": [m for m in msgs if m["id"] > since_id],
+        "max_id": max_id,
+        "reset": max_id < since_id,
+        "revision": rev,
     }
 
 # ============================================================
@@ -1291,6 +1428,15 @@ def _resolve_safe_path(save_dir: str, filename: str):
     if candidate == real_save_dir or candidate.startswith(real_save_dir + os.sep):
         return candidate
     return None
+
+
+def _human_size(num_bytes: int) -> str:
+    value = float(max(num_bytes, 0))
+    for unit in ("B", "KB", "MB", "GB"):
+        if value < 1024 or unit == "GB":
+            return f"{value:.0f} {unit}" if unit == "B" else f"{value:.1f} {unit}"
+        value /= 1024
+    return f"{value:.1f} GB"
 
 
 def _unique_filepath(save_dir: str, filename: str):
@@ -2244,17 +2390,13 @@ class TrayIcon:
         items.append(pystray.Menu.SEPARATOR)
         items.append(pystray.MenuItem("显示主窗口", self._on_show_window, default=True))
         items.append(pystray.MenuItem("显示二维码", self._on_show_qr))
-        items.append(pystray.MenuItem(
-            lambda item: "停止服务" if is_running else "启动服务",
-            self._on_toggle_server,
-        ))
+        items.append(pystray.MenuItem("重启服务", self._on_toggle_server))
         items.append(pystray.MenuItem(
             lambda item: "关闭热点" if app_state.config.hotspot_enabled else "开启热点",
             self._on_toggle_hotspot,
         ))
         items.append(pystray.Menu.SEPARATOR)
         items.append(pystray.MenuItem("打开工作目录", self._on_open_dir))
-        items.append(pystray.MenuItem("设置工作目录", self._on_set_dir))
         items.append(pystray.Menu.SEPARATOR)
         items.append(pystray.MenuItem("设置", self._on_settings))
         items.append(pystray.MenuItem("退出", self._on_quit))
@@ -2334,10 +2476,7 @@ class TrayIcon:
         self.ui.root.after(0, self._do_toggle_server)
 
     def _do_toggle_server(self):
-        if self.ui.server_running:
-            self.ui.stop_server()
-        else:
-            self.ui.start_server()
+        self.ui.restart_server()
         if self._qr_window and self._qr_window.winfo_exists():
             self._refresh_qr_window()
 
@@ -2346,9 +2485,6 @@ class TrayIcon:
 
     def _on_open_dir(self, icon=None, item=None):
         self.ui.root.after(0, self.ui.open_directory)
-
-    def _on_set_dir(self, icon=None, item=None):
-        self.ui.root.after(0, self.ui.browse_directory)
 
     def _on_settings(self, icon=None, item=None):
         self.ui.root.after(0, self._open_settings)
@@ -2547,9 +2683,11 @@ class ServerUI:
         self.server_thread = None
         self._server = None
         self.server_running = False
+        self._restart_pending = False
         self.url = ""
         self.urls: list[str] = []
         self.current_port = 0
+        self._url_index = 0
         self.update_available = False
         self.latest_release_data = None
         self.current_version = _get_current_version()
@@ -2570,12 +2708,12 @@ class ServerUI:
         self._net_watch_sig = None
         self._net_watch_stop = False
         self._net_watch_started = False
+        self._cache_stop = threading.Event()
 
         self._net_check_ts = 0.0
         self._net_check_busy = False
         self._net_fix_busy = False
         self._net_fix_indexes = []
-        self._net_warn_dismissed = False
 
         self._captive_hidden_ips: set[str] = set()
         self._captive_cache: dict[str, tuple[float, str]] = {}
@@ -2586,13 +2724,12 @@ class ServerUI:
 
         self._build_layout()
 
-        self.create_service_page()
         self.create_chat_page()
         self.create_settings_page()
         self.create_log_area()
         self.create_status_bar()
 
-        self._show_page("service")
+        self._show_page("chat")
 
         self.center_window()
 
@@ -2602,9 +2739,13 @@ class ServerUI:
         self.root.after(100, self._maybe_start_tray)
         self.root.after(300, self._chat_tick)
         self.root.after(500, self._start_update_check)
-        self.root.after(800, self._maybe_auto_start_server)
+        self.root.after(0, self.start_server)
         self.root.after(1200, self._start_network_watch)
         self.root.after(1500, self._restore_hotspot_if_enabled)
+        threading.Thread(target=self._cache_clean_loop, daemon=True).start()
+
+        if app_state.cache_drive_warning:
+            logger.append("缓存目录位于系统盘，建议将程序移到非系统盘", "WARN")
 
         if app_state.config.hide_main_window_on_start:
             self.root.after(150, self._start_hidden_to_tray)
@@ -2638,6 +2779,8 @@ class ServerUI:
 
         self.nav_container = ctk.CTkFrame(self.sidebar, fg_color="transparent")
         self.nav_container.pack(fill=tk.X, pady=(4, 0))
+
+        self._build_conn_panel()
 
         self.content_frame = ctk.CTkFrame(body, fg_color="transparent")
         self.content_frame.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
@@ -2684,12 +2827,9 @@ class ServerUI:
                 btn.configure(fg_color="transparent", text_color=self.TEXT_PRIMARY)
         if key in self._pages:
             self._pages[key].pack(fill=tk.BOTH, expand=True)
-        titles = {"service": "服务", "chat": "纸条", "settings": "设置", "log": "日志"}
+        titles = {"chat": "纸条", "settings": "设置", "log": "日志"}
         self.page_title.configure(text=titles.get(key, ""))
         self._current_page = key
-        if key == "service":
-            self._refresh_main_hotspot_display()
-            self._refresh_url_display()
 
     def _make_card(self, parent, title=None):
         card = ctk.CTkFrame(parent, fg_color=self.BG_CARD, corner_radius=6, border_width=1, border_color=("#e5e5e5", "#404040"))
@@ -2779,147 +2919,104 @@ class ServerUI:
         tail = path[-(max_len // 2):]
         return f"{head}...{tail}"
     
-    def create_service_page(self):
-        self._add_nav_item("service", "服务", "")
-        page = ctk.CTkScrollableFrame(self.page_container, fg_color="transparent", corner_radius=0)
-        self._pages["service"] = page
+    def _build_conn_panel(self):
+        """侧栏底部的连接区：服务状态、访问二维码、热点二维码与开关。"""
+        panel = ctk.CTkFrame(self.sidebar, fg_color="transparent")
+        panel.pack(side=tk.BOTTOM, fill=tk.X, padx=8, pady=(4, 8))
 
-        net_warn_card = ctk.CTkFrame(page, fg_color=("#fff8e1", "#33291a"), corner_radius=6,
-                                     border_width=1, border_color=("#e0a800", "#8a6d3b"))
-        self._net_warn_card = net_warn_card
-        net_warn_row = ctk.CTkFrame(net_warn_card, fg_color="transparent")
-        net_warn_row.pack(fill=tk.X, padx=12, pady=8)
+        self._net_warn_card = ctk.CTkFrame(panel, fg_color=("#fff8e1", "#33291a"), corner_radius=4,
+                                           border_width=1, border_color=("#e0a800", "#8a6d3b"))
+        warn_row = ctk.CTkFrame(self._net_warn_card, fg_color="transparent")
+        warn_row.pack(fill=tk.X, padx=6, pady=4)
         self._net_warn_label = ctk.CTkLabel(
-            net_warn_row, text="", anchor="w", justify="left", wraplength=420,
-            font=ctk.CTkFont(family="Segoe UI", size=12),
+            warn_row, text="", anchor="w", justify="left", wraplength=92,
+            font=ctk.CTkFont(family="Segoe UI", size=10),
             text_color=("#8a6d00", "#f0c36d"))
         self._net_warn_label.pack(side=tk.LEFT, fill=tk.X, expand=True)
         self._net_fix_btn = ctk.CTkButton(
-            net_warn_row, text="一键修复", width=84, height=28, corner_radius=4,
-            font=ctk.CTkFont(family="Segoe UI", size=12, weight="bold"),
-            fg_color="#e0a800", hover_color="#c99a00", command=self._fix_net_access)
-        self._net_fix_btn.pack(side=tk.RIGHT, padx=(8, 0))
-        ctk.CTkButton(
-            net_warn_row, text="忽略", width=52, height=28, corner_radius=4,
-            font=ctk.CTkFont(family="Segoe UI", size=12),
-            fg_color="transparent", border_width=1, border_color=("#e0a800", "#8a6d3b"),
-            text_color=("#8a6d00", "#f0c36d"), hover_color=("#f5e7bf", "#40331f"),
-            command=self._dismiss_net_warning).pack(side=tk.RIGHT, padx=(6, 0))
+            warn_row, text="修复", width=40, height=20, corner_radius=4,
+            font=ctk.CTkFont(family="Segoe UI", size=10, weight="bold"),
+            fg_color="#e0a800", hover_color="#c99a00", text_color="#1a1a1a",
+            command=self._fix_net_access)
+        self._net_fix_btn.pack(side=tk.RIGHT, padx=(4, 0))
+        self._net_warn_card.pack(fill=tk.X, pady=(0, 6))
+        self._net_warn_card.pack_forget()
 
-        url_card = self._make_card(page, "访问地址")
-        self._url_card = url_card
-        qr_row = ctk.CTkFrame(url_card, fg_color="transparent")
-        qr_row.pack(fill=tk.X, padx=14, pady=(2, 6))
+        self._conn_status_row = ctk.CTkFrame(panel, fg_color="transparent")
+        self._conn_status_row.pack(fill=tk.X, pady=(0, 4))
+        self.side_status_label = ctk.CTkLabel(
+            self._conn_status_row, text="启动中", anchor="w",
+            font=ctk.CTkFont(family="Segoe UI", size=11, weight="bold"),
+            text_color=self.TEXT_SECONDARY)
+        self.side_status_label.pack(side=tk.LEFT)
+        if app_state.cache_drive_warning:
+            self.side_cache_label = ctk.CTkLabel(
+                self._conn_status_row, text="系统盘缓存", anchor="e", cursor="hand2",
+                font=ctk.CTkFont(family="Segoe UI", size=10), text_color="#e0a800")
+            self.side_cache_label.pack(side=tk.RIGHT)
+            self.side_cache_label.bind("<Button-1>", lambda e: self.open_directory())
+            self._bind_tooltip(self.side_cache_label, "缓存目录位于系统盘，建议把程序放到非系统盘后再运行")
 
-        self.qr_container = ctk.CTkFrame(qr_row, fg_color="transparent")
-        self.qr_container.pack(side=tk.LEFT, padx=(0, 14))
-        self._bind_tooltip(qr_row, "扫描二维码访问，或点击下方地址复制到浏览器打开")
-
+        self.qr_container = ctk.CTkFrame(panel, fg_color="transparent")
+        self.qr_container.pack(fill=tk.X)
         self._show_qr_placeholder()
 
-        control_card = self._make_card(page, "服务控制")
-        ctrl_row = ctk.CTkFrame(control_card, fg_color="transparent")
-        ctrl_row.pack(fill=tk.X, padx=14, pady=8)
-        self.start_button = ctk.CTkButton(ctrl_row, text="启动服务", command=self.start_server, width=120, height=34, corner_radius=4, font=ctk.CTkFont(family="Segoe UI", size=13, weight="bold"), fg_color="#27ae60", hover_color="#219a52")
-        self.start_button.pack(side=tk.LEFT, padx=(0, 10))
-        self.stop_button = ctk.CTkButton(ctrl_row, text="停止服务", command=self.stop_server, width=120, height=34, corner_radius=4, font=ctk.CTkFont(family="Segoe UI", size=13, weight="bold"), fg_color="#e74c3c", hover_color="#c0392b", state="disabled")
-        self.stop_button.pack(side=tk.LEFT)
-        ctrl_status = ctk.CTkFrame(ctrl_row, fg_color="transparent")
-        ctrl_status.pack(side=tk.RIGHT)
-        ctk.CTkLabel(ctrl_status, text="运行状态", anchor="e", font=ctk.CTkFont(family="Segoe UI", size=13), text_color=self.TEXT_PRIMARY).pack(side=tk.LEFT, padx=(0, 6))
-        self.status_text = ctk.CTkLabel(ctrl_status, text="未启动", text_color="#e74c3c", anchor="w", font=ctk.CTkFont(family="Segoe UI", size=13, weight="bold"))
-        self.status_text.pack(side=tk.LEFT)
+        addr_row = ctk.CTkFrame(panel, fg_color="transparent")
+        addr_row.pack(fill=tk.X, pady=(2, 6))
+        self.addr_label = ctk.CTkLabel(
+            addr_row, text="", anchor="w", cursor="hand2", wraplength=104,
+            font=ctk.CTkFont(family="Segoe UI", size=10, weight="bold"),
+            text_color=self.TEXT_PRIMARY)
+        self.addr_label.pack(side=tk.LEFT, fill=tk.X, expand=True)
+        self.addr_label.bind("<Button-1>", lambda e: self.copy_url())
+        self._bind_tooltip(self.addr_label, "点击复制访问地址到剪贴板")
+        self.url_switch_btn = ctk.CTkButton(
+            addr_row, text="", width=34, height=20, corner_radius=4,
+            font=ctk.CTkFont(family="Segoe UI", size=10),
+            fg_color="transparent", hover_color=self.BG_NAV_HOVER,
+            text_color=self.ACCENT_COLOR, command=self._cycle_url)
+        self._bind_tooltip(self.url_switch_btn, "点击切换到下一个访问地址")
+        self.url_switch_btn.pack_forget()
 
-        ctk.CTkFrame(control_card, height=1, fg_color=("#e5e5e5", "#404040")).pack(fill=tk.X, padx=14, pady=(2, 6))
+        self.hotspot_qr_container = ctk.CTkFrame(panel, fg_color="transparent")
+        self.hotspot_qr_container.pack(fill=tk.X)
 
-        row1 = ctk.CTkFrame(control_card, fg_color="transparent")
-        row1.pack(fill=tk.X, padx=14, pady=(0, 8))
-        ctk.CTkLabel(row1, text="保存目录", width=80, anchor="w", font=ctk.CTkFont(family="Segoe UI", size=13), text_color=self.TEXT_PRIMARY).pack(side=tk.LEFT)
-        self.dir_label = ctk.CTkLabel(row1, text=self._truncate_path(app_state.config.save_directory, 24), anchor="w", text_color=self.TEXT_SECONDARY, font=ctk.CTkFont(family="Segoe UI", size=13))
-        self.dir_label.pack(side=tk.LEFT, fill=tk.X, expand=True)
-        self._bind_tooltip(self.dir_label, lambda: app_state.save_directory)
-        ctk.CTkButton(row1, text="浏览", command=self.browse_directory, width=60, height=26, corner_radius=4, font=ctk.CTkFont(family="Segoe UI", size=12), fg_color=("#f0f0f0", "#3a3a3a"), hover_color=self.BG_NAV_HOVER, text_color=self.TEXT_PRIMARY).pack(side=tk.RIGHT, padx=(4, 0))
-        ctk.CTkButton(row1, text="打开", command=self.open_directory, width=60, height=26, corner_radius=4, font=ctk.CTkFont(family="Segoe UI", size=12), fg_color=self.ACCENT_COLOR, hover_color=self.ACCENT_HOVER).pack(side=tk.RIGHT)
-
-        hotspot_card = self._make_card(page, "热点详情")
-
-        hs_switch_row = ctk.CTkFrame(hotspot_card, fg_color="transparent")
-        hs_switch_row.pack(fill=tk.X, padx=14, pady=(6, 2))
+        hs_row = ctk.CTkFrame(panel, fg_color="transparent")
+        hs_row.pack(fill=tk.X, pady=(2, 0))
         self.hotspot_enabled_var = tk.BooleanVar(value=app_state.config.hotspot_enabled)
         self.hotspot_switch = ctk.CTkSwitch(
-            hs_switch_row, text="开启热点",
-            variable=self.hotspot_enabled_var, command=self._on_hotspot_toggle,
-            font=ctk.CTkFont(family="Segoe UI", size=13),
-            switch_width=40, switch_height=20,
-        )
+            hs_row, text="热点", variable=self.hotspot_enabled_var,
+            command=self._on_hotspot_toggle,
+            font=ctk.CTkFont(family="Segoe UI", size=11),
+            switch_width=34, switch_height=18)
         self.hotspot_switch.pack(side=tk.LEFT)
-        self._bind_tooltip(self.hotspot_switch, "开启后立即创建本机热点，其他设备连接该热点即可访问服务（仅 Windows 10/11）")
+        self._bind_tooltip(
+            self.hotspot_switch,
+            lambda: f"开启后创建热点「{app_state.config.hotspot_ssid}」，密码 {app_state.config.hotspot_password}（可在设置页修改）")
         self.hotspot_status_label = ctk.CTkLabel(
-            hs_switch_row, text="未开启", anchor="e",
-            font=ctk.CTkFont(family="Segoe UI", size=12, weight="bold"),
+            hs_row, text="未开启", anchor="e",
+            font=ctk.CTkFont(family="Segoe UI", size=10, weight="bold"),
             text_color=self.TEXT_SECONDARY)
-        self.hotspot_status_label.pack(side=tk.RIGHT, padx=(0, 2))
+        self.hotspot_status_label.pack(side=tk.RIGHT)
 
-        ctk.CTkFrame(hotspot_card, height=1, fg_color=("#e5e5e5", "#404040")).pack(fill=tk.X, padx=14, pady=(4, 4))
+        self._refresh_hotspot_qr()
 
-        hs_body = ctk.CTkFrame(hotspot_card, fg_color="transparent")
-        hs_body.pack(fill=tk.X, padx=14, pady=(0, 6))
-        hs_left = ctk.CTkFrame(hs_body, fg_color="transparent")
-        hs_left.pack(side=tk.LEFT, fill=tk.X, expand=True)
-
-        hs_row = ctk.CTkFrame(hs_left, fg_color="transparent")
-        hs_row.pack(fill=tk.X, pady=(0, 2))
-        ctk.CTkLabel(hs_row, text="热点名称", width=70, anchor="w",
-                     font=ctk.CTkFont(family="Segoe UI", size=13), text_color=self.TEXT_PRIMARY).pack(side=tk.LEFT)
-        self.hotspot_main_ssid_label = ctk.CTkLabel(hs_row, text=app_state.config.hotspot_ssid, anchor="w",
-                     font=ctk.CTkFont(family="Segoe UI", size=13, weight="bold"), text_color=self.TEXT_PRIMARY)
-        self.hotspot_main_ssid_label.pack(side=tk.LEFT, padx=8)
-
-        hs_row2 = ctk.CTkFrame(hs_left, fg_color="transparent")
-        hs_row2.pack(fill=tk.X, pady=(0, 2))
-        ctk.CTkLabel(hs_row2, text="热点密码", width=70, anchor="w",
-                     font=ctk.CTkFont(family="Segoe UI", size=13), text_color=self.TEXT_PRIMARY).pack(side=tk.LEFT)
-        self.hotspot_main_pwd_var = tk.StringVar(value="••••••••")
-        self.hotspot_main_pwd_label = ctk.CTkLabel(hs_row2, textvariable=self.hotspot_main_pwd_var, anchor="w",
-                     font=ctk.CTkFont(family="Consolas", size=13), text_color=self.TEXT_PRIMARY)
-        self.hotspot_main_pwd_label.pack(side=tk.LEFT, padx=8)
-        self.hotspot_main_show_var = tk.BooleanVar(value=False)
-        ctk.CTkCheckBox(hs_row2, text="显示", variable=self.hotspot_main_show_var,
-                        command=self._toggle_main_pwd, width=24,
-                        checkbox_width=16, checkbox_height=16,
-                        font=ctk.CTkFont(family="Segoe UI", size=11)).pack(side=tk.LEFT, padx=(8, 0))
-
-        ctk.CTkLabel(
-            hs_left, text="名称与密码可在「设置」页修改",
-            anchor="w", text_color=self.TEXT_SECONDARY,
-            font=ctk.CTkFont(family="Segoe UI", size=11)).pack(fill=tk.X, pady=(2, 0))
-
-        self.hotspot_qr_container = ctk.CTkFrame(hs_body, fg_color="transparent")
-        self.hotspot_qr_container.pack(side=tk.RIGHT, padx=(10, 0))
-
-        self._refresh_main_hotspot_display()
-        self._set_hotspot_status("未开启", self.TEXT_SECONDARY)
+    def _set_server_status(self, text: str, color):
+        if hasattr(self, "side_status_label"):
+            self.side_status_label.configure(text=text, text_color=color)
 
     def create_chat_page(self):
         self._add_nav_item("chat", "纸条", "")
         page = ctk.CTkFrame(self.page_container, fg_color="transparent")
         self._pages["chat"] = page
-        self._chat_last_id = -1
+        self._chat_last_key = None
 
         top = ctk.CTkFrame(page, fg_color="transparent")
         top.pack(fill=tk.X, pady=(0, 8))
-        ctk.CTkLabel(
-            top, text="与设备互传文字，内容可保存为文件；悬停气泡点「复制」或双击气泡复制",
-            anchor="w", text_color=self.TEXT_SECONDARY,
-            font=ctk.CTkFont(family="Segoe UI", size=12)).pack(side=tk.LEFT)
         ctk.CTkButton(
             top, text="清空聊天", width=90, height=28, corner_radius=4,
             fg_color=("#f0f0f0", "#333333"), hover_color=("#e0e0e0", "#444444"),
             text_color=self.TEXT_PRIMARY, command=self._clear_chat).pack(side=tk.RIGHT)
-        ctk.CTkButton(
-            top, text="复制全部", width=90, height=28, corner_radius=4,
-            fg_color=("#f0f0f0", "#333333"), hover_color=("#e0e0e0", "#444444"),
-            text_color=self.TEXT_PRIMARY, command=self._copy_all_chat).pack(side=tk.RIGHT, padx=(0, 6))
 
         wrap = ctk.CTkFrame(page, fg_color=self.BG_CARD, corner_radius=6,
                             border_width=1, border_color=("#e5e5e5", "#404040"))
@@ -2931,6 +3028,8 @@ class ServerUI:
         input_bar.pack(fill=tk.X, pady=(8, 0))
         self._chat_input = ctk.CTkTextbox(
             input_bar, height=64, corner_radius=6,
+            fg_color=self.BG_CARD, border_width=1, border_color=("#e5e5e5", "#404040"),
+            text_color=self.TEXT_PRIMARY,
             font=ctk.CTkFont(family="Segoe UI", size=13))
         self._chat_input.pack(side=tk.LEFT, fill=tk.X, expand=True)
         self._chat_input.bind("<Control-Return>", lambda e: self._send_chat())
@@ -2939,6 +3038,10 @@ class ServerUI:
         ctk.CTkButton(
             btn_col, text="发送 (Ctrl+回车)", width=130, height=32, corner_radius=4,
             command=self._send_chat).pack()
+        ctk.CTkButton(
+            btn_col, text="发送文件", width=130, height=26, corner_radius=4,
+            fg_color=("#f0f0f0", "#333333"), hover_color=("#e0e0e0", "#444444"),
+            text_color=self.TEXT_PRIMARY, command=self._send_chat_files).pack(pady=(4, 0))
         self._chat_hint = ctk.CTkLabel(
             page, text="", anchor="w", text_color=self.TEXT_SECONDARY,
             font=ctk.CTkFont(family="Segoe UI", size=11))
@@ -2954,10 +3057,10 @@ class ServerUI:
 
     def _refresh_chat_ui(self):
         msgs = app_state.chat_messages
-        cur_max = msgs[-1]["id"] if msgs else 0
-        if cur_max == self._chat_last_id:
+        cur_key = (msgs[-1]["id"] if msgs else 0, app_state.chat_revision)
+        if cur_key == getattr(self, "_chat_last_key", None):
             return
-        self._chat_last_id = cur_max
+        self._chat_last_key = cur_key
         old_first = None
         stick = True
         try:
@@ -2969,15 +3072,8 @@ class ServerUI:
             old_first = None
         for w in self._chat_scroll.winfo_children():
             w.destroy()
-        if not msgs:
-            ctk.CTkLabel(
-                self._chat_scroll,
-                text="还没有消息，在下方输入发送，或让设备扫码后发来第一条",
-                text_color=self.TEXT_SECONDARY,
-                font=ctk.CTkFont(family="Segoe UI", size=12)).pack(pady=30)
-        else:
-            for m in msgs:
-                self._render_chat_bubble(m)
+        for m in msgs:
+            self._render_chat_bubble(m)
         try:
             if stick or old_first is None:
                 self._chat_scroll.update_idletasks()
@@ -2991,6 +3087,7 @@ class ServerUI:
     def _render_chat_bubble(self, m: dict):
         out = m.get("direction") == "out"
         text = m.get("text", "")
+        file_info = m.get("file") if isinstance(m.get("file"), dict) else None
         row = ctk.CTkFrame(self._chat_scroll, fg_color="transparent")
         row.pack(fill=tk.X, pady=3)
         bubble = ctk.CTkFrame(
@@ -3004,6 +3101,34 @@ class ServerUI:
             text_color="#ffffff" if out else self.TEXT_SECONDARY,
             font=ctk.CTkFont(family="Segoe UI", size=10))
         meta.pack(anchor="w", padx=10, pady=(6, 0))
+
+        if file_info:
+            name = file_info.get("name", "")
+            deleted = bool(file_info.get("deleted"))
+            body = ctk.CTkFrame(bubble, fg_color="transparent")
+            body.pack(anchor="w", padx=10, pady=(2, 8))
+            ctk.CTkLabel(
+                body, text=name, anchor="w", justify="left", wraplength=380,
+                text_color="#ffffff" if out else self.TEXT_PRIMARY,
+                font=ctk.CTkFont(family="Segoe UI", size=13, weight="bold")).pack(anchor="w")
+            info_row = ctk.CTkFrame(body, fg_color="transparent")
+            info_row.pack(anchor="w", pady=(2, 0))
+            ctk.CTkLabel(
+                info_row, text=_human_size(file_info.get("size") or 0) + (" · 已删除" if deleted else ""),
+                text_color="#ffffff" if out else self.TEXT_SECONDARY,
+                font=ctk.CTkFont(family="Segoe UI", size=10)).pack(side=tk.LEFT)
+            if not deleted:
+                for btn_text, cmd in (
+                    ("打开", lambda n=name: self._open_chat_file(n)),
+                    ("另存为", lambda n=name: self._save_chat_file_as(n)),
+                ):
+                    ctk.CTkButton(
+                        info_row, text=btn_text, width=48, height=22, corner_radius=4,
+                        fg_color="#ffffff", hover_color="#e8e8e8", text_color="#333333",
+                        font=ctk.CTkFont(family="Segoe UI", size=10),
+                        command=cmd).pack(side=tk.LEFT, padx=(8, 0))
+            return
+
         txt = ctk.CTkLabel(
             bubble, text=text, anchor="w", justify="left",
             wraplength=460,
@@ -3087,19 +3212,6 @@ class ServerUI:
         self._chat_set_hint(f"已复制到剪贴板：{preview}")
         logger.append(f"纸条内容已复制到剪贴板: {preview}", "INFO")
 
-    def _copy_all_chat(self):
-        msgs = app_state.chat_messages
-        if not msgs:
-            self._chat_set_hint("暂无消息可复制")
-            return
-        lines = []
-        for m in msgs:
-            who = "我" if m.get("direction") == "out" else "设备"
-            time_str = m.get("time") or ""
-            short = " [" + time_str[11:16] + "]" if len(time_str) >= 16 else ""
-            lines.append(f"{who}{short}: {m.get('text', '')}")
-        self._copy_chat_text("\n\n".join(lines))
-
     def _send_chat(self):
         text = self._chat_input.get("1.0", "end").strip()
         if not text:
@@ -3108,6 +3220,75 @@ class ServerUI:
         self._chat_input.delete("1.0", "end")
         self._refresh_chat_ui()
         self._chat_set_hint("已发送，等待设备拉取")
+
+    def _send_chat_files(self):
+        from tkinter import filedialog
+        paths = filedialog.askopenfilenames(title="选择要发送的文件")
+        if not paths:
+            return
+        threading.Thread(target=self._send_chat_files_thread, args=(list(paths),), daemon=True).start()
+
+    def _send_chat_files_thread(self, paths: list[str]):
+        save_dir = app_state.save_directory
+        max_size = app_state.max_file_size_bytes
+        sent = 0
+        for src in paths:
+            try:
+                size = os.path.getsize(src)
+                if size > max_size:
+                    logger.append(f"文件超过上限，已跳过: {os.path.basename(src)}", "WARN")
+                    continue
+                base = _sanitize_filename(os.path.basename(src))
+                part_path = _make_part_path(save_dir)
+                try:
+                    shutil.copyfile(src, part_path)
+                    name, _ = _commit_part_file(save_dir, part_path, base)
+                except BaseException:
+                    _discard_part_file(part_path)
+                    raise
+                app_state.send_outgoing_chat("", {"name": name, "size": size})
+                sent += 1
+            except Exception as e:
+                logger.append(f"发送文件失败 ({os.path.basename(src)}): {e}", "ERROR")
+        if sent:
+            logger.append(f"已发送 {sent} 个文件，等待设备下载", "SUCCESS")
+        self.root.after(0, self._on_chat_files_sent, sent)
+
+    def _on_chat_files_sent(self, sent: int):
+        self._refresh_chat_ui()
+        if sent:
+            self._chat_set_hint(f"已发送 {sent} 个文件，等待设备下载")
+
+    def _chat_file_path(self, name: str):
+        return _resolve_safe_path(app_state.save_directory, name)
+
+    def _open_chat_file(self, name: str):
+        path = self._chat_file_path(name)
+        if not path or not os.path.exists(path):
+            self._chat_set_hint("文件已不存在")
+            return
+        try:
+            os.startfile(path)
+        except Exception as e:
+            logger.append(f"打开文件失败: {e}", "ERROR")
+            self._chat_set_hint("打开失败")
+
+    def _save_chat_file_as(self, name: str):
+        path = self._chat_file_path(name)
+        if not path or not os.path.exists(path):
+            self._chat_set_hint("文件已不存在")
+            return
+        from tkinter import filedialog
+        target = filedialog.asksaveasfilename(title="另存为", initialfile=name)
+        if not target:
+            return
+        try:
+            shutil.copyfile(path, target)
+            logger.append(f"已另存为: {target}", "SUCCESS")
+            self._chat_set_hint("已另存为")
+        except Exception as e:
+            logger.append(f"另存为失败: {e}", "ERROR")
+            messagebox.showerror("另存为失败", str(e))
 
     def _clear_chat(self):
         if not app_state.chat_messages:
@@ -3202,7 +3383,7 @@ class ServerUI:
         self.hotspot_pwd_toggle.pack(side=tk.LEFT)
         self.hotspot_pwd_toggle.bind("<Button-1>", lambda e: self._toggle_hotspot_pwd_visibility())
 
-        self._bind_tooltip(hs_row, "热点名称不超过 32 个字符，密码 8-63 个字符；\n开启或关闭热点请在「服务」页的「热点详情」中操作")
+        self._bind_tooltip(hs_row, "热点名称不超过 32 个字符，密码 8-63 个字符；\n开启或关闭热点请在左侧栏底部的热点开关中操作")
         self._refresh_hotspot_input_state()
 
         # 两个行为开关同一行
@@ -3237,22 +3418,48 @@ class ServerUI:
                            "纸条另存为 .txt：关闭后不再生成 .txt，纸条仍显示在「纸条」页\n"
                            "网页刷新：手机网页端拉取新纸条的间隔，调大更省电，仅在纸条页可见时生效")
 
+        # 缓存清理：保留时长 + 总量上限同一行
+        cache_row = _row(net_card)
+        self.cache_clean_var = tk.BooleanVar(value=app_state.config.cache_clean_enabled)
+        self._cache_clean_cb = _check(cache_row, "自动清理", self.cache_clean_var,
+                                      self._on_cache_clean_toggle)
+        self._cache_clean_cb.pack(side=tk.LEFT)
+        self.cache_hours_var = tk.StringVar(value=str(app_state.config.cache_clean_hours))
+        self.cache_hours_entry = ctk.CTkEntry(
+            cache_row, width=52, height=28, corner_radius=4,
+            textvariable=self.cache_hours_var, font=_entry_font)
+        self.cache_hours_entry.pack(side=tk.LEFT, padx=(8, 4))
+        self.cache_hours_entry.bind("<KeyRelease>", lambda e: self._debounce("cache_hours", self._on_cache_limit_changed))
+        self.cache_hours_entry.bind("<FocusOut>", lambda e: self._flush_debounce("cache_hours", self._on_cache_limit_focus_out))
+        ctk.CTkLabel(cache_row, text="小时", font=_label_font,
+                     text_color=self.TEXT_SECONDARY).pack(side=tk.LEFT)
+
+        _label(cache_row, "缓存上限", width=64).pack(side=tk.LEFT, padx=(16, 0))
+        self.cache_max_var = tk.StringVar(value=str(app_state.config.cache_max_mb))
+        self.cache_max_entry = ctk.CTkEntry(
+            cache_row, width=70, height=28, corner_radius=4,
+            textvariable=self.cache_max_var, font=_entry_font)
+        self.cache_max_entry.pack(side=tk.LEFT, padx=(0, 4))
+        self.cache_max_entry.bind("<KeyRelease>", lambda e: self._debounce("cache_max", self._on_cache_limit_changed))
+        self.cache_max_entry.bind("<FocusOut>", lambda e: self._flush_debounce("cache_max", self._on_cache_limit_focus_out))
+        ctk.CTkLabel(cache_row, text="MB", font=_label_font,
+                     text_color=self.TEXT_SECONDARY).pack(side=tk.LEFT)
+        self._bind_tooltip(cache_row,
+                           "工作目录只当缓存用，聊天记录里的文件引用会随文件一起失效\n"
+                           "自动清理：超过保留时长（1-720 小时）的文件会被删除\n"
+                           "缓存上限：目录总大小超过该值后从最旧的文件开始删（1MB-100GB）")
+        self._refresh_cache_input_state()
+
         # ---------- 卡片2：启动与窗口 ----------
         start_card = self._make_card(page, "启动与窗口")
 
-        # 三个启动开关同一行
+        # 两个启动开关同一行
         boot_row = _row(start_card, first=True)
         self.auto_start_windows_var = tk.BooleanVar(value=is_auto_start_enabled())
         self._auto_start_windows_cb = _check(boot_row, "开机自启动", self.auto_start_windows_var,
                                              self._on_auto_start_windows_toggle)
         self._auto_start_windows_cb.pack(side=tk.LEFT, padx=(0, 22))
         self._bind_tooltip(self._auto_start_windows_cb, "登录 Windows 后自动运行本程序")
-
-        self.auto_start_var = tk.BooleanVar(value=app_state.config.auto_start_server)
-        self._auto_start_cb = _check(boot_row, "自动开启服务", self.auto_start_var,
-                                     self._on_auto_start_toggle)
-        self._auto_start_cb.pack(side=tk.LEFT, padx=(0, 22))
-        self._bind_tooltip(self._auto_start_cb, "程序启动后自动开启局域网快传服务，无需手动点击")
 
         self.hide_main_window_var = tk.BooleanVar(value=app_state.config.hide_main_window_on_start)
         self._hide_window_cb = _check(boot_row, "隐藏主窗口", self.hide_main_window_var,
@@ -3657,13 +3864,6 @@ class ServerUI:
         if not (1 <= size <= MAX_FILE_SIZE_MB_LIMIT):
             self.max_size_var.set(str(app_state.config.max_file_size_mb))
     
-    def browse_directory(self):
-        dir_path = filedialog.askdirectory(initialdir=app_state.config.save_directory)
-        if dir_path:
-            app_state.config.save_directory = dir_path
-            self.dir_label.configure(text=self._truncate_path(dir_path))
-            logger.append(f"工作目录已更改为: {dir_path}", "INFO")
-    
     def open_directory(self):
         dir_path = app_state.save_directory
         if not os.path.isdir(dir_path):
@@ -3707,7 +3907,7 @@ class ServerUI:
     def _on_hotspot_toggle(self):
         enabled = bool(self.hotspot_enabled_var.get())
         app_state.config.hotspot_enabled = enabled
-        self._refresh_main_hotspot_display()
+        self._refresh_hotspot_qr()
         self._tray.update_menu()
         if enabled:
             self._set_hotspot_status("开启中...", "#f39c12")
@@ -3730,17 +3930,6 @@ class ServerUI:
         if hasattr(self, "hotspot_pwd_toggle"):
             self.hotspot_pwd_toggle.configure(text="隐藏" if self.hotspot_show_var.get() else "显示")
 
-    def _update_main_pwd_label(self):
-        if not hasattr(self, "hotspot_main_pwd_var"):
-            return
-        if self.hotspot_main_show_var.get():
-            self.hotspot_main_pwd_var.set(app_state.config.hotspot_password)
-        else:
-            self.hotspot_main_pwd_var.set("••••••••")
-
-    def _toggle_main_pwd(self):
-        self._update_main_pwd_label()
-
     def _hotspot_wifi_payload(self) -> str:
         """生成 WiFi 入网二维码内容（WIFI: 协议），手机扫码即可直接加入热点。"""
         def esc(s: str) -> str:
@@ -3757,36 +3946,29 @@ class ServerUI:
         for w in self.hotspot_qr_container.winfo_children():
             w.destroy()
         if not getattr(self, "_hotspot_on", False):
-            box = ctk.CTkFrame(self.hotspot_qr_container, width=96, height=125,
+            box = ctk.CTkFrame(self.hotspot_qr_container, width=164, height=130,
                                corner_radius=6, fg_color=("#f0f0f0", "#3a3a3a"))
             box.pack()
             box.pack_propagate(False)
             ctk.CTkLabel(
-                box, text="开启热点后\n显示连接二维码",
+                box, text="开启热点后\n扫码连接",
                 text_color=self.TEXT_SECONDARY,
                 font=ctk.CTkFont(family="Segoe UI", size=11),
                 justify="center").place(relx=0.5, rely=0.5, anchor="center")
             return
         try:
-            qr_img = get_qr_image(self._hotspot_wifi_payload()).resize((96, 96))
-            qr_ctk = ctk.CTkImage(light_image=qr_img, dark_image=qr_img, size=(96, 96))
+            qr_img = get_qr_image(self._hotspot_wifi_payload()).resize((104, 104))
+            qr_ctk = ctk.CTkImage(light_image=qr_img, dark_image=qr_img, size=(104, 104))
             lbl = ctk.CTkLabel(self.hotspot_qr_container, image=qr_ctk, text="")
             lbl.image = qr_ctk
-            lbl.pack()
+            lbl.pack(pady=(6, 0))
             ctk.CTkLabel(
                 self.hotspot_qr_container, text="扫码加入热点",
                 font=ctk.CTkFont(family="Segoe UI", size=10),
-                text_color=self.TEXT_SECONDARY).pack(pady=(1, 0))
+                text_color=self.TEXT_SECONDARY).pack(pady=(2, 0))
             self._bind_tooltip(lbl, "手机扫码可直接加入该热点，无需手动输入密码")
         except Exception as e:
             logger.append(f"生成热点二维码失败: {e}", "ERROR")
-
-    def _refresh_main_hotspot_display(self):
-        if not hasattr(self, "hotspot_main_ssid_label"):
-            return
-        self.hotspot_main_ssid_label.configure(text=app_state.config.hotspot_ssid or "—")
-        self._update_main_pwd_label()
-        self._refresh_hotspot_qr()
 
     def _on_hotspot_credentials_changed(self):
         ssid = self.hotspot_ssid_var.get().strip()
@@ -3795,7 +3977,7 @@ class ServerUI:
             app_state.config.hotspot_ssid = ssid
         if pwd and 8 <= len(pwd) <= 63:
             app_state.config.hotspot_password = pwd
-        self._refresh_main_hotspot_display()
+        self._refresh_hotspot_qr()
         if getattr(self, "hotspot_started_by_us", False):
             logger.append("热点配置已修改，重新开启热点后生效", "INFO")
 
@@ -3879,7 +4061,7 @@ class ServerUI:
     def _on_hotspot_started(self, ip: str):
         self._hotspot_busy = False
         self._hotspot_on = True
-        self._set_hotspot_status(f"已开启 · {app_state.config.hotspot_ssid}", "#27ae60")
+        self._set_hotspot_status("已开启", "#27ae60")
         self._tray.update_menu()
         self._refresh_hotspot_qr()
         logger.append(f"热点已开启：{app_state.config.hotspot_ssid}（{ip}）", "SUCCESS")
@@ -3893,7 +4075,7 @@ class ServerUI:
         app_state.config.hotspot_enabled = False
         self._tray.update_menu()
         self._set_hotspot_status("开启失败", "#e74c3c")
-        self._refresh_main_hotspot_display()
+        self._refresh_hotspot_qr()
         self._hotspot_alert("开启热点失败", err)
         self._refresh_url_display()
 
@@ -3919,22 +4101,22 @@ class ServerUI:
     def start_server(self):
         if self.server_running:
             return
-        
+
         preferred = None
         if self.port_enabled_var.get():
             try:
                 port = int(self.port_entry.get())
-                if not (1 <= port <= 65535):
-                    raise ValueError
+                if 1 <= port <= 65535:
+                    preferred = port
+                else:
+                    logger.append(f"端口 {port} 超出范围，改为自动分配", "WARN")
             except ValueError:
-                messagebox.showerror("错误", "端口必须在 1-65535 范围内")
-                return
-            preferred = port
+                logger.append("端口填写无效，改为自动分配", "WARN")
 
         actual_port, sock, err = open_listen_socket(preferred)
         if sock is None:
-            logger.append(f"端口分配失败: {err}", "ERROR")
-            messagebox.showerror("无法启动", f"未找到可用端口:\n{err}")
+            logger.append(f"端口分配失败: {err}，30 秒后重试", "ERROR")
+            self.root.after(30000, self.start_server)
             return
 
         if preferred is not None and actual_port != preferred:
@@ -3944,42 +4126,44 @@ class ServerUI:
 
         self._do_start_server(actual_port, sock=sock)
 
+    def restart_server(self):
+        if not self.server_running:
+            self.start_server()
+            return
+        self._restart_pending = True
+        self.stop_server()
+
     def _do_start_server(self, port, hotspot_ip: str = "", sock=None):
         local_ips = self._build_display_ips(hotspot_ip)
-        if not local_ips:
-            close_listen_socket(sock)
-            self.start_button.configure(state="normal")
-            self.status_text.configure(text="未启动", text_color="#e74c3c")
-            logger.append("未检测到可用的局域网地址，请检查网络连接", "ERROR")
-            messagebox.showerror("无法启动", "未检测到可用的局域网地址，请连接网络或开启热点后重试")
-            return
         self.urls = [f"http://{ip}:{port}" for ip in local_ips]
-        self.url = self.urls[0]
+        self.url = self.urls[0] if self.urls else ""
         self.current_port = port
-        
-        self.dir_label.configure(text=self._truncate_path(app_state.config.save_directory))
-        
+        self._url_index = 0
+
         if self.port_enabled_var.get():
             self.port_entry.configure(state="normal")
             self.port_entry.delete(0, tk.END)
             self.port_entry.insert(0, str(port))
             self.port_entry.configure(state="disabled")
-        
-        logger.append(f"正在启动服务: {'  '.join(self.urls)}", "INFO")
-        
+
+        logger.append(f"正在启动服务: {'  '.join(self.urls) if self.urls else '暂无可用地址'}", "INFO")
+
         self._server = None
         app_state.server = None
-        app_state.on_shutdown_request = lambda: self.root.after(0, self.stop_server)
-        app_state.on_chat_received = lambda text: self.root.after(0, self._on_chat_received, text)
+        app_state.on_shutdown_request = lambda: self.root.after(0, self._force_quit_from_tray)
+        app_state.on_chat_received = lambda entry: self.root.after(0, self._on_chat_received, entry)
         self.server_thread = threading.Thread(target=self._run_server, args=(port, sock), daemon=True)
         self.server_thread.start()
-        
-        self.start_button.configure(state="disabled")
-        self.stop_button.configure(state="normal")
-        self.status_text.configure(text="运行中", text_color="#27ae60")
+
         self.server_running = True
-        
-        self._show_qr_codes(self.urls)
+
+        if self.urls:
+            self._set_server_status("运行中", "#27ae60")
+            self._render_url_qr()
+        else:
+            self._set_server_status("无可用网络", "#e74c3c")
+            self._show_qr_placeholder()
+            logger.append("服务已启动，但当前没有可用的局域网地址", "WARN")
 
         self._tray.update_menu()
         self._tray.update_tooltip()
@@ -4015,22 +4199,19 @@ class ServerUI:
         self._server = None
         app_state.server = None
         app_state.on_shutdown_request = None
-        self.start_button.configure(state="normal")
-        self.stop_button.configure(state="disabled")
-        self.status_text.configure(text="已停止", text_color="#e74c3c")
+        self._set_server_status("异常，10 秒后重启", "#e74c3c")
         self._show_qr_placeholder()
         self._tray.update_menu()
         self._tray.update_tooltip()
-    
+        self.root.after(10000, self.start_server)
+
     def stop_server(self):
         if not self.server_running:
             return
 
         logger.append("正在停止服务...", "WARN")
         self.server_running = False
-        self.start_button.configure(state="disabled")
-        self.stop_button.configure(state="disabled")
-        self.status_text.configure(text="正在停止...", text_color=self.TEXT_SECONDARY)
+        self._set_server_status("正在停止", self.TEXT_SECONDARY)
 
         if self._server is not None:
             try:
@@ -4076,9 +4257,7 @@ class ServerUI:
             self.hotspot_started_by_us = False
 
     def _finish_stop_server(self):
-        self.start_button.configure(state="normal")
-        self.stop_button.configure(state="disabled")
-        self.status_text.configure(text="已停止", text_color="#e74c3c")
+        self._set_server_status("已停止", "#e74c3c")
         self._show_qr_placeholder()
         self._hide_net_warning()
         self._captive_hidden_ips.clear()
@@ -4086,6 +4265,9 @@ class ServerUI:
         logger.append("服务已停止", "INFO")
         self._tray.update_menu()
         self._tray.update_tooltip()
+        if getattr(self, "_restart_pending", False):
+            self._restart_pending = False
+            self.root.after(200, self.start_server)
     
     def _build_display_ips(self, hotspot_ip: str = "") -> list[str]:
         """根据 config.hotspot_enabled 构造应展示的本机 IP 列表。
@@ -4121,25 +4303,24 @@ class ServerUI:
         return local_ips
 
     def _refresh_url_display(self, hotspot_ip: str = ""):
-        """服务运行中依据当前配置刷新地址列表与二维码（不重启服务）。"""
+        """服务运行中依据当前配置刷新地址与二维码（不重启服务）。"""
         if not getattr(self, "server_running", False) or not getattr(self, "current_port", None):
             return
         local_ips = self._build_display_ips(hotspot_ip)
-        if not local_ips:
-            self.urls = []
-            self.url = ""
+        self.urls = [f"http://{ip}:{self.current_port}" for ip in local_ips]
+        self.url = self.urls[0] if self.urls else ""
+        if not self.urls:
             # 区分空列表的原因：全部地址被认证网络过滤隐藏，还是真的无可用地址
             if app_state.config.hide_captive_network and getattr(self, "_captive_hidden_ips", set()):
                 self._show_qr_captive_placeholder()
             else:
                 self._show_qr_placeholder()
-            self._tray.update_menu()
-            self._tray.update_tooltip()
-            self._check_captive_async()
-            return
-        self.urls = [f"http://{ip}:{self.current_port}" for ip in local_ips]
-        self.url = self.urls[0] if self.urls else ""
-        self._show_qr_codes(self.urls)
+            self.addr_label.configure(text="")
+            self.url_switch_btn.pack_forget()
+            self._set_server_status("无可用网络", "#e74c3c")
+        else:
+            self._render_url_qr()
+            self._set_server_status("运行中", "#27ae60")
         self._tray.update_menu()
         self._tray.update_tooltip()
         self._check_captive_async()
@@ -4150,53 +4331,64 @@ class ServerUI:
 
     def _show_qr_placeholder(self):
         self._reset_qr_container()
-        box = ctk.CTkFrame(self.qr_container, width=136, height=152, corner_radius=6, fg_color=("#f0f0f0", "#3a3a3a"))
-        box.pack(side=tk.LEFT)
+        box = ctk.CTkFrame(self.qr_container, width=164, height=130, corner_radius=6, fg_color=("#f0f0f0", "#3a3a3a"))
+        box.pack()
         box.pack_propagate(False)
-        ctk.CTkLabel(box, text="启动服务后\n显示二维码", text_color=self.TEXT_SECONDARY, font=ctk.CTkFont(family="Segoe UI", size=11)).place(relx=0.5, rely=0.5, anchor="center")
+        ctk.CTkLabel(box, text="暂无可用地址\n请检查网络连接", text_color=self.TEXT_SECONDARY, font=ctk.CTkFont(family="Segoe UI", size=11), justify="center").place(relx=0.5, rely=0.5, anchor="center")
 
     def _show_qr_captive_placeholder(self):
         """服务运行中，但所有展示地址都因认证网络 / 设备隔离被隐藏时的说明占位符。"""
         self._reset_qr_container()
-        box = ctk.CTkFrame(self.qr_container, width=210, height=152, corner_radius=6,
+        box = ctk.CTkFrame(self.qr_container, width=164, height=130, corner_radius=6,
                            fg_color=("#fff8e1", "#33291a"))
-        box.pack(side=tk.LEFT)
+        box.pack()
         box.pack_propagate(False)
         ctk.CTkLabel(
             box,
             text="当前网络需认证\n设备间无法互通\n请开启热点或切换网络",
             text_color=("#8a6d00", "#f0c36d"),
-            font=ctk.CTkFont(family="Segoe UI", size=11),
+            font=ctk.CTkFont(family="Segoe UI", size=10),
             justify="center").place(relx=0.5, rely=0.5, anchor="center")
-    
-    def _show_qr_codes(self, urls: list[str]):
+
+    def _render_url_qr(self):
+        """侧栏只展示一个访问地址的二维码，多地址时用切换按钮翻页。"""
         self._reset_qr_container()
+        urls = self.urls or []
+        if not urls:
+            self._show_qr_placeholder()
+            self.addr_label.configure(text="")
+            self.url_switch_btn.pack_forget()
+            return
+        self._url_index %= len(urls)
+        url = urls[self._url_index]
+        addr = url.split("//")[-1]
         hotspot_ip = getattr(self, "_display_hotspot_ip", "")
-        for url in urls:
-            addr = url.split("//")[-1]
-            ip = addr.split(":")[0]
-            suffix = "（热点）" if hotspot_ip and ip == hotspot_ip else ""
-            box = ctk.CTkFrame(self.qr_container, width=136, height=152, corner_radius=6, fg_color=("#f0f0f0", "#3a3a3a"))
-            box.pack(side=tk.LEFT, padx=(0, 10))
-            box.pack_propagate(False)
-            try:
-                qr_img = get_qr_image(url).resize((112, 112))
-                qr_ctk = ctk.CTkImage(light_image=qr_img, dark_image=qr_img, size=(112, 112))
-                lbl = ctk.CTkLabel(box, image=qr_ctk, text="")
-                lbl.image = qr_ctk
-                lbl.pack(pady=(6, 0))
-            except Exception as e:
-                logger.append(f"生成二维码失败: {e}", "ERROR")
-            addr_lbl = ctk.CTkLabel(
-                box,
-                text=f"{addr}{suffix}",
-                font=ctk.CTkFont(family="Segoe UI", size=11, weight="bold"),
-                text_color=self.TEXT_PRIMARY, cursor="hand2", wraplength=128,
-            )
-            addr_lbl.pack(pady=(4, 0))
-            addr_lbl.bind("<Button-1>", lambda e, u=url: self.copy_url(u))
-            self._bind_tooltip(addr_lbl, "点击复制到剪贴板")
-        logger.append(f"二维码已生成（共 {len(urls)} 个）", "SUCCESS")
+        suffix = "（热点）" if hotspot_ip and addr.split(":")[0] == hotspot_ip else ""
+        box = ctk.CTkFrame(self.qr_container, width=164, height=130, corner_radius=6, fg_color=("#f0f0f0", "#3a3a3a"))
+        box.pack()
+        box.pack_propagate(False)
+        try:
+            qr_img = get_qr_image(url).resize((112, 112))
+            qr_ctk = ctk.CTkImage(light_image=qr_img, dark_image=qr_img, size=(112, 112))
+            lbl = ctk.CTkLabel(box, image=qr_ctk, text="")
+            lbl.image = qr_ctk
+            lbl.pack(pady=(9, 0))
+            self._bind_tooltip(lbl, "手机扫码即可打开网页端")
+        except Exception as e:
+            logger.append(f"生成二维码失败: {e}", "ERROR")
+        self.addr_label.configure(text=f"{addr}{suffix}")
+        if len(urls) > 1:
+            self.url_switch_btn.configure(text=f"{self._url_index + 1}/{len(urls)}")
+            self.url_switch_btn.pack(side=tk.RIGHT)
+        else:
+            self.url_switch_btn.pack_forget()
+
+    def _cycle_url(self):
+        if len(self.urls or []) <= 1:
+            return
+        self._url_index = (self._url_index + 1) % len(self.urls)
+        self.url = self.urls[self._url_index]
+        self._render_url_qr()
 
     def _check_net_access_async(self):
         """后台检测网络类别，避免 PowerShell 调用阻塞界面。"""
@@ -4226,9 +4418,7 @@ class ServerUI:
             return
         aliases = "、".join(sorted({str(a.get("alias") or a.get("ip")) for a in public}))
         logger.append(f"网络「{aliases}」为公用网络，防火墙可能拦截手机访问", "WARN")
-        self._show_net_warning(
-            f"检测到「{aliases}」处于公用网络，Windows 防火墙默认拦截入站连接，"
-            f"手机端会表现为连接超时。点击「一键修复」将该网络设为专用并放行本程序。")
+        self._show_net_warning(f"「{aliases}」是公用网络，防火墙可能拦截手机访问，点「修复」放行")
 
     def _check_captive_async(self):
         """后台检测各展示地址是否处于需认证 / 设备隔离的网络，命中则隐藏该地址。"""
@@ -4297,24 +4487,68 @@ class ServerUI:
     def _on_save_text_toggle(self):
         app_state.config.save_text_as_file = self.save_text_var.get()
 
-    def _on_chat_received(self, text: str):
-        preview = text if len(text) <= 40 else text[:40] + "…"
+    def _refresh_cache_input_state(self):
+        state = "normal" if app_state.config.cache_clean_enabled else "disabled"
         try:
-            self._tray.notify(f"收到纸条: {preview}", f"{APP_NAME} - 新纸条")
+            self.cache_hours_entry.configure(state=state)
+        except Exception:
+            pass
+
+    def _on_cache_clean_toggle(self):
+        app_state.config.cache_clean_enabled = self.cache_clean_var.get()
+        self._refresh_cache_input_state()
+
+    def _on_cache_limit_changed(self):
+        try:
+            hours = int(self.cache_hours_var.get())
+        except ValueError:
+            hours = None
+        if hours is not None and 1 <= hours <= 720:
+            app_state.config.cache_clean_hours = hours
+        try:
+            max_mb = int(self.cache_max_var.get())
+        except ValueError:
+            max_mb = None
+        if max_mb is not None and 1 <= max_mb <= 1024 * 100:
+            app_state.config.cache_max_mb = max_mb
+
+    def _on_cache_limit_focus_out(self):
+        self._on_cache_limit_changed()
+        try:
+            hours = int(self.cache_hours_var.get())
+        except ValueError:
+            hours = 0
+        if not (1 <= hours <= 720):
+            self.cache_hours_var.set(str(app_state.config.cache_clean_hours))
+        try:
+            max_mb = int(self.cache_max_var.get())
+        except ValueError:
+            max_mb = 0
+        if not (1 <= max_mb <= 1024 * 100):
+            self.cache_max_var.set(str(app_state.config.cache_max_mb))
+
+    def _on_chat_received(self, entry: dict):
+        file_info = entry.get("file") if isinstance(entry, dict) else None
+        if file_info:
+            title = f"收到文件: {file_info.get('name', '')}"
+        else:
+            text = entry.get("text", "") if isinstance(entry, dict) else str(entry)
+            preview = text if len(text) <= 40 else text[:40] + "…"
+            title = f"收到纸条: {preview}"
+        try:
+            self._tray.notify(title, f"{APP_NAME} - 新消息")
         except Exception:
             pass
         self._refresh_chat_ui()
 
     def _show_net_warning(self, text: str):
-        if getattr(self, "_net_warn_dismissed", False):
-            return
         self._net_warn_label.configure(text=text)
         try:
             packed = bool(self._net_warn_card.pack_info())
         except Exception:
             packed = False
         if not packed:
-            self._net_warn_card.pack(fill=tk.X, pady=(0, 8), before=self._url_card)
+            self._net_warn_card.pack(fill=tk.X, pady=(0, 6), before=self._conn_status_row)
 
     def _hide_net_warning(self):
         try:
@@ -4322,16 +4556,12 @@ class ServerUI:
         except Exception:
             pass
 
-    def _dismiss_net_warning(self):
-        self._net_warn_dismissed = True
-        self._hide_net_warning()
-
     def _fix_net_access(self):
         indexes = list(getattr(self, "_net_fix_indexes", []))
         if not indexes or getattr(self, "_net_fix_busy", False):
             return
         self._net_fix_busy = True
-        self._net_fix_btn.configure(state="disabled", text="修复中...")
+        self._net_fix_btn.configure(state="disabled", text="修复中")
         threading.Thread(target=self._fix_net_access_thread, args=(indexes,), daemon=True).start()
 
     def _fix_net_access_thread(self, indexes):
@@ -4343,7 +4573,7 @@ class ServerUI:
 
     def _on_net_fix_done(self, ok: bool, detail: str):
         self._net_fix_busy = False
-        self._net_fix_btn.configure(state="normal", text="一键修复")
+        self._net_fix_btn.configure(state="normal", text="修复")
         if ok:
             logger.append(f"网络访问修复完成：{detail}", "SUCCESS")
             messagebox.showinfo("修复完成", detail or "网络已设为专用，手机应可正常访问")
@@ -4355,9 +4585,6 @@ class ServerUI:
     
     def _on_auto_update_toggle(self):
         app_state.config.auto_update_enabled = self.auto_update_var.get()
-    
-    def _on_auto_start_toggle(self):
-        app_state.config.auto_start_server = self.auto_start_var.get()
 
     def _on_auto_start_windows_toggle(self):
         enabled = self.auto_start_windows_var.get()
@@ -4418,6 +4645,7 @@ class ServerUI:
 
     def _force_quit_from_tray(self):
         self._net_watch_stop = True
+        self._cache_stop.set()
         self._signal_server_stop()
         self._tray.stop()
         try:
@@ -4447,10 +4675,14 @@ class ServerUI:
         if app_state.config.auto_update_enabled and self._should_check_update():
             threading.Thread(target=self._check_update_thread, daemon=True).start()
     
-    def _maybe_auto_start_server(self):
-        if app_state.config.auto_start_server and not self.server_running:
-            logger.append("已开启自动启动，正在启动服务...", "INFO")
-            self.start_server()
+    def _cache_clean_loop(self):
+        """启动后先清一次，之后每 10 分钟检查一次；清理逻辑本身是幂等的。"""
+        while not self._cache_stop.is_set():
+            try:
+                app_state.clean_cache()
+            except Exception as e:
+                logger.append(f"缓存清理异常: {e}", "WARN")
+            self._cache_stop.wait(600)
 
     def _start_network_watch(self):
         """启动网卡状态监听线程，用于同步系统侧手动开关热点等变化。"""
@@ -4498,9 +4730,8 @@ class ServerUI:
         self._captive_cache.clear()
         self._captive_hidden_ips.clear()
         self._captive_probe_ts = 0.0
-        self._refresh_main_hotspot_display()
+        self._refresh_hotspot_qr()
         self._refresh_url_display()
-        self._net_warn_dismissed = False
         self._net_check_ts = 0.0
         self._check_net_access_async()
 
@@ -5122,14 +5353,10 @@ class ServerUI:
             return
 
         self._net_watch_stop = True
-        if self.server_running:
-            if messagebox.askokcancel("确认", "服务正在运行，确定要退出吗？"):
-                self._signal_server_stop()
-                self._tray.stop()
-                self.root.destroy()
-        else:
-            self._tray.stop()
-            self.root.destroy()
+        self._cache_stop.set()
+        self._signal_server_stop()
+        self._tray.stop()
+        self.root.destroy()
 
 
 app = _make_upload_middleware(app)
@@ -5182,7 +5409,6 @@ def _activate_existing_window() -> bool:
 
 def main():
     parser = argparse.ArgumentParser(description='传纸条 · 局域网快传')
-    parser.add_argument('--dir', type=str, help='文件工作目录')
     parser.add_argument('--port', type=int, help='服务端口')
     args = parser.parse_args()
 
@@ -5195,10 +5421,7 @@ def main():
                 "如果主窗口已最小化到系统托盘，请点击托盘图标打开。"
             )
         return
-    
-    if args.dir:
-        app_state.config.save_directory = args.dir
-    
+
     if args.port:
         app_state.config.fixed_port_enabled = True
         app_state.config.fixed_port = args.port

@@ -187,7 +187,7 @@ class _CaptureJob:
         self.sizes: dict[str, tuple[int, int]] = {}
 
     def start(self) -> None:
-        self._later(600, self._step_service)
+        self._later(900, self._step_chat)
         self.ui.root.after(60000, self._on_timeout)
 
     def _later(self, ms: int, fn) -> None:
@@ -208,35 +208,25 @@ class _CaptureJob:
         print("[X] 截图超时，旧预览图保持不变")
         self.ui.root.quit()
 
-    def _step_service(self) -> None:
+    def _step_chat(self) -> None:
         self.hwnd = _top_hwnd(self.ui.root)
-        self.ui._show_page("service")
-        self.ui.start_server()
-        self._later(1200, self._shot_service)
-
-    def _shot_service(self) -> None:
         if not self.ui.server_running:
-            print("[!] 服务未能启动（未检测到局域网地址），服务页将显示未启动状态")
-        self._save("pic1.PNG", "服务页")
+            print("[!] 服务未能启动，侧栏二维码将显示占位提示")
         self.ui._show_page("chat")
-        self._later(400, self._shot_chat)
+        self._later(600, self._shot_chat)
 
     def _shot_chat(self) -> None:
-        self._save("pic2.PNG", "纸条页")
+        self._save("pic1.PNG", "纸条页")
         self.ui._show_page("settings")
         self._later(400, self._shot_settings)
 
     def _shot_settings(self) -> None:
-        self._save("pic3.PNG", "设置页")
-        self.ui.stop_server()
-        self._later(1600, self._shot_log)
-
-    def _shot_log(self) -> None:
+        self._save("pic2.PNG", "设置页")
         self.ui._show_page("log")
         self._later(400, self._shot_log_final)
 
     def _shot_log_final(self) -> None:
-        self._save("pic4.PNG", "日志页")
+        self._save("pic3.PNG", "日志页")
         PIC_DIR.mkdir(parents=True, exist_ok=True)
         for name in self.sizes:
             shutil.move(str(self.stage / name), str(PIC_DIR / name))
@@ -258,12 +248,19 @@ def main() -> int:
         _patch_app()
 
         config = app.ConfigManager(str(tmp_dir / "config.json"))
+        work_dir = tmp_dir / "work"
+        work_dir.mkdir(parents=True, exist_ok=True)
+        config.save_directory = str(work_dir)
         app.app_state.config = config
+
+        sample = work_dir / "旅行照片.jpg"
+        sample.write_bytes(b"\xff\xd8\xff\xe0" + b"\x00" * 96)
+
         base = time.time()
         demo = [
-            ("in", "在吗？刚才拍的照片发我一份", -180),
-            ("out", "发你了，在「服务」页的文件列表里点下载就行", -120),
-            ("in", "收到了，谢谢！", -60),
+            ("in", "在吗？刚才拍的照片发我一份", None, -180),
+            ("out", "", {"name": "旅行照片.jpg", "size": 102400}, -120),
+            ("in", "收到了，谢谢！", None, -60),
         ]
         app.app_state.chat_messages = [
             {
@@ -271,8 +268,9 @@ def main() -> int:
                 "direction": direction,
                 "text": text,
                 "time": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(base + offset)),
+                **({"file": file_info} if file_info else {}),
             }
-            for i, (direction, text, offset) in enumerate(demo)
+            for i, (direction, text, file_info, offset) in enumerate(demo)
         ]
         app.app_state._next_chat_id = len(app.app_state.chat_messages) + 1
 
