@@ -214,6 +214,14 @@ class SmokeTest:
         assert not re.search(r'url\(\s*["\']?https?://', text, re.I), \
             "首页 CSS 仍在引用外部资源"
 
+    def t_index_chat_features(self):
+        """网页聊天页应具备与桌面端一致的聚合、时间分隔、折叠与内联预览能力"""
+        _, _, body = self.req("GET", "/")
+        text = body.decode("utf-8", "ignore")
+        for marker in ("chat-time-sep", "chat-text-toggle", "chat-inline-img",
+                       "chatRenderEntries", "_chatExpandedTexts", "toggleChatBatch"):
+            assert marker in text, f"首页缺少聊天交互实现: {marker}"
+
     def t_static_pdfjs(self):
         status, _, body = self.req("GET", "/static/pdf/pdf.min.js")
         assert status == 200, f"本地 pdf.min.js 返回 {status}"
@@ -707,6 +715,7 @@ class SmokeTest:
             self.check("首页可访问", self.t_index)
             self.check("首页不依赖外网", self.t_index_offline)
             self.check("网页轮询间隔可配置", self.t_poll_interval)
+            self.check("网页聊天页交互", self.t_index_chat_features)
             self.check("本地 pdf.js 资源", self.t_static_pdfjs)
             self.check("服务状态接口", self.t_status)
             self.check("初始文件列表为空", self.t_files_empty)

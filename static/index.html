@@ -764,17 +764,6 @@
             -webkit-user-select: none;
             user-select: none;
         }
-        .chat-file {
-            display: flex;
-            align-items: center;
-            gap: 10px;
-            min-width: 180px;
-        }
-        .chat-file-icon {
-            flex: none;
-            font-size: 20px;
-            line-height: 1;
-        }
         .chat-file-info {
             flex: 1;
             min-width: 0;
@@ -806,12 +795,100 @@
             background: rgba(255, 255, 255, 0.18);
             color: #fff;
         }
+        .chat-file-row {
+            display: flex;
+            align-items: center;
+            gap: 8px;
+        }
+        .chat-file-thumb {
+            flex: none;
+            width: 34px;
+            height: 34px;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            border-radius: 4px;
+            overflow: hidden;
+            background: rgba(0, 0, 0, 0.06);
+        }
+        .chat-msg.out .chat-file-thumb {
+            background: rgba(255, 255, 255, 0.2);
+        }
+        .chat-file-thumb img {
+            width: 100%;
+            height: 100%;
+            object-fit: cover;
+        }
+        .chat-file-thumb .emoji-icon {
+            font-size: 16px;
+        }
+        .chat-file-row .chat-file-dl {
+            padding: 2px 8px;
+            font-size: 11px;
+        }
+        .chat-batch-head {
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            gap: 10px;
+            min-width: 190px;
+            cursor: pointer;
+            -webkit-user-select: none;
+            user-select: none;
+            -webkit-tap-highlight-color: transparent;
+        }
+        .chat-batch-title {
+            font-size: 13px;
+            font-weight: 600;
+            white-space: nowrap;
+        }
+        .chat-batch-body {
+            margin-top: 8px;
+            display: flex;
+            flex-direction: column;
+            gap: 6px;
+        }
         .chat-empty {
             margin: auto;
             color: var(--text-secondary);
             font-size: 13px;
             text-align: center;
         }
+        .chat-time-sep {
+            display: flex;
+            justify-content: center;
+            margin: 10px 0 4px;
+        }
+        .chat-time-sep span {
+            padding: 2px 10px;
+            border-radius: 8px;
+            background: var(--bg-hover);
+            color: var(--text-secondary);
+            font-size: 11px;
+            -webkit-user-select: none;
+            user-select: none;
+        }
+        .chat-inline-img {
+            display: block;
+            max-width: 220px;
+            max-height: 180px;
+            border-radius: 6px;
+            margin-bottom: 6px;
+            cursor: pointer;
+        }
+        .chat-text-toggle {
+            display: block;
+            margin-top: 4px;
+            padding: 0;
+            border: none;
+            background: transparent;
+            color: var(--accent);
+            font-size: 12px;
+            font-family: inherit;
+            cursor: pointer;
+        }
+        .chat-msg.out .chat-text-toggle { color: rgba(255, 255, 255, 0.85); }
+        .chat-text-gap { height: 6px; }
         .chat-input-bar {
             display: flex;
             gap: 8px;
@@ -1013,60 +1090,52 @@
             });
         }
 
-        function createChatRow(m) {
-            const out = m.direction === 'in';
+        function createChatTextGroup(g) {
+            const out = g.msgs[0].direction === 'in';
             const row = document.createElement('div');
             row.className = 'chat-msg ' + (out ? 'out' : 'in');
-            row.dataset.chatId = String(m.id);
+            row.dataset.chatKey = g.domKey;
             const bubble = document.createElement('div');
             bubble.className = 'chat-bubble';
+            const t = g.msgs[0].time || '';
             const meta = document.createElement('div');
             meta.className = 'chat-meta';
-            meta.textContent = (out ? '我' : '主机') + (m.time ? ' · ' + m.time.slice(11) : '');
+            meta.textContent = (out ? '我' : '主机') + (t ? ' · ' + t.slice(11, 16) : '');
             bubble.appendChild(meta);
 
-            if (m.file && m.file.name) {
-                const name = m.file.name;
-                const fileBox = document.createElement('div');
-                fileBox.className = 'chat-file';
-                const icon = document.createElement('span');
-                icon.className = 'chat-file-icon';
-                icon.textContent = getFileIcon(name);
-                const info = document.createElement('div');
-                info.className = 'chat-file-info';
-                const nameEl = document.createElement('div');
-                nameEl.className = 'chat-file-name';
-                nameEl.textContent = name;
-                const sizeEl = document.createElement('div');
-                sizeEl.className = 'chat-file-size';
-                sizeEl.textContent = formatFileSize(m.file.size || 0) + (m.file.deleted ? ' · 已删除' : '');
-                info.appendChild(nameEl);
-                info.appendChild(sizeEl);
-                if (!m.file.deleted) {
-                    const dl = document.createElement('a');
-                    dl.className = 'chat-file-dl';
-                    dl.href = '/download/' + encodeURIComponent(name);
-                    dl.textContent = '下载';
-                    fileBox.appendChild(dl);
+            g.msgs.forEach(function (m, i) {
+                const full = m.text || '';
+                if (i > 0) {
+                    const gap = document.createElement('div');
+                    gap.className = 'chat-text-gap';
+                    bubble.appendChild(gap);
                 }
-                fileBox.appendChild(icon);
-                fileBox.appendChild(info);
-                bubble.appendChild(fileBox);
-                row.appendChild(bubble);
-                return row;
-            }
+                const txt = document.createElement('div');
+                txt.className = 'chat-text';
+                const expanded = _chatExpandedTexts.has(m.id);
+                txt.textContent = (expanded || !chatNeedsCollapse(full)) ? full : chatCollapseText(full);
+                bubble.appendChild(txt);
+                if (chatNeedsCollapse(full)) {
+                    const toggle = document.createElement('button');
+                    toggle.type = 'button';
+                    toggle.className = 'chat-text-toggle';
+                    toggle.textContent = expanded ? '收起' : '展开全文';
+                    toggle.addEventListener('click', function (e) {
+                        e.stopPropagation();
+                        toggleChatText(m.id);
+                    });
+                    bubble.appendChild(toggle);
+                }
+            });
 
-            const txt = document.createElement('div');
-            txt.className = 'chat-text';
-            txt.textContent = m.text || '';
-            bubble.appendChild(txt);
             const btn = document.createElement('button');
             btn.type = 'button';
             btn.className = 'chat-copy-btn';
             btn.textContent = '复制';
+            const joined = g.msgs.map(function (m) { return m.text || ''; }).join('\n');
             btn.addEventListener('click', function (e) {
                 e.stopPropagation();
-                copyChatText(m.text || '', btn);
+                copyChatText(joined, btn);
             });
             if (out) {
                 row.appendChild(btn);
@@ -1076,6 +1145,263 @@
                 row.appendChild(btn);
             }
             return row;
+        }
+
+        function createChatFileMsg(m) {
+            const out = m.direction === 'in';
+            const row = document.createElement('div');
+            row.className = 'chat-msg ' + (out ? 'out' : 'in');
+            row.dataset.chatKey = m.domKey;
+            const bubble = document.createElement('div');
+            bubble.className = 'chat-bubble';
+            const meta = document.createElement('div');
+            meta.className = 'chat-meta';
+            meta.textContent = (out ? '我' : '主机') + (m.time ? ' · ' + m.time.slice(11, 16) : '');
+            bubble.appendChild(meta);
+            const name = (m.file && m.file.name) || '';
+            const ext = name.split('.').pop().toLowerCase();
+            if (name && !m.file.deleted && _CHAT_THUMB_EXTS.includes(ext)) {
+                const img = document.createElement('img');
+                img.className = 'chat-inline-img';
+                img.src = '/thumbnail/' + encodeURIComponent(name);
+                img.alt = name;
+                img.loading = 'lazy';
+                img.addEventListener('click', function () {
+                    previewFile(name, '/preview/' + encodeURIComponent(name));
+                });
+                bubble.appendChild(img);
+            }
+            bubble.appendChild(renderChatFileRow(m));
+            row.appendChild(bubble);
+            return row;
+        }
+
+        function toggleChatText(id) {
+            if (_chatExpandedTexts.has(id)) _chatExpandedTexts.delete(id);
+            else _chatExpandedTexts.add(id);
+            renderChat(_chatMessages);
+        }
+
+        const _expandedBatches = new Set();
+        const _CHAT_THUMB_EXTS = ['jpg', 'jpeg', 'png', 'gif', 'bmp', 'webp', 'ico'];
+        const _CHAT_PREVIEW_EXTS = _CHAT_THUMB_EXTS.concat(['pdf', 'mp4', 'webm', 'mov', 'm4v', 'ogv']);
+        const _chatExpandedTexts = new Set();
+        const _CHAT_GROUP_GAP = 180;
+        const _CHAT_TIME_SEP_GAP = 300;
+        const _CHAT_TEXT_MAX_LINES = 12;
+        const _CHAT_TEXT_MAX_CHARS = 600;
+
+        function chatTs(m) {
+            const t = (m && m.time) || '';
+            const parts = t.split(/[- :]/);
+            if (parts.length < 6) return null;
+            const d = new Date(+parts[0], +parts[1] - 1, +parts[2], +parts[3], +parts[4], +parts[5]);
+            const ms = d.getTime();
+            return isNaN(ms) ? null : Math.floor(ms / 1000);
+        }
+
+        function chatTimeLabel(t) {
+            const parts = (t || '').split(/[- :]/);
+            if (parts.length < 6) return t || '';
+            const d = new Date(+parts[0], +parts[1] - 1, +parts[2], +parts[3], +parts[4], +parts[5]);
+            const now = new Date();
+            const pad = function (n) { return (n < 10 ? '0' : '') + n; };
+            const hm = pad(d.getHours()) + ':' + pad(d.getMinutes());
+            if (d.toDateString() === now.toDateString()) return hm;
+            const y = new Date(now.getFullYear(), now.getMonth(), now.getDate() - 1);
+            if (d.toDateString() === y.toDateString()) return '昨天 ' + hm;
+            if (d.getFullYear() === now.getFullYear()) return (d.getMonth() + 1) + '月' + d.getDate() + '日 ' + hm;
+            return d.getFullYear() + '年' + (d.getMonth() + 1) + '月' + d.getDate() + '日 ' + hm;
+        }
+
+        function chatNeedsCollapse(text) {
+            if (!text) return false;
+            if (text.length > _CHAT_TEXT_MAX_CHARS) return true;
+            return text.split('\n').length > _CHAT_TEXT_MAX_LINES;
+        }
+
+        function chatCollapseText(text) {
+            const lines = text.split('\n');
+            if (lines.length > _CHAT_TEXT_MAX_LINES) {
+                return lines.slice(0, _CHAT_TEXT_MAX_LINES).join('\n') + '\n…';
+            }
+            if (text.length > _CHAT_TEXT_MAX_CHARS) return text.slice(0, _CHAT_TEXT_MAX_CHARS) + '…';
+            return text;
+        }
+
+        function renderChatFileRow(m) {
+            const name = m.file.name;
+            const deleted = !!m.file.deleted;
+            const row = document.createElement('div');
+            row.className = 'chat-file-row';
+            const thumb = document.createElement('div');
+            thumb.className = 'chat-file-thumb';
+            const icon = getFileIcon(name);
+            const ext = name.split('.').pop().toLowerCase();
+            if (!deleted && _CHAT_THUMB_EXTS.includes(ext)) {
+                const img = document.createElement('img');
+                img.src = '/thumbnail/' + encodeURIComponent(name);
+                img.loading = 'lazy';
+                img.alt = name;
+                img.onerror = function () {
+                    thumb.innerHTML = '<span class="emoji-icon">' + icon + '</span>';
+                };
+                thumb.appendChild(img);
+            } else {
+                thumb.innerHTML = '<span class="emoji-icon">' + icon + '</span>';
+            }
+            const info = document.createElement('div');
+            info.className = 'chat-file-info';
+            const nameEl = document.createElement('div');
+            nameEl.className = 'chat-file-name';
+            nameEl.textContent = name;
+            const sizeEl = document.createElement('div');
+            sizeEl.className = 'chat-file-size';
+            sizeEl.textContent = formatFileSize(m.file.size || 0) + (deleted ? ' · 已删除' : '');
+            info.appendChild(nameEl);
+            info.appendChild(sizeEl);
+            if (!deleted && _CHAT_PREVIEW_EXTS.includes(ext)) {
+                thumb.style.cursor = 'pointer';
+                thumb.addEventListener('click', function () {
+                    previewFile(name, '/preview/' + encodeURIComponent(name));
+                });
+            }
+            row.appendChild(thumb);
+            row.appendChild(info);
+            if (!deleted) {
+                const dl = document.createElement('a');
+                dl.className = 'chat-file-dl';
+                dl.href = '/download/' + encodeURIComponent(name);
+                dl.textContent = '下载';
+                row.appendChild(dl);
+            }
+            return row;
+        }
+
+        function groupChat(messages) {
+            const groups = [];
+            messages.forEach(function (m) {
+                const f = m.file;
+                const ts = chatTs(m);
+                if (!f || !f.name) {
+                    const last = groups[groups.length - 1];
+                    if (last && last.kind === 'text' && last.direction === m.direction
+                        && ts !== null && last.lastTs !== null
+                        && ts >= last.lastTs && ts - last.lastTs <= _CHAT_GROUP_GAP) {
+                        last.msgs.push(m);
+                        last.lastTs = ts;
+                        return;
+                    }
+                    groups.push({ kind: 'text', direction: m.direction, msgs: [m], lastTs: ts });
+                    return;
+                }
+                const batch = f.batch || '';
+                const last = groups[groups.length - 1];
+                if (batch && last && last.kind === 'files' && last.batch === batch) {
+                    last.msgs.push(m);
+                    return;
+                }
+                groups.push({ kind: 'files', batch: batch, msgs: [m] });
+            });
+            groups.forEach(function (g) {
+                g.key = g.msgs.map(function (m) { return m.id; }).join(',');
+            });
+            return groups;
+        }
+
+        function chatRenderEntries(messages) {
+            const entries = [];
+            let prevTs = null;
+            groupChat(messages).forEach(function (g) {
+                const firstTs = chatTs(g.msgs[0]);
+                if (firstTs !== null && (prevTs === null || firstTs - prevTs >= _CHAT_TIME_SEP_GAP)) {
+                    entries.push({ kind: 'sep', key: 'sep:' + firstTs, label: chatTimeLabel(g.msgs[0].time) });
+                }
+                const lastTs = chatTs(g.msgs[g.msgs.length - 1]);
+                if (lastTs !== null) prevTs = lastTs;
+
+                if (g.kind === 'files' && g.msgs.length > 1) {
+                    g.batchKey = g.batch || g.key;
+                    g.expanded = _expandedBatches.has(g.batchKey) || g.msgs.length <= 3;
+                    const deleted = g.msgs.filter(function (m) { return m.file && m.file.deleted; }).length;
+                    g.domKey = 'f:' + g.batchKey + ':' + g.msgs.length + ':' + (g.expanded ? 1 : 0) + ':' + deleted;
+                    entries.push({ kind: 'files', group: g });
+                    return;
+                }
+                if (g.kind === 'files') {
+                    const m = g.msgs[0];
+                    m.domKey = 'm:' + m.id + ':' + (m.file && m.file.deleted ? 1 : 0);
+                    entries.push({ kind: 'filemsg', msg: m });
+                    return;
+                }
+                const flags = g.msgs.filter(function (m) { return _chatExpandedTexts.has(m.id); })
+                    .map(function (m) { return m.id; }).join('|');
+                g.domKey = 't:' + g.key + ':' + flags;
+                entries.push({ kind: 'text', group: g });
+            });
+            return entries;
+        }
+
+        function createChatEntry(en) {
+            if (en.kind === 'sep') {
+                const row = document.createElement('div');
+                row.className = 'chat-time-sep';
+                row.dataset.chatKey = en.key;
+                const pill = document.createElement('span');
+                pill.textContent = en.label;
+                row.appendChild(pill);
+                return row;
+            }
+            if (en.kind === 'files') return createChatFilesCard(en.group);
+            if (en.kind === 'filemsg') return createChatFileMsg(en.msg);
+            return createChatTextGroup(en.group);
+        }
+
+        function createChatFilesCard(g) {
+            const out = g.msgs[0].direction === 'in';
+            const row = document.createElement('div');
+            row.className = 'chat-msg ' + (out ? 'out' : 'in');
+            row.dataset.chatKey = g.domKey;
+            const bubble = document.createElement('div');
+            bubble.className = 'chat-bubble';
+            const meta = document.createElement('div');
+            meta.className = 'chat-meta';
+            const t = g.msgs[0].time || '';
+            meta.textContent = (out ? '我' : '主机') + (t ? ' · ' + t.slice(11, 16) : '');
+            bubble.appendChild(meta);
+
+            const expanded = !!g.expanded;
+            const total = g.msgs.reduce(function (s, m) { return s + (m.file.size || 0); }, 0);
+            const head = document.createElement('div');
+            head.className = 'chat-batch-head';
+            const title = document.createElement('span');
+            title.className = 'chat-batch-title';
+            title.textContent = (expanded ? '▾ ' : '▸ ') + g.msgs.length + ' 个文件 · ' + formatFileSize(total);
+            head.appendChild(title);
+            if (g.batch) {
+                const dl = document.createElement('a');
+                dl.className = 'chat-file-dl';
+                dl.href = '/download_all?batch=' + encodeURIComponent(g.batch);
+                dl.textContent = '打包下载';
+                dl.addEventListener('click', function (e) { e.stopPropagation(); });
+                head.appendChild(dl);
+            }
+            head.addEventListener('click', function () { toggleChatBatch(g.batchKey); });
+            bubble.appendChild(head);
+            if (expanded) {
+                const body = document.createElement('div');
+                body.className = 'chat-batch-body';
+                g.msgs.forEach(function (m) { body.appendChild(renderChatFileRow(m)); });
+                bubble.appendChild(body);
+            }
+            row.appendChild(bubble);
+            return row;
+        }
+
+        function toggleChatBatch(batchKey) {
+            if (_expandedBatches.has(batchKey)) _expandedBatches.delete(batchKey);
+            else _expandedBatches.add(batchKey);
+            renderChat(_chatMessages);
         }
 
         function chatNearBottom(box) {
@@ -1095,21 +1421,21 @@
             const emptyEl = box.querySelector('.chat-empty');
             if (emptyEl) emptyEl.remove();
 
-            const ids = messages.map(function (m) { return String(m.id); });
-            const idSet = new Set(ids);
-            Array.prototype.slice.call(box.querySelectorAll('.chat-msg')).forEach(function (row) {
-                if (!idSet.has(row.dataset.chatId)) row.remove();
+            const entries = chatRenderEntries(messages);
+            const keySet = new Set(entries.map(function (en) { return en.domKey || en.key; }));
+            Array.prototype.slice.call(box.querySelectorAll('[data-chat-key]')).forEach(function (row) {
+                if (!keySet.has(row.dataset.chatKey)) row.remove();
             });
 
-            const remaining = Array.prototype.slice.call(box.querySelectorAll('.chat-msg'));
+            const remaining = Array.prototype.slice.call(box.querySelectorAll('[data-chat-key]'));
             let cursor = 0;
-            messages.forEach(function (m) {
-                const id = String(m.id);
-                if (cursor < remaining.length && remaining[cursor].dataset.chatId === id) {
+            entries.forEach(function (en) {
+                const key = en.domKey || en.key;
+                if (cursor < remaining.length && remaining[cursor].dataset.chatKey === key) {
                     cursor++;
                     return;
                 }
-                const row = createChatRow(m);
+                const row = createChatEntry(en);
                 const ref = cursor < remaining.length ? remaining[cursor] : null;
                 box.insertBefore(row, ref);
                 remaining.splice(cursor, 0, row);
