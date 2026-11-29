@@ -249,6 +249,7 @@
             text-overflow: ellipsis;
             display: -webkit-box;
             -webkit-line-clamp: 2;
+            line-clamp: 2;
             -webkit-box-orient: vertical;
             word-break: break-all;
             line-height: 1.3;
@@ -322,6 +323,7 @@
             text-overflow: ellipsis;
             display: -webkit-box;
             -webkit-line-clamp: 2;
+            line-clamp: 2;
             -webkit-box-orient: vertical;
             word-break: break-all;
             line-height: 1.3;
@@ -441,6 +443,37 @@
             display: flex;
             gap: 6px;
             justify-content: flex-end;
+        }
+        .file-area .file-list li.file-batch-header {
+            grid-column: 1 / -1;
+            display: flex;
+            flex-direction: row;
+            align-items: center;
+            justify-content: space-between;
+            gap: 8px;
+            padding: 5px 12px;
+            background: var(--bg-content);
+            border-bottom: none;
+            text-align: left;
+            font-size: 11px;
+            font-weight: 600;
+            color: var(--text-secondary);
+            cursor: default;
+        }
+        .file-area .file-list li.file-batch-header:hover {
+            background: var(--bg-content);
+        }
+        .file-batch-header button {
+            padding: 2px 10px;
+            border-radius: 2px;
+            border: 1px solid var(--border);
+            background: var(--bg-card);
+            color: var(--accent);
+            font-size: 11px;
+            cursor: pointer;
+        }
+        .file-batch-header button:hover {
+            background: var(--accent-active-bg);
         }
         .file-list-header {
             display: grid;
@@ -840,13 +873,10 @@
                         <span style="color:var(--text-secondary);font-size:12px;">主机中的文件</span>
                         <span style="color:var(--accent);font-size:20px;font-weight:600;margin-left:8px;" id="fileCount">0</span>
                     </div>
-                    <button class="btn btn-secondary" id="downloadAllBtn" onclick="downloadAll()" style="display:none;">
-                        全部下载到本设备
-                    </button>
                 </div>
 
                 <div class="alert alert-info" style="margin-bottom:16px;">
-                    提示：这里显示主机缓存目录中的全部文件，点击图标/文件名可预览，点击下载保存到本设备
+                    提示：这里显示主机缓存目录中的全部文件，点击图标/文件名可预览，点击下载保存到本设备；一次发送的多个文件会归为一组，可整组打包下载
                 </div>
 
                 <div class="view-switcher">
@@ -1140,7 +1170,7 @@
                 const data = await resp.json();
                 if (resp.ok) {
                     input.value = '';
-                    status.textContent = '已发送' + (data.saved_file ? `，并保存为 ${data.saved_file}` : '');
+                    status.textContent = '已发送';
                     status.style.color = '#27ae60';
                     await loadChat();
                     const box = document.getElementById('chatBox');
@@ -1186,6 +1216,7 @@
         async function handleFiles(files) {
             if (!files || files.length === 0) return;
             const status = document.getElementById('chatSendStatus');
+            const batch = newBatchId();
             let okCount = 0;
 
             for (let i = 0; i < files.length; i++) {
@@ -1195,7 +1226,7 @@
 
                 const ok = await new Promise((resolve) => {
                     const xhr = new XMLHttpRequest();
-                    xhr.open('POST', `/upload?filename=${encodeURIComponent(file.name)}&size=${file.size}`);
+                    xhr.open('POST', `/upload?filename=${encodeURIComponent(file.name)}&size=${file.size}&batch=${encodeURIComponent(batch)}`);
                     xhr.setRequestHeader('Content-Type', 'application/octet-stream');
 
                     xhr.upload.addEventListener('progress', (e) => {
@@ -1317,15 +1348,12 @@
                 cachedFiles = data.files || [];
 
                 const fileCount = document.getElementById('fileCount');
-                const downloadAllBtn = document.getElementById('downloadAllBtn');
 
                 fileCount.textContent = cachedFiles.length;
 
                 if (cachedFiles.length === 0) {
                     document.getElementById('fileList').innerHTML = '<li class="file-empty">暂无可用文件</li>';
-                    downloadAllBtn.style.display = 'none';
                 } else {
-                    downloadAllBtn.style.display = 'inline-block';
                     renderFileList();
                 }
             } catch (error) {
@@ -1436,12 +1464,42 @@
             return `<span class="emoji-icon">${icon}</span>`;
         }
 
+        function newBatchId() {
+            return Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 8);
+        }
+
+        function groupFilesByBatch(files) {
+            const groups = [];
+            for (const f of files) {
+                const batch = f.batch || '';
+                const last = groups[groups.length - 1];
+                if (batch && last && last.batch === batch) {
+                    last.files.push(f);
+                    continue;
+                }
+                groups.push({ batch: batch, files: [f] });
+            }
+            return groups;
+        }
+
+        function batchHeaderHtml(group) {
+            if (!group.batch || group.files.length < 2) return '';
+            const total = group.files.reduce((sum, f) => sum + (f.size || 0), 0);
+            const argBatch = jsStr(group.batch);
+            return `<li class="file-batch-header">
+                <span>本次 ${group.files.length} 个文件 · ${formatFileSize(total)}</span>
+                <button onclick="downloadBatch('${argBatch}')">打包下载</button>
+            </li>`;
+        }
+
         function renderFileList() {
             const fileList = document.getElementById('fileList');
             if (cachedFiles.length === 0) {
                 fileList.innerHTML = '<li class="file-empty">暂无可用文件</li>';
                 return;
             }
+
+            const groups = groupFilesByBatch(cachedFiles);
 
             if (currentView === 'details') {
                 fileList.innerHTML = `
@@ -1452,7 +1510,7 @@
                         <span>修改时间</span>
                         <span style="text-align:right;">操作</span>
                     </li>
-                ` + cachedFiles.map(file => {
+                ` + groups.map(group => batchHeaderHtml(group) + group.files.map(file => {
                     const size = formatFileSize(file.size);
                     const date = formatDate(file.mtime);
                     const previewUrl = file.preview_link || `/preview/${encodeURIComponent(file.name)}`;
@@ -1471,14 +1529,14 @@
                             <button class="btn-delete" onclick="deleteFile('${argName}')" title="删除">删除</button>
                         </span>
                     </li>`;
-                }).join('');
+                }).join('')).join('');
                 generateAsyncThumbs(fileList);
                 return;
             }
 
             const dlText = '下载';
             const delText = '删除';
-            fileList.innerHTML = cachedFiles.map(file => {
+            fileList.innerHTML = groups.map(group => batchHeaderHtml(group) + group.files.map(file => {
                 const size = formatFileSize(file.size);
                 const previewUrl = file.preview_link || `/preview/${encodeURIComponent(file.name)}`;
                 const argName = jsStr(file.name);
@@ -1495,7 +1553,7 @@
                         <button class="btn-delete" onclick="deleteFile('${argName}')" title="删除">${delText}</button>
                     </span>
                 </li>`;
-            }).join('');
+            }).join('')).join('');
             generateAsyncThumbs(fileList);
         }
 
@@ -1734,8 +1792,8 @@
             }
         }
 
-        async function downloadAll() {
-            window.location.href = '/download_all';
+        function downloadBatch(batch) {
+            window.location.href = `/download_all?batch=${encodeURIComponent(batch)}`;
         }
 
         // 页面加载时从服务器获取保存的视图并刷新文件列表

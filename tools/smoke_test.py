@@ -14,6 +14,7 @@ import argparse
 import http.client
 import io
 import json
+import os
 import re
 import shutil
 import socket
@@ -77,12 +78,10 @@ class SmokeTest:
         self.work = self.tmp / "work"
         self.work.mkdir(parents=True, exist_ok=True)
 
-        # 导入 chuanzhitiao 会立刻创建 AppState 并检查工作目录，
-        # 这里先把仓库 config.json 临时指向隔离目录，导入完成后再还原原内容
-        (REPO_ROOT / "config.json").write_text(
-            json.dumps({"save_directory": str(self.work)}, ensure_ascii=False),
-            encoding="utf-8",
-        )
+        # 导入 chuanzhitiao 会立刻创建 AppState 并建工作目录。
+        # 用 CZT_CONFIG_DIR 把配置目录整体挪进临时目录，导入过程就不会碰仓库里的
+        # config.json / chat_history.json，也不会在仓库根建 work/。
+        os.environ["CZT_CONFIG_DIR"] = str(self.tmp)
 
         import chuanzhitiao as czt
 
@@ -178,8 +177,11 @@ class SmokeTest:
             payload = None
         return status, payload
 
-    def upload_stream(self, filename, data):
-        query = urllib.parse.urlencode({"filename": filename, "size": len(data)})
+    def upload_stream(self, filename, data, batch=""):
+        params = {"filename": filename, "size": len(data)}
+        if batch:
+            params["batch"] = batch
+        query = urllib.parse.urlencode(params)
         status, hdrs, raw = self.req(
             "POST", f"/upload?{query}", data,
             {"Content-Type": "application/octet-stream"})
@@ -289,9 +291,9 @@ class SmokeTest:
     def t_chat(self):
         status, payload, _ = self.jreq("POST", "/api/chat", {"text": "smoke 你好"})
         assert status == 200, f"发纸条返回 {status}: {payload}"
-        saved = payload.get("saved_file")
-        assert saved, f"纸条未按配置保存为文件: {payload}"
-        assert (self.work / saved).exists(), f"纸条文件不存在: {saved}"
+        assert "saved_file" not in payload, f"纸条不应再落 .txt: {payload}"
+        assert not any(n.startswith("纸条_") for n in self.file_names()), \
+            "工作目录里出现了纸条 .txt 文件"
 
         status, payload, _ = self.jreq("GET", "/api/chat")
         assert status == 200, f"拉取聊天返回 {status}"
@@ -338,36 +340,92 @@ class SmokeTest:
         assert payload["reset"] is True, f"清空聊天后未返回 reset 标记: {payload}"
 
     def t_cache_clean(self):
-        """按保留时长删过期文件、按总量上限从最旧开始删，并把聊天引用标记失效"""
+        """超容量上限时从最旧的文件开始删并标记引用失效；上限为 0 时一个都不删"""
         import os
         cfg = self.czt.app_state.config
-        old = (cfg.cache_clean_enabled, cfg.cache_clean_hours, cfg.cache_max_mb)
+        old = (cfg.cache_limit_value, cfg.cache_limit_unit)
         try:
-            cfg.cache_clean_enabled = True
-            cfg.cache_clean_hours = 1
-            cfg.cache_max_mb = 1024 * 100
-
+            cfg.cache_limit_unit = "GB"
+            cfg.cache_limit_value = 100
             old_path = self.work / "old_cache.bin"
             old_path.write_bytes(b"old!")
             ts = time.time() - 2 * 3600
             os.utime(old_path, (ts, ts))
             self.czt.app_state.send_outgoing_chat("", {"name": "old_cache.bin", "size": 4})
 
+            cfg.cache_limit_value = 0
             self.czt.app_state.clean_cache()
-            assert not old_path.exists(), "超过保留时长的缓存文件未被清理"
+            assert old_path.exists(), "上限为 0 时不应删除任何缓存文件"
+
+            cfg.cache_limit_unit = "MB"
+            cfg.cache_limit_value = 1
+            self.czt.app_state.clean_cache()
+            assert not old_path.exists(), "超出容量上限后最旧的缓存文件未被清理"
             msgs = self.czt.app_state.chat_messages
             assert any(m.get("file", {}).get("name") == "old_cache.bin"
                        and m["file"].get("deleted") is True for m in msgs), \
                 "被清理文件的聊天引用未标记失效"
-
-            cfg.cache_clean_hours = 720
-            cfg.cache_max_mb = 1
-            self.czt.app_state.clean_cache()
             total = sum(p.stat().st_size for p in self.work.iterdir()
                         if p.is_file() and not p.name.startswith("."))
             assert total <= 1024 * 1024, f"缓存总量未降到上限内: {total}"
         finally:
-            cfg.cache_clean_enabled, cfg.cache_clean_hours, cfg.cache_max_mb = old
+            cfg.cache_limit_value, cfg.cache_limit_unit = old
+
+    def t_chat_deleted_persist(self):
+        """deleted 标记要能跨重启保留；工作目录里已不存在的文件引用要自愈标记失效"""
+        st = self.czt.app_state
+        st.clear_chat()
+        st.send_outgoing_chat("", {"name": "persist.bin", "size": 4})
+        st.mark_file_deleted("persist.bin")
+
+        st._load_chat()
+        persist = [m["file"] for m in st.chat_messages
+                   if isinstance(m.get("file"), dict) and m["file"]["name"] == "persist.bin"]
+        assert persist and persist[0].get("deleted") is True, f"重载后 deleted 标记丢失: {persist}"
+
+        st.send_outgoing_chat("", {"name": "ghost.bin", "size": 4})
+        st._heal_chat_file_refs()
+        ghost = [m["file"] for m in st.chat_messages
+                 if isinstance(m.get("file"), dict) and m["file"]["name"] == "ghost.bin"]
+        assert ghost and ghost[0].get("deleted") is True, f"不存在的文件引用未被自愈标记: {ghost}"
+
+    def t_config_migrate(self):
+        """旧版自定义工作目录应被迁移回固定 work/，且只改指向、不搬文件"""
+        import os
+        legacy = self.tmp / "legacy_config.json"
+        legacy.write_text(json.dumps({"save_directory": "E:/图片"}, ensure_ascii=False),
+                          encoding="utf-8")
+        cfg = self.czt.ConfigManager(str(legacy))
+        default_dir = str(self.czt._config_dir() / "work")
+        assert os.path.normcase(os.path.abspath(cfg.save_directory)) == \
+            os.path.normcase(os.path.abspath(default_dir)), \
+            f"旧工作目录未被迁移: {cfg.save_directory}"
+        saved = json.loads(legacy.read_text(encoding="utf-8"))
+        assert saved["save_directory"] == default_dir, f"迁移结果未落盘: {saved['save_directory']}"
+
+    def t_config_migrate_cache_limit(self):
+        """旧版「自动清理 + 保留时长 + MB 上限」折算成单一的容量上限；关闭自动清理折算成 0"""
+        legacy = self.tmp / "legacy_cache.json"
+        legacy.write_text(json.dumps({
+            "cache_clean_enabled": True, "cache_clean_hours": 24, "cache_max_mb": 2048,
+            "max_file_size_mb": 500, "save_text_as_file": True,
+        }, ensure_ascii=False), encoding="utf-8")
+        cfg = self.czt.ConfigManager(str(legacy))
+        assert cfg.cache_limit_value == 2048 and cfg.cache_limit_unit == "MB", \
+            f"旧容量上限未迁移: {cfg.cache_limit_value}{cfg.cache_limit_unit}"
+        assert cfg.cache_limit_bytes == 2048 * 1024 ** 2, f"上限字节数换算错误: {cfg.cache_limit_bytes}"
+        saved = json.loads(legacy.read_text(encoding="utf-8"))
+        assert "cache_clean_hours" not in saved and "cache_max_mb" not in saved, \
+            f"旧配置项未清理: {sorted(saved)}"
+        assert "max_file_size_mb" not in saved, f"已并入缓存的单文件上限未清理: {sorted(saved)}"
+        assert "save_text_as_file" not in saved, f"已移除的纸条落盘开关未清理: {sorted(saved)}"
+
+        legacy.write_text(json.dumps({
+            "cache_clean_enabled": False, "cache_clean_hours": 24, "cache_max_mb": 2048,
+        }, ensure_ascii=False), encoding="utf-8")
+        cfg = self.czt.ConfigManager(str(legacy))
+        assert cfg.cache_limit_value == 0, f"关闭自动清理应折算为 0: {cfg.cache_limit_value}"
+        assert cfg.cache_limit_bytes == 0, "上限为 0 时字节数应为 0（不清理）"
 
     def t_traversal(self):
         status, _, _ = self.jreq("DELETE", "/files/..%2Fconfig.json")
@@ -376,7 +434,10 @@ class SmokeTest:
         assert status in (403, 404), f"下载路径穿越应被拒绝，实际 {status}"
 
     def t_too_large_stream(self):
-        self.czt.app_state.config.max_file_size_mb = 1
+        cfg = self.czt.app_state.config
+        old = (cfg.cache_limit_value, cfg.cache_limit_unit)
+        cfg.cache_limit_unit = "MB"
+        cfg.cache_limit_value = 1
         try:
             big = b"x" * (2 * 1024 * 1024)
             status, _, _ = self.req(
@@ -385,17 +446,36 @@ class SmokeTest:
             assert status == 413, f"超限上传应返回 413，实际 {status}"
             assert not (self.work / "big.bin").exists(), "超限文件未被清理"
         finally:
-            self.czt.app_state.config.max_file_size_mb = 500
+            cfg.cache_limit_value, cfg.cache_limit_unit = old
 
     def t_too_large_multipart(self):
-        self.czt.app_state.config.max_file_size_mb = 1
+        cfg = self.czt.app_state.config
+        old = (cfg.cache_limit_value, cfg.cache_limit_unit)
+        cfg.cache_limit_unit = "MB"
+        cfg.cache_limit_value = 1
         try:
             status, payload = self.upload_multipart(
                 [("big2.bin", b"y" * (2 * 1024 * 1024), "application/octet-stream")])
             assert status == 413, f"multipart 超限应返回 413，实际 {status}: {payload}"
             assert not (self.work / "big2.bin").exists(), "超限文件未被清理"
         finally:
-            self.czt.app_state.config.max_file_size_mb = 500
+            cfg.cache_limit_value, cfg.cache_limit_unit = old
+
+    def t_max_file_follows_cache(self):
+        """单文件上限必须恒等于缓存上限，为 0 时退回 100GB 兜底，不能出现 0 字节上限"""
+        cfg = self.czt.app_state.config
+        old = (cfg.cache_limit_value, cfg.cache_limit_unit)
+        try:
+            cfg.cache_limit_unit = "GB"
+            cfg.cache_limit_value = 3
+            assert self.czt.app_state.max_file_size_bytes == 3 * 1024 ** 3, \
+                f"单文件上限未跟随缓存上限: {self.czt.app_state.max_file_size_bytes}"
+            cfg.cache_limit_value = 0
+            limit = self.czt.app_state.max_file_size_bytes
+            assert limit == self.czt.CACHE_LIMIT_MAX_BYTES, f"上限为 0 时兜底值异常: {limit}"
+            assert limit > 0, "上限为 0 时不能出现 0 字节上限，否则所有上传都会被拒"
+        finally:
+            cfg.cache_limit_value, cfg.cache_limit_unit = old
 
     def t_download_all(self):
         status, _, body = self.req("GET", "/download_all")
@@ -403,6 +483,36 @@ class SmokeTest:
         with zipfile.ZipFile(io.BytesIO(body)) as zf:
             names = set(zf.namelist())
         assert {"alpha.txt", "beta.bin"} <= names, f"压缩包内容异常: {names}"
+
+    def t_batch_tagging(self):
+        """一次多选上传共享批次号：列表带 batch、按批打包只含本批、聊天消息带 batch"""
+        batch = "smoke-batch-1"
+        for name, data in (("batch_a.txt", b"aa"), ("batch_b.txt", b"bb")):
+            status, payload = self.upload_stream(name, data, batch)
+            assert status == 200, f"带批次上传失败: {status} {payload}"
+
+        status, payload, _ = self.jreq("GET", "/api/files")
+        by_name = {f["name"]: f for f in payload["files"]}
+        assert by_name["batch_a.txt"]["batch"] == batch, f"列表未带批次: {by_name['batch_a.txt']}"
+        assert by_name["batch_b.txt"]["batch"] == batch, f"列表未带批次: {by_name['batch_b.txt']}"
+        assert not by_name["alpha.txt"].get("batch"), f"无批次文件不应带批次: {by_name['alpha.txt']}"
+
+        status, _, body = self.req("GET", f"/download_all?batch={batch}")
+        assert status == 200, f"按批打包返回 {status}"
+        with zipfile.ZipFile(io.BytesIO(body)) as zf:
+            names = set(zf.namelist())
+        assert names == {"batch_a.txt", "batch_b.txt"}, f"按批打包混入了其他文件: {names}"
+
+        status, _, body = self.req("GET", "/download_all?batch=__legacy__")
+        assert status == 200, f"历史文件打包返回 {status}"
+        with zipfile.ZipFile(io.BytesIO(body)) as zf:
+            names = set(zf.namelist())
+        assert "alpha.txt" in names and "batch_a.txt" not in names, f"历史打包内容异常: {names}"
+
+        chat_files = [m["file"] for m in self.czt.app_state.chat_messages
+                      if isinstance(m.get("file"), dict)]
+        tagged = [f for f in chat_files if f.get("batch") == batch]
+        assert len(tagged) == 2, f"聊天消息未带批次号: {chat_files}"
 
     def t_upload_atomic(self):
         """上传进行中，半成品不应出现在文件列表（应写 .part 再原子改名）"""
@@ -617,12 +727,17 @@ class SmokeTest:
             self.check("流式上传超限拒绝", self.t_too_large_stream)
             self.check("multipart 上传超限拒绝", self.t_too_large_multipart)
             self.check("打包下载", self.t_download_all)
+            self.check("批次标记与按批打包", self.t_batch_tagging)
             self.check("上传中不暴露半成品（原子落盘）", self.t_upload_atomic)
             self.check("中断上传不留垃圾", self.t_upload_abort)
             self.check("并发同名上传不覆盖", self.t_upload_concurrent_same_name)
             self.check("端口被占用自动顺延", self.t_port_fallback)
             self.check("已绑定 socket 直接交给 uvicorn", self.t_socket_handoff)
-            self.check("缓存自动清理", self.t_cache_clean)
+            self.check("缓存容量清理", self.t_cache_clean)
+            self.check("聊天引用失效标记跨重启保留", self.t_chat_deleted_persist)
+            self.check("旧工作目录配置迁移", self.t_config_migrate)
+            self.check("旧缓存清理配置迁移", self.t_config_migrate_cache_limit)
+            self.check("单文件上限跟随缓存上限", self.t_max_file_follows_cache)
             self.check("关闭服务接口", self.t_shutdown)
         finally:
             self._restore_repo_files()

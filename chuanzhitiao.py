@@ -41,12 +41,12 @@ import pystray
 import winreg
 import ctypes
 
-MAX_FILE_SIZE_MB_DEFAULT = 500
-MAX_FILE_SIZE_MB_LIMIT = 10240
-
 CHAT_POLL_INTERVAL_DEFAULT = 2
 CHAT_POLL_INTERVAL_MIN = 1
 CHAT_POLL_INTERVAL_MAX = 30
+
+CACHE_LIMIT_MAX_BYTES = 100 * 1024 ** 3
+CACHE_LIMIT_VALUE_MAX = 102400
 
 
 def _read_version_file() -> str:
@@ -88,6 +88,14 @@ def _user_data_dir() -> Path:
     """程序目录不可写时的回退位置。不能用 _MEIPASS：那是打包后的临时解包目录，退出即消失。"""
     local = os.environ.get("LOCALAPPDATA")
     return Path(local) / APP_NAME if local else Path.home() / APP_NAME
+
+
+def _config_dir() -> Path:
+    """配置、聊天记录、缓存目录的落点，默认与程序同级。
+    CZT_CONFIG_DIR 只给 tools/capture_previews.py 用：截图要在临时目录里跑，
+    否则 import 模块时模块级 app_state 就会拿真实配置建目录、写日志。"""
+    override = os.environ.get("CZT_CONFIG_DIR")
+    return Path(override) if override else _app_base_dir()
 
 
 def _derive_app_version() -> str:
@@ -309,11 +317,14 @@ class ConfigManager:
 
     def __init__(self, config_file: str = None):
         if config_file is None:
-            self.config_file = _app_base_dir() / "config.json"
+            self.config_file = _config_dir() / "config.json"
         else:
             self.config_file = Path(config_file)
+        self._migrated = False
         self.config = self._load_config()
-    
+        if self._migrated:
+            self.save()
+
     def _load_config(self) -> dict:
         """加载配置文件（以默认配置为基底，合并已保存的项，保证新增字段始终存在）"""
         config = self._default_config()
@@ -325,16 +336,62 @@ class ConfigManager:
                     config.update(loaded)
             except Exception as e:
                 logger.append(f"加载配置文件出错: {e}", "ERROR")
+        self._migrate_save_directory(config)
+        self._migrate_cache_limit(config)
+        self._migrate_legacy_keys(config)
         return config
-    
+
+    def _migrate_save_directory(self, config: dict):
+        """旧版允许自定义工作目录，新版固定为 work/。只改配置指向，不搬文件：
+        旧值可能是 E:\\图片 这类通用目录，动它的内容才是事故。
+        用户目录回退值要放行，否则每次启动都会「迁移 → 不可写 → 回退」来回写盘。"""
+        default_dir = str(_config_dir() / "work")
+        allowed = (default_dir, str(_user_data_dir() / "work"))
+        current = config.get("save_directory") or ""
+        try:
+            same = os.path.normcase(os.path.abspath(current)) in {
+                os.path.normcase(os.path.abspath(p)) for p in allowed
+            }
+        except Exception:
+            same = False
+        if same:
+            config["save_directory"] = current
+            return
+        logger.append(f"工作目录由 {current} 迁移为固定缓存目录 {default_dir}", "WARN")
+        config["save_directory"] = default_dir
+        self._migrated = True
+
+    def _migrate_cache_limit(self, config: dict):
+        """旧版有「保留时长 + 容量上限 + 自动清理开关」三件套，新版只留容量上限。
+        关闭自动清理的旧配置直接折算成 0（不清理），保持用户原本的意图。
+        判据是旧键是否存在，不能看 cache_limit_value —— 默认配置里已经预置了它。"""
+        if not any(k in config for k in ("cache_max_mb", "cache_clean_enabled", "cache_clean_hours")):
+            return
+        try:
+            max_mb = int(config.get("cache_max_mb", 2048))
+        except (TypeError, ValueError):
+            max_mb = 2048
+        enabled = bool(config.get("cache_clean_enabled", True))
+        config["cache_limit_value"] = max(0, max_mb) if enabled else 0
+        config["cache_limit_unit"] = "MB"
+        for legacy in ("cache_clean_enabled", "cache_clean_hours", "cache_max_mb"):
+            config.pop(legacy, None)
+        self._migrated = True
+
+    def _migrate_legacy_keys(self, config: dict):
+        """已移除的功能键：单文件上限并入缓存上限，纸条不再另存 .txt。
+        旧键留着只会让 config.json 越来越脏，下次写盘时一并抹掉。"""
+        for legacy in ("max_file_size_mb", "save_text_as_file"):
+            if config.pop(legacy, None) is not None:
+                self._migrated = True
+
     def _default_config(self) -> dict:
         return {
-            "save_directory": str(_app_base_dir() / "work"),
+            "save_directory": str(_config_dir() / "work"),
             "fixed_port_enabled": True,
             "fixed_port": 8000,
             "auto_update_enabled": True,
             "update_last_check": "",
-            "max_file_size_mb": MAX_FILE_SIZE_MB_DEFAULT,
             "view_mode": "large",
             "hotspot_enabled": False,
             "hotspot_ssid": "",
@@ -345,10 +402,8 @@ class ConfigManager:
             "ui_font_family": "Segoe UI",
             "ui_font_size": 12,
             "hide_captive_network": True,
-            "save_text_as_file": True,
-            "cache_clean_enabled": True,
-            "cache_clean_hours": 24,
-            "cache_max_mb": 2048,
+            "cache_limit_value": 2,
+            "cache_limit_unit": "GB",
             "chat_poll_interval_sec": CHAT_POLL_INTERVAL_DEFAULT
         }
 
@@ -363,7 +418,7 @@ class ConfigManager:
     
     @property
     def save_directory(self) -> str:
-        return self.config.get("save_directory", str(_app_base_dir() / "work"))
+        return self.config.get("save_directory", str(_config_dir() / "work"))
     
     @save_directory.setter
     def save_directory(self, value: str):
@@ -411,27 +466,6 @@ class ConfigManager:
         self.save()
     
     @property
-    def max_file_size_mb(self) -> int:
-        size = self.config.get("max_file_size_mb", MAX_FILE_SIZE_MB_DEFAULT)
-        try:
-            size = int(size)
-        except (TypeError, ValueError):
-            return MAX_FILE_SIZE_MB_DEFAULT
-        if not (1 <= size <= MAX_FILE_SIZE_MB_LIMIT):
-            return MAX_FILE_SIZE_MB_DEFAULT
-        return size
-    
-    @max_file_size_mb.setter
-    def max_file_size_mb(self, value: int):
-        try:
-            value = int(value)
-        except (TypeError, ValueError):
-            return
-        if 1 <= value <= MAX_FILE_SIZE_MB_LIMIT:
-            self.config["max_file_size_mb"] = value
-            self.save()
-    
-    @property
     def view_mode(self) -> str:
         mode = self.config.get("view_mode", "large")
         return mode if mode in self._VALID_VIEW_MODES else "large"
@@ -443,58 +477,41 @@ class ConfigManager:
             self.save()
 
     @property
-    def save_text_as_file(self) -> bool:
-        return bool(self.config.get("save_text_as_file", True))
+    def cache_limit_unit(self) -> str:
+        unit = str(self.config.get("cache_limit_unit", "GB")).upper()
+        return unit if unit in ("MB", "GB") else "GB"
 
-    @save_text_as_file.setter
-    def save_text_as_file(self, value: bool):
-        self.config["save_text_as_file"] = bool(value)
+    @cache_limit_unit.setter
+    def cache_limit_unit(self, value: str):
+        unit = str(value).upper()
+        if unit not in ("MB", "GB"):
+            return
+        self.config["cache_limit_unit"] = unit
         self.save()
 
     @property
-    def cache_clean_enabled(self) -> bool:
-        return bool(self.config.get("cache_clean_enabled", True))
-
-    @cache_clean_enabled.setter
-    def cache_clean_enabled(self, value: bool):
-        self.config["cache_clean_enabled"] = bool(value)
-        self.save()
-
-    @property
-    def cache_clean_hours(self) -> int:
+    def cache_limit_value(self) -> int:
         try:
-            value = int(self.config.get("cache_clean_hours", 24))
+            value = int(self.config.get("cache_limit_value", 2))
         except (TypeError, ValueError):
-            value = 24
-        return max(1, min(720, value))
+            value = 2
+        return max(0, min(CACHE_LIMIT_VALUE_MAX, value))
 
-    @cache_clean_hours.setter
-    def cache_clean_hours(self, value: int):
+    @cache_limit_value.setter
+    def cache_limit_value(self, value: int):
         try:
             value = int(value)
         except (TypeError, ValueError):
             return
-        if 1 <= value <= 720:
-            self.config["cache_clean_hours"] = value
+        if 0 <= value <= CACHE_LIMIT_VALUE_MAX:
+            self.config["cache_limit_value"] = value
             self.save()
 
     @property
-    def cache_max_mb(self) -> int:
-        try:
-            value = int(self.config.get("cache_max_mb", 2048))
-        except (TypeError, ValueError):
-            value = 2048
-        return max(1, min(1024 * 100, value))
-
-    @cache_max_mb.setter
-    def cache_max_mb(self, value: int):
-        try:
-            value = int(value)
-        except (TypeError, ValueError):
-            return
-        if 1 <= value <= 1024 * 100:
-            self.config["cache_max_mb"] = value
-            self.save()
+    def cache_limit_bytes(self) -> int:
+        """缓存容量上限（字节），0 表示不自动清理。按 100GB 封顶，避免填出天文数字。"""
+        unit_bytes = 1024 ** 2 if self.cache_limit_unit == "MB" else 1024 ** 3
+        return min(self.cache_limit_value * unit_bytes, CACHE_LIMIT_MAX_BYTES)
 
     @property
     def chat_poll_interval_sec(self) -> int:
@@ -645,6 +662,7 @@ class AppState:
         self.cache_drive_warning = False
         self._load_chat()
         self._ensure_save_directory()
+        self._heal_chat_file_refs()
 
     @property
     def save_directory(self) -> str:
@@ -658,8 +676,9 @@ class AppState:
 
     @property
     def max_file_size_bytes(self) -> int:
-        """动态获取单个文件大小上限（字节）"""
-        return self.config.max_file_size_mb * 1024 * 1024
+        """单文件上限直接取缓存上限：传进来的文件注定要被容量清理删掉，不如在写入前拒绝。
+        缓存上限为 0（不清理）时按 100GB 兜底，只防误传写满磁盘。"""
+        return self.config.cache_limit_bytes or CACHE_LIMIT_MAX_BYTES
 
     def _chat_file(self) -> Path:
         return Path(self.config.config_file).parent / "chat_history.json"
@@ -689,6 +708,10 @@ class AppState:
                                 "name": str(file_info["name"]),
                                 "size": int(file_info.get("size") or 0),
                             }
+                            if file_info.get("deleted"):
+                                entry["file"]["deleted"] = True
+                            if file_info.get("batch"):
+                                entry["file"]["batch"] = str(file_info["batch"])
                         msgs.append(entry)
                     self.chat_messages = msgs
         except Exception:
@@ -698,6 +721,24 @@ class AppState:
             m["id"] = nid
             nid += 1
         self._next_chat_id = nid
+
+    def _heal_chat_file_refs(self):
+        """按工作目录现状补齐 deleted 标记。文件被手工删掉、或清理后没走删除接口时，
+        聊天里的下载入口会指向不存在的文件，这里一次性纠正，避免用户点了才报错。"""
+        save_dir = self.save_directory
+        if not os.path.isdir(save_dir):
+            return
+        try:
+            names = set(os.listdir(save_dir))
+        except OSError:
+            return
+        stale = set()
+        for m in self.chat_messages:
+            f = m.get("file")
+            if isinstance(f, dict) and f.get("name") and not f.get("deleted") and f["name"] not in names:
+                stale.add(f["name"])
+        if stale:
+            self.mark_file_deleted(stale)
 
     def _save_chat(self):
         self.chat_revision += 1
@@ -739,6 +780,18 @@ class AppState:
         with self._chat_lock:
             return self._append_chat("out", text, file)
 
+    def file_batches(self) -> dict:
+        """文件名 → 批次号，供 /api/files 与打包下载按批筛选。
+        同名文件取最新一条记录：文件删掉后重传会拿到新名字，正常不会出现同名两条。"""
+        mapping = {}
+        with self._chat_lock:
+            for m in reversed(self.chat_messages):
+                f = m.get("file")
+                if not isinstance(f, dict) or not f.get("name") or f["name"] in mapping:
+                    continue
+                mapping[f["name"]] = f.get("batch") or ""
+        return mapping
+
     def mark_file_deleted(self, names) -> bool:
         """文件被删除后给引用它的聊天消息打标，避免聊天框继续给出已失效的下载入口。
         批量传入名字时只落盘一次，缓存清理会一次删掉几十个文件。"""
@@ -759,10 +812,13 @@ class AppState:
         return changed
 
     def clean_cache(self):
-        """按设置清理工作目录：先按保留时长删过期文件，再按总量上限从最旧删到不超限。
+        """只按容量上限清理：超出上限时从最旧的文件开始删，上限为 0 表示不自动清理。
         上传中的 .part 临时文件不参与，避免删掉正在写入的半成品。"""
         save_dir = self.save_directory
         if not os.path.isdir(save_dir):
+            return
+        limit = self.config.cache_limit_bytes
+        if limit <= 0:
             return
         entries = []
         for name in os.listdir(save_dir):
@@ -778,16 +834,11 @@ class AppState:
             entries.append((st.st_mtime, st.st_size, name))
         if not entries:
             return
-        cfg = self.config
-        max_age = cfg.cache_clean_hours * 3600 if cfg.cache_clean_enabled else None
-        max_total = cfg.cache_max_mb * 1024 * 1024
         total = sum(e[1] for e in entries)
-        now = time.time()
         removed = []
         freed = 0
         for mtime, size, name in sorted(entries):
-            expired = max_age is not None and (now - mtime) > max_age
-            if not expired and total <= max_total:
+            if total <= limit:
                 break
             try:
                 os.remove(os.path.join(save_dir, name))
@@ -875,6 +926,7 @@ def _make_upload_middleware(app):
         qs = scope.get("query_string", b"").decode("utf-8")
         params = dict(urllib.parse.parse_qsl(qs))
         filename_raw = params.get("filename", "")
+        batch = params.get("batch", "")
         try:
             total_size = int(params.get("size", "0") or 0)
         except (TypeError, ValueError):
@@ -891,7 +943,7 @@ def _make_upload_middleware(app):
         
         if declared_length > max_size:
             logger.append(f"文件过大已拒绝 ({filename_raw})", "ERROR")
-            await _json_response(send, 413, {"detail": f"文件大小超过限制 ({app_state.config.max_file_size_mb}MB)"})
+            await _json_response(send, 413, {"detail": f"文件大小超过限制 ({_human_size(max_size)})"})
             return
         
         try:
@@ -958,12 +1010,15 @@ def _make_upload_middleware(app):
             if oversized:
                 _discard_part_file(part_path)
                 logger.append(f"文件过大已拒绝 ({filename})", "ERROR")
-                await _json_response(send, 413, {"detail": f"文件大小超过限制 ({app_state.config.max_file_size_mb}MB)"})
+                await _json_response(send, 413, {"detail": f"文件大小超过限制 ({_human_size(max_size)})"})
                 return
 
             filename, _ = _commit_part_file(save_dir, part_path, filename)
             logger.append(f"已保存: {filename} ({received / 1024 / 1024:.2f}MB)", "SUCCESS")
-            app_state.record_incoming_chat("", {"name": filename, "size": received})
+            file_info = {"name": filename, "size": received}
+            if batch:
+                file_info["batch"] = batch
+            app_state.record_incoming_chat("", file_info)
             
             await _json_response(send, 200, {
                 "status": "success",
@@ -1052,10 +1107,11 @@ async def index():
     return MAIN_HTML.replace("__CHAT_POLL_MS__", str(poll_ms))
 
 @app.post("/upload")
-async def upload_file(files: list[UploadFile] = File(...)):
+async def upload_file(request: Request, files: list[UploadFile] = File(...)):
     saved_files = []
     save_dir = app_state.save_directory
     max_size = app_state.max_file_size_bytes
+    batch = request.query_params.get("batch", "")
     
     try:
         total, used, free = shutil.disk_usage(save_dir)
@@ -1091,7 +1147,7 @@ async def upload_file(files: list[UploadFile] = File(...)):
                     if file_size > max_size:
                         raise HTTPException(
                             status_code=413,
-                            detail=f"文件大小超过限制 ({app_state.config.max_file_size_mb}MB)"
+                            detail=f"文件大小超过限制 ({_human_size(max_size)})"
                         )
                     await f.write(chunk)
             filename, _ = _commit_part_file(save_dir, part_path, filename)
@@ -1101,7 +1157,10 @@ async def upload_file(files: list[UploadFile] = File(...)):
         
         saved_files.append(filename)
         logger.append(f"已保存: {filename} ({file_size / 1024 / 1024:.2f}MB)", "SUCCESS")
-        app_state.record_incoming_chat("", {"name": filename, "size": file_size})
+        file_info = {"name": filename, "size": file_size}
+        if batch:
+            file_info["batch"] = batch
+        app_state.record_incoming_chat("", file_info)
     
     return {
         "status": "success",
@@ -1113,6 +1172,9 @@ async def upload_file(files: list[UploadFile] = File(...)):
 async def get_files():
     save_dir = app_state.save_directory
     files = list_save_directory_files(save_dir)
+    batches = app_state.file_batches()
+    for f in files:
+        f["batch"] = batches.get(f["name"], "")
     return {"files": files}
 
 @app.delete("/files/{filename}")
@@ -1254,13 +1316,21 @@ def _build_zip(save_dir: str, filenames: list[str]) -> str:
         raise
 
 @app.get("/download_all")
-async def download_all(background_tasks: BackgroundTasks):
+async def download_all(background_tasks: BackgroundTasks, batch: str = ""):
+    """batch 为空时打包工作目录全部文件（兼容旧调用）；给定批次号时只打包该批，
+    避免「这次传的一堆」和之前没清理的老文件混在同一个压缩包里。"""
     save_dir = app_state.save_directory
     
     if not os.path.exists(save_dir):
         raise HTTPException(status_code=404, detail="工作目录不存在")
     
     files_to_zip = [f["name"] for f in list_save_directory_files(save_dir)]
+    if batch:
+        batches = app_state.file_batches()
+        if batch == _BATCH_LEGACY:
+            files_to_zip = [n for n in files_to_zip if not batches.get(n)]
+        else:
+            files_to_zip = [n for n in files_to_zip if batches.get(n) == batch]
     
     if not files_to_zip:
         raise HTTPException(status_code=404, detail="没有可下载的文件")
@@ -1341,24 +1411,9 @@ _TEXT_MAX_CHARS = 1024 * 1024
 
 
 async def _handle_incoming_text(text: str) -> dict:
-    """设备 → 主机：按配置存文件、记入聊天并通知桌面端。"""
+    """设备 → 主机：记入聊天并通知桌面端。文本本身已由 chat_history.json 持久化，
+    工作目录只当缓存，再落一份 .txt 只会在文件列表里制造噪音。"""
     text = text[:_TEXT_MAX_CHARS]
-
-    saved_filename = None
-    if app_state.config.save_text_as_file and text.strip():
-        save_dir = app_state.save_directory
-        os.makedirs(save_dir, exist_ok=True)
-        stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-        base = _sanitize_filename(f"纸条_{stamp}.txt")
-        part_path = _make_part_path(save_dir)
-        try:
-            async with aiofiles.open(part_path, "w", encoding="utf-8") as f:
-                await f.write(text)
-            saved_filename, _ = _commit_part_file(save_dir, part_path, base)
-            logger.append(f"已保存纸条: {saved_filename}", "SUCCESS")
-        except Exception as e:
-            _discard_part_file(part_path)
-            logger.append(f"保存纸条失败: {e}", "ERROR")
 
     entry = app_state.record_incoming_chat(text)
     preview = text if len(text) <= 40 else text[:40] + "…"
@@ -1367,7 +1422,6 @@ async def _handle_incoming_text(text: str) -> dict:
     return {
         "status": "success",
         "id": entry["id"],
-        "saved_file": saved_filename,
         "length": len(text),
     }
 
@@ -1437,6 +1491,15 @@ def _human_size(num_bytes: int) -> str:
             return f"{value:.0f} {unit}" if unit == "B" else f"{value:.1f} {unit}"
         value /= 1024
     return f"{value:.1f} GB"
+
+
+def _new_batch_id() -> str:
+    """一次「用户发送动作」对应一个批次号：网页多选上传、桌面多选发送都只生成一次，
+    之后这些文件在聊天里能被识别成同一组，批量下载/另存才有依据。"""
+    return f"{datetime.now().strftime('%Y%m%d%H%M%S')}-{random.getrandbits(24):06x}"
+
+
+_BATCH_LEGACY = "__legacy__"
 
 
 def _unique_filepath(save_dir: str, filename: str):
@@ -2406,7 +2469,6 @@ class TrayIcon:
     def _tray_copy_url(self, url):
         try:
             self.ui.copy_url(url)
-            self.notify(f"已复制: {url}", APP_NAME)
         except Exception:
             pass
 
@@ -2633,23 +2695,15 @@ class TrayIcon:
     def _on_quit(self, icon=None, item=None):
         self.ui.root.after(0, self.ui._force_quit_from_tray)
 
-    def notify(self, message, title=None):
-        if not self.icon or not self._running:
-            return
-        try:
-            self.icon.notify(message, title or APP_NAME)
-        except Exception:
-            pass
-
-    def show_notification(self):
-        if self.ui.server_running and self.ui.url:
-            self.notify("已最小化到托盘，服务继续运行", f"{APP_NAME} - 运行中")
-        else:
-            self.notify("已最小化到托盘", APP_NAME)
-
 # ============================================================
 # Tkinter UI
 # ============================================================
+
+_CHAT_THUMB_SIZE = 40
+_CHAT_THUMB_CACHE_LIMIT = 80
+_CHAT_GROUP_AUTO_EXPAND = 3
+_CHAT_THUMB_EXTS = {".jpg", ".jpeg", ".png", ".gif", ".bmp", ".webp", ".ico"}
+
 
 class ServerUI:
     
@@ -2693,8 +2747,15 @@ class ServerUI:
         self.current_version = _get_current_version()
 
         self._nav_buttons = {}
+        self._nav_labels = {}
+        self._unread_chat = 0
         self._pages = {}
         self._current_page = None
+
+        self._expanded_batches: set[str] = set()
+        self._chat_thumb_cache: dict[tuple, ctk.CTkImage] = {}
+        self._chat_thumb_loading: set[tuple] = set()
+        self._last_save_dir: str | None = None
 
         self.hotspot_manager = HotspotManager()
         self.hotspot_started_by_us = False
@@ -2816,6 +2877,15 @@ class ServerUI:
         )
         btn.pack(fill=tk.X, padx=8, pady=1)
         self._nav_buttons[key] = btn
+        self._nav_labels[key] = label
+
+    def _set_nav_badge(self, key, count):
+        """未读计数直接拼进导航项文字，不新增控件：窗口在后台时靠它提示新消息。"""
+        btn = self._nav_buttons.get(key)
+        label = self._nav_labels.get(key)
+        if btn is None or label is None:
+            return
+        btn.configure(text=f"  {label}  ({count})" if count else f"  {label}")
 
     def _show_page(self, key):
         for k, frame in self._pages.items():
@@ -2830,6 +2900,9 @@ class ServerUI:
         titles = {"chat": "纸条", "settings": "设置", "log": "日志"}
         self.page_title.configure(text=titles.get(key, ""))
         self._current_page = key
+        if key == "chat" and self._unread_chat:
+            self._unread_chat = 0
+            self._set_nav_badge("chat", 0)
 
     def _make_card(self, parent, title=None):
         card = ctk.CTkFrame(parent, fg_color=self.BG_CARD, corner_radius=6, border_width=1, border_color=("#e5e5e5", "#404040"))
@@ -3061,6 +3134,9 @@ class ServerUI:
         if cur_key == getattr(self, "_chat_last_key", None):
             return
         self._chat_last_key = cur_key
+        self._render_chat_all()
+
+    def _render_chat_all(self):
         old_first = None
         stick = True
         try:
@@ -3072,8 +3148,11 @@ class ServerUI:
             old_first = None
         for w in self._chat_scroll.winfo_children():
             w.destroy()
-        for m in msgs:
-            self._render_chat_bubble(m)
+        for group in self._group_chat(app_state.chat_messages):
+            if group["kind"] == "files" and len(group["msgs"]) > 1:
+                self._render_chat_files_card(group)
+            else:
+                self._render_chat_bubble(group["msgs"][0])
         try:
             if stick or old_first is None:
                 self._chat_scroll.update_idletasks()
@@ -3083,6 +3162,224 @@ class ServerUI:
                 self._chat_scroll._parent_canvas.yview_moveto(old_first)
         except Exception:
             pass
+
+    def _group_chat(self, msgs):
+        """相邻 + 同批次 + 纯文件的记录归成一组，渲染时合成一张卡片。
+        存储层仍是一个文件一条消息：增量轮询按 id 下发，若合并存储，后追加进同一批的文件
+        不会产生新 id，网页端永远拉不到。"""
+        groups = []
+        for m in msgs:
+            f = m.get("file")
+            if not isinstance(f, dict):
+                groups.append({"kind": "text", "msgs": [m]})
+                continue
+            batch = f.get("batch") or ""
+            if batch and groups and groups[-1]["kind"] == "files" and groups[-1]["batch"] == batch:
+                groups[-1]["msgs"].append(m)
+                continue
+            groups.append({"kind": "files", "batch": batch, "msgs": [m]})
+        return groups
+
+    def _render_chat_files_card(self, group):
+        msgs = group["msgs"]
+        files = [m["file"] for m in msgs]
+        out = msgs[0].get("direction") == "out"
+        batch = group["batch"]
+        total = sum(int(f.get("size") or 0) for f in files)
+        expanded = batch in self._expanded_batches or len(files) <= _CHAT_GROUP_AUTO_EXPAND
+        time_str = msgs[0].get("time") or ""
+        short_time = (" · " + time_str[11:16]) if len(time_str) >= 16 else ""
+
+        row = ctk.CTkFrame(self._chat_scroll, fg_color="transparent")
+        row.pack(fill=tk.X, pady=3)
+        bubble = ctk.CTkFrame(
+            row, corner_radius=10,
+            fg_color=self.ACCENT_COLOR if out else ("#f0f0f0", "#3a3a3a"))
+        bubble.pack(side=tk.RIGHT if out else tk.LEFT, padx=6)
+
+        head = ctk.CTkFrame(bubble, fg_color="transparent")
+        head.pack(fill=tk.X, padx=10, pady=(6, 4))
+        title = ctk.CTkLabel(
+            head,
+            text=f"{'▾' if expanded else '▸'} {len(files)} 个文件 · {_human_size(total)}{short_time}",
+            anchor="w", cursor="hand2",
+            text_color="#ffffff" if out else self.TEXT_PRIMARY,
+            font=ctk.CTkFont(family="Segoe UI", size=12, weight="bold"))
+        title.pack(side=tk.LEFT)
+        title.bind("<Button-1>", lambda e, b=batch: self._toggle_chat_batch(b))
+        ctk.CTkButton(
+            head, text="另存全部", width=72, height=22, corner_radius=4,
+            fg_color="#ffffff", hover_color="#e8e8e8", text_color="#333333",
+            font=ctk.CTkFont(family="Segoe UI", size=10),
+            command=lambda ms=msgs: self._save_batch_files(ms)).pack(side=tk.RIGHT)
+
+        if expanded:
+            for idx, f in enumerate(files):
+                self._render_chat_file_row(
+                    bubble, f, out, pady=(0, 8) if idx == len(files) - 1 else (0, 4))
+
+    def _toggle_chat_batch(self, batch):
+        if batch in self._expanded_batches:
+            self._expanded_batches.discard(batch)
+        else:
+            self._expanded_batches.add(batch)
+        self._render_chat_all()
+
+    def _render_chat_file_row(self, parent, file_info, out, wraplength=300, pady=(0, 4)):
+        name = file_info.get("name", "")
+        deleted = bool(file_info.get("deleted"))
+        row = ctk.CTkFrame(parent, fg_color="transparent")
+        row.pack(fill=tk.X, padx=10, pady=pady)
+
+        ext = Path(name).suffix.lower().lstrip(".")
+        thumb_box = ctk.CTkFrame(
+            row, width=_CHAT_THUMB_SIZE, height=_CHAT_THUMB_SIZE, corner_radius=4,
+            fg_color=("#e8e8e8", "#3f3f3f"))
+        thumb_box.pack(side=tk.LEFT, padx=(0, 8))
+        thumb_box.pack_propagate(False)
+        if not deleted and ext in _CHAT_THUMB_EXTS:
+            holder = ctk.CTkLabel(thumb_box, text="", fg_color="transparent")
+            holder.pack(expand=True)
+            self._load_chat_thumb(name, holder)
+        else:
+            ctk.CTkLabel(
+                thumb_box, text=(ext[:4].upper() or "文件"),
+                text_color=("#444444", "#dddddd"),
+                font=ctk.CTkFont(family="Segoe UI", size=9)).pack(expand=True)
+
+        info = ctk.CTkFrame(row, fg_color="transparent")
+        info.pack(side=tk.LEFT, fill=tk.X, expand=True)
+        ctk.CTkLabel(
+            info, text=name, anchor="w", justify="left", wraplength=wraplength,
+            text_color="#ffffff" if out else self.TEXT_PRIMARY,
+            font=ctk.CTkFont(family="Segoe UI", size=12, weight="bold")).pack(anchor="w")
+        ctk.CTkLabel(
+            info,
+            text=_human_size(file_info.get("size") or 0) + (" · 已删除" if deleted else ""),
+            anchor="w", text_color="#ffffff" if out else self.TEXT_SECONDARY,
+            font=ctk.CTkFont(family="Segoe UI", size=10)).pack(anchor="w")
+
+        if not deleted:
+            btn_col = ctk.CTkFrame(row, fg_color="transparent")
+            btn_col.pack(side=tk.RIGHT)
+            for btn_text, cmd in (
+                ("打开", lambda n=name: self._open_chat_file(n)),
+                ("另存为", lambda n=name: self._save_chat_file_as(n)),
+            ):
+                ctk.CTkButton(
+                    btn_col, text=btn_text, width=48, height=22, corner_radius=4,
+                    fg_color="#ffffff", hover_color="#e8e8e8", text_color="#333333",
+                    font=ctk.CTkFont(family="Segoe UI", size=10),
+                    command=cmd).pack(side=tk.LEFT, padx=(4, 0))
+
+    def _load_chat_thumb(self, name, label):
+        path = self._chat_file_path(name)
+        if not path:
+            return
+        try:
+            st = os.stat(path)
+        except OSError:
+            return
+        key = (path, st.st_mtime, st.st_size)
+        cached = self._chat_thumb_cache.get(key)
+        if cached is not None:
+            try:
+                label.configure(image=cached, text="")
+            except Exception:
+                pass
+            return
+        if key in self._chat_thumb_loading:
+            return
+        self._chat_thumb_loading.add(key)
+        threading.Thread(target=self._chat_thumb_worker, args=(key, label), daemon=True).start()
+
+    def _chat_thumb_worker(self, key, label):
+        try:
+            with Image.open(key[0]) as img:
+                img = ImageOps.exif_transpose(img)
+                img.thumbnail((_CHAT_THUMB_SIZE, _CHAT_THUMB_SIZE))
+                if img.mode not in ("RGB", "L"):
+                    img = img.convert("RGB")
+                pil = img.copy()
+        except Exception:
+            self._chat_thumb_loading.discard(key)
+            return
+        try:
+            self.root.after(0, self._apply_chat_thumb, key, pil, label)
+        except Exception:
+            pass
+
+    def _apply_chat_thumb(self, key, pil, label):
+        self._chat_thumb_loading.discard(key)
+        try:
+            if not label.winfo_exists():
+                return
+            img = ctk.CTkImage(light_image=pil, dark_image=pil,
+                               size=(_CHAT_THUMB_SIZE, _CHAT_THUMB_SIZE))
+            if len(self._chat_thumb_cache) >= _CHAT_THUMB_CACHE_LIMIT:
+                self._chat_thumb_cache.pop(next(iter(self._chat_thumb_cache)))
+            self._chat_thumb_cache[key] = img
+            label.configure(image=img, text="")
+        except Exception:
+            pass
+
+    def _save_batch_files(self, msgs):
+        names = []
+        for m in msgs:
+            f = m.get("file")
+            if not isinstance(f, dict) or not f.get("name") or f.get("deleted"):
+                continue
+            name = f["name"]
+            path = self._chat_file_path(name)
+            if path and os.path.exists(path) and name not in names:
+                names.append(name)
+        if not names:
+            self._chat_set_hint("没有可另存的文件")
+            return
+        from tkinter import filedialog
+        kw = {"title": "另存全部文件"}
+        if self._last_save_dir and os.path.isdir(self._last_save_dir):
+            kw["initialdir"] = self._last_save_dir
+        target = filedialog.askdirectory(**kw)
+        if not target:
+            return
+        if os.path.normcase(os.path.abspath(target)) == \
+                os.path.normcase(os.path.abspath(app_state.save_directory)):
+            self._chat_set_hint("请选择工作目录以外的位置")
+            return
+        self._last_save_dir = target
+        self._chat_hint.configure(text=f"正在另存 {len(names)} 个文件…")
+        threading.Thread(target=self._save_batch_files_thread,
+                         args=(names, target), daemon=True).start()
+
+    def _save_batch_files_thread(self, names, target):
+        done = 0
+        failed = []
+        total = len(names)
+        for i, name in enumerate(names, 1):
+            try:
+                src = self._chat_file_path(name)
+                if not src or not os.path.exists(src):
+                    failed.append(name)
+                    continue
+                _, dst = _unique_filepath(target, name)
+                shutil.copyfile(src, dst)
+                done += 1
+            except Exception as e:
+                failed.append(name)
+                logger.append(f"另存失败 ({name}): {e}", "ERROR")
+            self.root.after(0, lambda i=i: self._chat_hint.configure(
+                text=f"正在另存 {i}/{total}…"))
+        self.root.after(0, self._on_batch_saved, done, total, failed, target)
+
+    def _on_batch_saved(self, done, total, failed, target):
+        if done:
+            logger.append(f"已另存 {done} 个文件到 {target}", "SUCCESS")
+        if failed:
+            self._chat_set_hint(f"另存 {done}/{total}，{len(failed)} 个失败")
+            messagebox.showerror("另存失败", "以下文件未能另存：\n" + "\n".join(failed[:10]))
+        else:
+            self._chat_set_hint(f"已另存 {done} 个文件")
 
     def _render_chat_bubble(self, m: dict):
         out = m.get("direction") == "out"
@@ -3103,30 +3400,7 @@ class ServerUI:
         meta.pack(anchor="w", padx=10, pady=(6, 0))
 
         if file_info:
-            name = file_info.get("name", "")
-            deleted = bool(file_info.get("deleted"))
-            body = ctk.CTkFrame(bubble, fg_color="transparent")
-            body.pack(anchor="w", padx=10, pady=(2, 8))
-            ctk.CTkLabel(
-                body, text=name, anchor="w", justify="left", wraplength=380,
-                text_color="#ffffff" if out else self.TEXT_PRIMARY,
-                font=ctk.CTkFont(family="Segoe UI", size=13, weight="bold")).pack(anchor="w")
-            info_row = ctk.CTkFrame(body, fg_color="transparent")
-            info_row.pack(anchor="w", pady=(2, 0))
-            ctk.CTkLabel(
-                info_row, text=_human_size(file_info.get("size") or 0) + (" · 已删除" if deleted else ""),
-                text_color="#ffffff" if out else self.TEXT_SECONDARY,
-                font=ctk.CTkFont(family="Segoe UI", size=10)).pack(side=tk.LEFT)
-            if not deleted:
-                for btn_text, cmd in (
-                    ("打开", lambda n=name: self._open_chat_file(n)),
-                    ("另存为", lambda n=name: self._save_chat_file_as(n)),
-                ):
-                    ctk.CTkButton(
-                        info_row, text=btn_text, width=48, height=22, corner_radius=4,
-                        fg_color="#ffffff", hover_color="#e8e8e8", text_color="#333333",
-                        font=ctk.CTkFont(family="Segoe UI", size=10),
-                        command=cmd).pack(side=tk.LEFT, padx=(8, 0))
+            self._render_chat_file_row(bubble, file_info, out, wraplength=300, pady=(2, 8))
             return
 
         txt = ctk.CTkLabel(
@@ -3231,6 +3505,7 @@ class ServerUI:
     def _send_chat_files_thread(self, paths: list[str]):
         save_dir = app_state.save_directory
         max_size = app_state.max_file_size_bytes
+        batch = _new_batch_id()
         sent = 0
         for src in paths:
             try:
@@ -3246,7 +3521,7 @@ class ServerUI:
                 except BaseException:
                     _discard_part_file(part_path)
                     raise
-                app_state.send_outgoing_chat("", {"name": name, "size": size})
+                app_state.send_outgoing_chat("", {"name": name, "size": size, "batch": batch})
                 sent += 1
             except Exception as e:
                 logger.append(f"发送文件失败 ({os.path.basename(src)}): {e}", "ERROR")
@@ -3343,18 +3618,6 @@ class ServerUI:
         self.port_entry.bind("<FocusOut>", lambda e: self._flush_debounce("port", self._on_port_changed))
         self._toggle_port_input()
 
-        _label(net_row, "单文件上限", width=76).pack(side=tk.LEFT)
-        self.max_size_var = tk.StringVar(value=str(app_state.config.max_file_size_mb))
-        self.max_size_spin = ctk.CTkEntry(
-            net_row, width=70, height=28, corner_radius=4,
-            textvariable=self.max_size_var, font=_entry_font)
-        self.max_size_spin.pack(side=tk.LEFT, padx=(0, 4))
-        self.max_size_spin.bind("<KeyRelease>", lambda e: self._debounce("max_size", self._on_max_size_changed))
-        self.max_size_spin.bind("<FocusOut>", lambda e: self._flush_debounce("max_size", self._on_max_size_focus_out))
-        ctk.CTkLabel(net_row, text="MB", anchor="w", font=_label_font,
-                     text_color=self.TEXT_SECONDARY).pack(side=tk.LEFT)
-        self._bind_tooltip(self.max_size_spin, f"超过该上限的文件将被拒绝上传（1-{MAX_FILE_SIZE_MB_LIMIT}MB）")
-
         # 热点凭据
         hs_row = _row(net_card)
         _label(hs_row, "热点名称").pack(side=tk.LEFT)
@@ -3386,7 +3649,7 @@ class ServerUI:
         self._bind_tooltip(hs_row, "热点名称不超过 32 个字符，密码 8-63 个字符；\n开启或关闭热点请在左侧栏底部的热点开关中操作")
         self._refresh_hotspot_input_state()
 
-        # 两个行为开关同一行
+        # 行为开关与网页刷新同一行
         behavior_row = _row(net_card)
         self.hide_captive_var = tk.BooleanVar(value=app_state.config.hide_captive_network)
         self._hide_captive_cb = _check(behavior_row, "隐藏需认证的网络", self.hide_captive_var,
@@ -3394,13 +3657,6 @@ class ServerUI:
         self._hide_captive_cb.pack(side=tk.LEFT)
         self._bind_tooltip(self._hide_captive_cb,
                            "酒店/校园等需登录认证的网络，设备间通常无法互通；开启后自动检测并隐藏这类地址")
-
-        self.save_text_var = tk.BooleanVar(value=app_state.config.save_text_as_file)
-        self._save_text_cb = _check(behavior_row, "纸条另存为 .txt", self.save_text_var,
-                                    self._on_save_text_toggle)
-        self._save_text_cb.pack(side=tk.LEFT, padx=(24, 0))
-        self._bind_tooltip(self._save_text_cb,
-                           "关闭后不再在工作目录生成 .txt 文件，纸条仍会显示在「纸条」页")
 
         self._poll_interval_var = tk.StringVar(value=str(app_state.config.chat_poll_interval_sec))
         ctk.CTkLabel(behavior_row, text="网页刷新", height=24, font=_label_font,
@@ -3415,40 +3671,29 @@ class ServerUI:
                      text_color=self.TEXT_PRIMARY).pack(side=tk.LEFT, padx=(4, 0))
         self._bind_tooltip(behavior_row,
                            "隐藏需认证的网络：酒店/校园等需登录的网络，设备间通常无法互通\n"
-                           "纸条另存为 .txt：关闭后不再生成 .txt，纸条仍显示在「纸条」页\n"
                            "网页刷新：手机网页端拉取新纸条的间隔，调大更省电，仅在纸条页可见时生效")
 
-        # 缓存清理：保留时长 + 总量上限同一行
+        # 缓存上限：0 表示不自动清理
         cache_row = _row(net_card)
-        self.cache_clean_var = tk.BooleanVar(value=app_state.config.cache_clean_enabled)
-        self._cache_clean_cb = _check(cache_row, "自动清理", self.cache_clean_var,
-                                      self._on_cache_clean_toggle)
-        self._cache_clean_cb.pack(side=tk.LEFT)
-        self.cache_hours_var = tk.StringVar(value=str(app_state.config.cache_clean_hours))
-        self.cache_hours_entry = ctk.CTkEntry(
-            cache_row, width=52, height=28, corner_radius=4,
-            textvariable=self.cache_hours_var, font=_entry_font)
-        self.cache_hours_entry.pack(side=tk.LEFT, padx=(8, 4))
-        self.cache_hours_entry.bind("<KeyRelease>", lambda e: self._debounce("cache_hours", self._on_cache_limit_changed))
-        self.cache_hours_entry.bind("<FocusOut>", lambda e: self._flush_debounce("cache_hours", self._on_cache_limit_focus_out))
-        ctk.CTkLabel(cache_row, text="小时", font=_label_font,
-                     text_color=self.TEXT_SECONDARY).pack(side=tk.LEFT)
-
-        _label(cache_row, "缓存上限", width=64).pack(side=tk.LEFT, padx=(16, 0))
-        self.cache_max_var = tk.StringVar(value=str(app_state.config.cache_max_mb))
-        self.cache_max_entry = ctk.CTkEntry(
-            cache_row, width=70, height=28, corner_radius=4,
-            textvariable=self.cache_max_var, font=_entry_font)
-        self.cache_max_entry.pack(side=tk.LEFT, padx=(0, 4))
-        self.cache_max_entry.bind("<KeyRelease>", lambda e: self._debounce("cache_max", self._on_cache_limit_changed))
-        self.cache_max_entry.bind("<FocusOut>", lambda e: self._flush_debounce("cache_max", self._on_cache_limit_focus_out))
-        ctk.CTkLabel(cache_row, text="MB", font=_label_font,
-                     text_color=self.TEXT_SECONDARY).pack(side=tk.LEFT)
+        _label(cache_row, "缓存上限", width=64).pack(side=tk.LEFT)
+        self.cache_limit_var = tk.StringVar(value=str(app_state.config.cache_limit_value))
+        self.cache_limit_entry = ctk.CTkEntry(
+            cache_row, width=64, height=28, corner_radius=4,
+            textvariable=self.cache_limit_var, font=_entry_font)
+        self.cache_limit_entry.pack(side=tk.LEFT, padx=(0, 4))
+        self.cache_limit_entry.bind("<KeyRelease>", lambda e: self._debounce("cache_limit", self._on_cache_limit_changed))
+        self.cache_limit_entry.bind("<FocusOut>", lambda e: self._flush_debounce("cache_limit", self._on_cache_limit_focus_out))
+        self.cache_unit_var = tk.StringVar(value=app_state.config.cache_limit_unit)
+        ctk.CTkOptionMenu(
+            cache_row, variable=self.cache_unit_var, values=["MB", "GB"],
+            height=26, width=64, corner_radius=4, font=_entry_font,
+            command=self._on_cache_unit_changed,
+        ).pack(side=tk.LEFT)
         self._bind_tooltip(cache_row,
                            "工作目录只当缓存用，聊天记录里的文件引用会随文件一起失效\n"
-                           "自动清理：超过保留时长（1-720 小时）的文件会被删除\n"
-                           "缓存上限：目录总大小超过该值后从最旧的文件开始删（1MB-100GB）")
-        self._refresh_cache_input_state()
+                           "目录总大小超过该上限后，从最旧的文件开始删除（上限 100GB）\n"
+                           "该上限同时也是单文件上传上限，避免刚传完就被清理\n"
+                           "填 0 表示不自动清理，文件只在手动删除时消失")
 
         # ---------- 卡片2：启动与窗口 ----------
         start_card = self._make_card(page, "启动与窗口")
@@ -3844,26 +4089,6 @@ class ServerUI:
         except ValueError:
             pass
     
-    def _on_max_size_changed(self):
-        try:
-            size = int(self.max_size_var.get())
-        except ValueError:
-            return
-        if not (1 <= size <= MAX_FILE_SIZE_MB_LIMIT):
-            return
-        if size != app_state.config.max_file_size_mb:
-            app_state.config.max_file_size_mb = size
-            logger.append(f"文件大小上限已更改为: {size}MB", "INFO")
-    
-    def _on_max_size_focus_out(self):
-        self._on_max_size_changed()
-        try:
-            size = int(self.max_size_var.get())
-        except ValueError:
-            size = 0
-        if not (1 <= size <= MAX_FILE_SIZE_MB_LIMIT):
-            self.max_size_var.set(str(app_state.config.max_file_size_mb))
-    
     def open_directory(self):
         dir_path = app_state.save_directory
         if not os.path.isdir(dir_path):
@@ -3890,10 +4115,10 @@ class ServerUI:
             self.hotspot_status_label.configure(text=text, text_color=color)
 
     def _hotspot_alert(self, title: str, message: str):
+        """窗口藏到托盘时不能弹对话框（用户看不见），只留日志，回到窗口后再看「日志」页。"""
+        logger.append(f"{title}: {message}", "ERROR")
         if getattr(self, "_ui_visible", True):
             messagebox.showerror(title, message)
-        else:
-            self._tray.notify(message, title)
 
     def _refresh_hotspot_input_state(self):
         """同步凭据输入与开关的可用状态（凭据始终可编辑）。"""
@@ -4484,62 +4709,31 @@ class ServerUI:
         if getattr(self, "server_running", False):
             self._refresh_url_display()
 
-    def _on_save_text_toggle(self):
-        app_state.config.save_text_as_file = self.save_text_var.get()
-
-    def _refresh_cache_input_state(self):
-        state = "normal" if app_state.config.cache_clean_enabled else "disabled"
-        try:
-            self.cache_hours_entry.configure(state=state)
-        except Exception:
-            pass
-
-    def _on_cache_clean_toggle(self):
-        app_state.config.cache_clean_enabled = self.cache_clean_var.get()
-        self._refresh_cache_input_state()
+    def _on_cache_unit_changed(self, _value=None):
+        app_state.config.cache_limit_unit = self.cache_unit_var.get()
 
     def _on_cache_limit_changed(self):
         try:
-            hours = int(self.cache_hours_var.get())
+            value = int(self.cache_limit_var.get())
         except ValueError:
-            hours = None
-        if hours is not None and 1 <= hours <= 720:
-            app_state.config.cache_clean_hours = hours
-        try:
-            max_mb = int(self.cache_max_var.get())
-        except ValueError:
-            max_mb = None
-        if max_mb is not None and 1 <= max_mb <= 1024 * 100:
-            app_state.config.cache_max_mb = max_mb
+            return
+        if 0 <= value <= CACHE_LIMIT_VALUE_MAX:
+            app_state.config.cache_limit_value = value
 
     def _on_cache_limit_focus_out(self):
         self._on_cache_limit_changed()
         try:
-            hours = int(self.cache_hours_var.get())
+            value = int(self.cache_limit_var.get())
         except ValueError:
-            hours = 0
-        if not (1 <= hours <= 720):
-            self.cache_hours_var.set(str(app_state.config.cache_clean_hours))
-        try:
-            max_mb = int(self.cache_max_var.get())
-        except ValueError:
-            max_mb = 0
-        if not (1 <= max_mb <= 1024 * 100):
-            self.cache_max_var.set(str(app_state.config.cache_max_mb))
+            value = -1
+        if not (0 <= value <= CACHE_LIMIT_VALUE_MAX):
+            self.cache_limit_var.set(str(app_state.config.cache_limit_value))
 
     def _on_chat_received(self, entry: dict):
-        file_info = entry.get("file") if isinstance(entry, dict) else None
-        if file_info:
-            title = f"收到文件: {file_info.get('name', '')}"
-        else:
-            text = entry.get("text", "") if isinstance(entry, dict) else str(entry)
-            preview = text if len(text) <= 40 else text[:40] + "…"
-            title = f"收到纸条: {preview}"
-        try:
-            self._tray.notify(title, f"{APP_NAME} - 新消息")
-        except Exception:
-            pass
         self._refresh_chat_ui()
+        if self._current_page != "chat":
+            self._unread_chat += 1
+            self._set_nav_badge("chat", self._unread_chat)
 
     def _show_net_warning(self, text: str):
         self._net_warn_label.configure(text=text)
@@ -4628,7 +4822,6 @@ class ServerUI:
             self.root.withdraw()
             self._tray.update_menu()
             self._tray.update_tooltip()
-            self._tray.show_notification()
         except Exception:
             pass
         finally:
@@ -4670,6 +4863,14 @@ class ServerUI:
             if hasattr(self, "update_last_check_label"):
                 self.update_last_check_label.configure(text=f"上次检查: {today_str}")
         self.root.after(0, _update_label)
+
+    def _show_update_hint(self, version_str: str):
+        """自动检查发现新版本时不弹系统通知，把「上次检查」标签直接改成可点击的入口。"""
+        label = getattr(self, "update_last_check_label", None)
+        if label is None:
+            return
+        label.configure(text=f"新版本 {version_str}", text_color=self.ACCENT_COLOR, cursor="hand2")
+        label.bind("<Button-1>", lambda e: self._check_update_async())
     
     def _start_update_check(self):
         if app_state.config.auto_update_enabled and self._should_check_update():
@@ -4957,10 +5158,8 @@ class ServerUI:
                     commit_messages = self._fetch_latest_commit_messages(3)
                     self.root.after(0, lambda: self._prompt_update(data, exe_asset, asset_type, local_ver_str, remote_ver_str, commit_messages))
                 else:
-                    self.root.after(0, lambda: self._tray.notify(
-                        f"发现新版本 {remote_ver_str}，可在设置页检查更新",
-                        f"{APP_NAME} - 版本更新"
-                    ))
+                    logger.append(f"发现新版本 {remote_ver_str}，可在设置页检查更新", "SUCCESS")
+                    self.root.after(0, lambda: self._show_update_hint(remote_ver_str))
             elif manual:
                 self.root.after(0, lambda: messagebox.showinfo(
                     "检查更新",

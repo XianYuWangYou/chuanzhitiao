@@ -9,6 +9,7 @@ release.py 在发布前会自动调用；也可单独运行：
 from __future__ import annotations
 
 import ctypes
+import os
 import re
 import shutil
 import sys
@@ -21,6 +22,9 @@ from PIL import Image, ImageGrab
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO_ROOT))
+
+TMP_DIR = Path(tempfile.mkdtemp(prefix="czt_preview_"))
+os.environ["CZT_CONFIG_DIR"] = str(TMP_DIR)
 
 import chuanzhitiao as app
 
@@ -242,7 +246,7 @@ class _CaptureJob:
 
 
 def main() -> int:
-    tmp_dir = Path(tempfile.mkdtemp(prefix="czt_preview_"))
+    tmp_dir = TMP_DIR
     ui = None
     try:
         _patch_app()
@@ -253,13 +257,25 @@ def main() -> int:
         config.save_directory = str(work_dir)
         app.app_state.config = config
 
-        sample = work_dir / "旅行照片.jpg"
-        sample.write_bytes(b"\xff\xd8\xff\xe0" + b"\x00" * 96)
+        from PIL import ImageDraw
+
+        batch = "preview-batch"
+        demo_files = []
+        for name, color in (("旅行照片.jpg", (64, 128, 200)),
+                            ("夜景.png", (24, 24, 64)),
+                            ("海边.jpg", (32, 160, 170))):
+            img = Image.new("RGB", (96, 72), color)
+            ImageDraw.Draw(img).rectangle([8, 8, 88, 64], outline=(255, 255, 255), width=2)
+            img.save(work_dir / name)
+            demo_files.append({"name": name, "size": (work_dir / name).stat().st_size,
+                               "batch": batch})
 
         base = time.time()
         demo = [
             ("in", "在吗？刚才拍的照片发我一份", None, -180),
-            ("out", "", {"name": "旅行照片.jpg", "size": 102400}, -120),
+            ("out", "", demo_files[0], -120),
+            ("out", "", demo_files[1], -119),
+            ("out", "", demo_files[2], -118),
             ("in", "收到了，谢谢！", None, -60),
         ]
         app.app_state.chat_messages = [
