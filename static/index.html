@@ -712,8 +712,37 @@
             gap: 4px;
         }
         .chat-msg.out { justify-content: flex-end; }
-        .chat-bubble {
+        .chat-col {
+            display: flex;
+            flex-direction: column;
             max-width: 75%;
+        }
+        .chat-msg.in .chat-col { align-items: flex-start; }
+        .chat-msg.out .chat-col { align-items: flex-end; }
+        .chat-avatar {
+            flex: none;
+            width: 36px;
+            height: 36px;
+            border-radius: 50%;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            color: #fff;
+            font-size: 16px;
+            font-weight: 600;
+            overflow: hidden;
+            background: #999;
+            -webkit-user-select: none;
+            user-select: none;
+        }
+        .chat-avatar img {
+            width: 100%;
+            height: 100%;
+            object-fit: cover;
+            display: block;
+        }
+        .chat-bubble {
+            max-width: 100%;
             padding: 8px 12px;
             border-radius: 12px;
             font-size: 14px;
@@ -757,9 +786,26 @@
             color: #fff;
             border-top-right-radius: 4px;
         }
+        .chat-file-card {
+            max-width: 100%;
+            padding: 8px 10px;
+            border-radius: 6px;
+            font-size: 13px;
+            line-height: 1.4;
+            word-break: break-word;
+        }
+        .chat-msg.in .chat-file-card {
+            background: var(--bg-card, #fff);
+            border: 1px solid var(--border);
+            color: var(--text-primary);
+        }
+        .chat-msg.out .chat-file-card {
+            background: var(--accent);
+            color: #fff;
+        }
         .chat-meta {
             font-size: 10px;
-            opacity: 0.75;
+            color: var(--text-secondary);
             margin-bottom: 2px;
             -webkit-user-select: none;
             user-select: none;
@@ -873,7 +919,6 @@
             max-width: 220px;
             max-height: 180px;
             border-radius: 6px;
-            margin-bottom: 6px;
             cursor: pointer;
         }
         .chat-text-toggle {
@@ -1095,13 +1140,16 @@
             const row = document.createElement('div');
             row.className = 'chat-msg ' + (out ? 'out' : 'in');
             row.dataset.chatKey = g.domKey;
+            const avatar = createChatAvatar(g.msgs[0]);
+            const col = document.createElement('div');
+            col.className = 'chat-col';
             const bubble = document.createElement('div');
             bubble.className = 'chat-bubble';
             const t = g.msgs[0].time || '';
             const meta = document.createElement('div');
             meta.className = 'chat-meta';
-            meta.textContent = (out ? '我' : '主机') + (t ? ' · ' + t.slice(11, 16) : '');
-            bubble.appendChild(meta);
+            meta.textContent = chatSenderName(g.msgs[0]) + (t ? ' · ' + t.slice(11, 16) : '');
+            col.appendChild(meta);
 
             g.msgs.forEach(function (m, i) {
                 const full = m.text || '';
@@ -1137,11 +1185,14 @@
                 e.stopPropagation();
                 copyChatText(joined, btn);
             });
+            col.appendChild(bubble);
             if (out) {
                 row.appendChild(btn);
-                row.appendChild(bubble);
+                row.appendChild(col);
+                row.appendChild(avatar);
             } else {
-                row.appendChild(bubble);
+                row.appendChild(avatar);
+                row.appendChild(col);
                 row.appendChild(btn);
             }
             return row;
@@ -1152,12 +1203,13 @@
             const row = document.createElement('div');
             row.className = 'chat-msg ' + (out ? 'out' : 'in');
             row.dataset.chatKey = m.domKey;
-            const bubble = document.createElement('div');
-            bubble.className = 'chat-bubble';
+            const avatar = createChatAvatar(m);
+            const col = document.createElement('div');
+            col.className = 'chat-col';
             const meta = document.createElement('div');
             meta.className = 'chat-meta';
-            meta.textContent = (out ? '我' : '主机') + (m.time ? ' · ' + m.time.slice(11, 16) : '');
-            bubble.appendChild(meta);
+            meta.textContent = chatSenderName(m) + (m.time ? ' · ' + m.time.slice(11, 16) : '');
+            col.appendChild(meta);
             const name = (m.file && m.file.name) || '';
             const ext = name.split('.').pop().toLowerCase();
             if (name && !m.file.deleted && _CHAT_THUMB_EXTS.includes(ext)) {
@@ -1169,10 +1221,20 @@
                 img.addEventListener('click', function () {
                     previewFile(name, '/preview/' + encodeURIComponent(name));
                 });
-                bubble.appendChild(img);
+                col.appendChild(img);
+            } else {
+                const bubble = document.createElement('div');
+                bubble.className = 'chat-file-card';
+                bubble.appendChild(renderChatFileRow(m));
+                col.appendChild(bubble);
             }
-            bubble.appendChild(renderChatFileRow(m));
-            row.appendChild(bubble);
+            if (out) {
+                row.appendChild(col);
+                row.appendChild(avatar);
+            } else {
+                row.appendChild(avatar);
+                row.appendChild(col);
+            }
             return row;
         }
 
@@ -1284,15 +1346,16 @@
                 const f = m.file;
                 const ts = chatTs(m);
                 if (!f || !f.name) {
+                    const skey = chatSenderKey(m);
                     const last = groups[groups.length - 1];
-                    if (last && last.kind === 'text' && last.direction === m.direction
+                    if (last && last.kind === 'text' && last.sender === skey
                         && ts !== null && last.lastTs !== null
                         && ts >= last.lastTs && ts - last.lastTs <= _CHAT_GROUP_GAP) {
                         last.msgs.push(m);
                         last.lastTs = ts;
                         return;
                     }
-                    groups.push({ kind: 'text', direction: m.direction, msgs: [m], lastTs: ts });
+                    groups.push({ kind: 'text', sender: skey, msgs: [m], lastTs: ts });
                     return;
                 }
                 const batch = f.batch || '';
@@ -1362,13 +1425,16 @@
             const row = document.createElement('div');
             row.className = 'chat-msg ' + (out ? 'out' : 'in');
             row.dataset.chatKey = g.domKey;
+            const avatar = createChatAvatar(g.msgs[0]);
+            const col = document.createElement('div');
+            col.className = 'chat-col';
             const bubble = document.createElement('div');
-            bubble.className = 'chat-bubble';
+            bubble.className = 'chat-file-card';
             const meta = document.createElement('div');
             meta.className = 'chat-meta';
             const t = g.msgs[0].time || '';
-            meta.textContent = (out ? '我' : '主机') + (t ? ' · ' + t.slice(11, 16) : '');
-            bubble.appendChild(meta);
+            meta.textContent = chatSenderName(g.msgs[0]) + (t ? ' · ' + t.slice(11, 16) : '');
+            col.appendChild(meta);
 
             const expanded = !!g.expanded;
             const total = g.msgs.reduce(function (s, m) { return s + (m.file.size || 0); }, 0);
@@ -1394,7 +1460,14 @@
                 g.msgs.forEach(function (m) { body.appendChild(renderChatFileRow(m)); });
                 bubble.appendChild(body);
             }
-            row.appendChild(bubble);
+            col.appendChild(bubble);
+            if (out) {
+                row.appendChild(col);
+                row.appendChild(avatar);
+            } else {
+                row.appendChild(avatar);
+                row.appendChild(col);
+            }
             return row;
         }
 
@@ -1513,11 +1586,70 @@
         }
 
         const CHAT_POLL_MS = __CHAT_POLL_MS__;
+        let HOST_PROFILE = __HOST_PROFILE__;
+        const _AVATAR_COLORS = [
+            '#5B8FF9', '#5AD8A6', '#F6BD16', '#E8684A',
+            '#6DC8EC', '#9270CA', '#FF9D4D', '#269A99',
+            '#FF99C3', '#73C0DE', '#FC7C7B', '#9D6FE0',
+        ];
+        function _hashStr(s) {
+            let h = 0;
+            for (let i = 0; i < s.length; i++) { h = ((h << 5) - h + s.charCodeAt(i)) | 0; }
+            return Math.abs(h);
+        }
+        function _avatarColor(key) {
+            return _AVATAR_COLORS[_hashStr(key || '?') % _AVATAR_COLORS.length];
+        }
+        function chatSenderKey(m) {
+            if (m.direction === 'out') return 'host';
+            return (m.sender || '').trim() || 'unknown';
+        }
+        function chatSenderName(m) {
+            if (m.direction === 'out') return (HOST_PROFILE.name || '').trim() || '主机';
+            return (m.sender || '').trim() || '未知设备';
+        }
+        function createChatAvatar(m) {
+            const out = m.direction === 'in';
+            const wrap = document.createElement('div');
+            wrap.className = 'chat-avatar';
+            if (m.direction === 'out' && HOST_PROFILE.avatar) {
+                const img = document.createElement('img');
+                img.src = HOST_PROFILE.avatar_url || '/api/host_avatar';
+                img.alt = '';
+                img.loading = 'lazy';
+                img.onerror = function () { wrap.removeChild(img); renderDefaultAvatar(wrap, m); };
+                wrap.appendChild(img);
+            } else {
+                renderDefaultAvatar(wrap, m);
+            }
+            return wrap;
+        }
+        function renderDefaultAvatar(wrap, m) {
+            const name = chatSenderName(m);
+            const key = m.direction === 'out' ? 'host' : (name || '?');
+            wrap.style.background = _avatarColor(key);
+            wrap.textContent = (name || '?').trim().slice(0, 1).toUpperCase() || '?';
+        }
+
+        async function refreshHostProfile() {
+            try {
+                const resp = await fetch('/api/host_profile');
+                if (!resp.ok) return;
+                const p = await resp.json();
+                if (p.name === HOST_PROFILE.name && p.avatar === HOST_PROFILE.avatar
+                    && (p.avatar_url || '') === (HOST_PROFILE.avatar_url || '')) return;
+                HOST_PROFILE = p;
+                const box = document.getElementById('chatBox');
+                Array.prototype.slice.call(box.querySelectorAll('[data-chat-key]')).forEach(function (r) { r.remove(); });
+                if (_chatMessages && _chatMessages.length) renderChat(_chatMessages);
+            } catch (e) { /* 轮询失败忽略，下次再试 */ }
+        }
 
         setInterval(() => {
             if (document.hidden) return;
             if (document.getElementById('chat').classList.contains('active')) {
                 loadChat();
+                refreshHostProfile();
             }
         }, CHAT_POLL_MS);
 

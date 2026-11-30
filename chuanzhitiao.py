@@ -406,7 +406,9 @@ class ConfigManager:
             "hide_captive_network": True,
             "cache_limit_value": 2,
             "cache_limit_unit": "GB",
-            "chat_poll_interval_sec": CHAT_POLL_INTERVAL_DEFAULT
+            "chat_poll_interval_sec": CHAT_POLL_INTERVAL_DEFAULT,
+            "host_display_name": "",
+            "host_avatar": "",
         }
 
     _VALID_VIEW_MODES = ("large", "medium", "small", "details")
@@ -532,6 +534,34 @@ class ConfigManager:
         if CHAT_POLL_INTERVAL_MIN <= value <= CHAT_POLL_INTERVAL_MAX:
             self.config["chat_poll_interval_sec"] = value
             self.save()
+
+    @property
+    def host_display_name(self) -> str:
+        return (self.config.get("host_display_name") or "").strip()
+
+    @host_display_name.setter
+    def host_display_name(self, value: str):
+        self.config["host_display_name"] = (value or "").strip()
+        self.save()
+
+    @property
+    def host_avatar(self) -> str:
+        return (self.config.get("host_avatar") or "").strip()
+
+    @host_avatar.setter
+    def host_avatar(self, value: str):
+        self.config["host_avatar"] = (value or "").strip()
+        self.save()
+
+    def host_avatar_path(self) -> Path | None:
+        p = self.host_avatar
+        if not p:
+            return None
+        try:
+            path = Path(p)
+            return path if path.is_file() else None
+        except Exception:
+            return None
 
     @property
     def hotspot_enabled(self) -> bool:
@@ -703,6 +733,7 @@ class AppState:
                             "direction": m.get("direction", "in"),
                             "text": m.get("text", ""),
                             "time": m.get("time", ""),
+                            "sender": str(m.get("sender") or ""),
                         }
                         file_info = m.get("file")
                         if isinstance(file_info, dict) and file_info.get("name"):
@@ -750,12 +781,14 @@ class AppState:
         except Exception as e:
             logger.append(f"保存聊天记录失败: {e}", "ERROR")
 
-    def _append_chat(self, direction: str, text: str, file: dict | None = None) -> dict:
+    def _append_chat(self, direction: str, text: str, file: dict | None = None,
+                     sender: str = "") -> dict:
         entry = {
             "id": self._next_chat_id,
             "direction": direction,
             "text": text,
             "time": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+            "sender": sender,
         }
         if file:
             entry["file"] = file
@@ -766,10 +799,11 @@ class AppState:
         self._save_chat()
         return entry
 
-    def record_incoming_chat(self, text: str, file: dict | None = None) -> dict:
+    def record_incoming_chat(self, text: str, file: dict | None = None,
+                             sender: str = "") -> dict:
         """设备 → 主机：记入聊天并通知桌面端刷新/托盘提示（存文件由调用方处理）。"""
         with self._chat_lock:
-            entry = self._append_chat("in", text, file)
+            entry = self._append_chat("in", text, file, sender=sender)
         if self.on_chat_received is not None:
             try:
                 self.on_chat_received(entry)
@@ -1020,7 +1054,8 @@ def _make_upload_middleware(app):
             file_info = {"name": filename, "size": received}
             if batch:
                 file_info["batch"] = batch
-            app_state.record_incoming_chat("", file_info)
+            client = scope.get("client")
+            app_state.record_incoming_chat("", file_info, sender=client[0] if client else "")
             
             await _json_response(send, 200, {
                 "status": "success",
@@ -1103,10 +1138,39 @@ MAIN_HTML = _load_index_html()
 # API 路由
 # ============================================================
 
+def _host_profile_payload() -> dict:
+    """主机聊天资料：名字 + 是否自定义头像 + 带 mtime 的头像 URL。
+    URL 带 v= 是为了换头像后击穿浏览器缓存，否则设备端 img 会命中旧图。"""
+    path = app_state.config.host_avatar_path()
+    avatar_url = ""
+    if path is not None:
+        try:
+            avatar_url = "/api/host_avatar?v=%d" % int(os.stat(path).st_mtime)
+        except OSError:
+            avatar_url = "/api/host_avatar"
+    return {
+        "name": app_state.config.host_display_name,
+        "avatar": path is not None,
+        "avatar_url": avatar_url,
+    }
+
 @app.get("/", response_class=HTMLResponse)
 async def index():
     poll_ms = app_state.config.chat_poll_interval_sec * 1000
-    return MAIN_HTML.replace("__CHAT_POLL_MS__", str(poll_ms))
+    html = MAIN_HTML.replace("__CHAT_POLL_MS__", str(poll_ms))
+    html = html.replace("__HOST_PROFILE__", json.dumps(_host_profile_payload(), ensure_ascii=False))
+    return html
+
+@app.get("/api/host_profile")
+async def host_profile():
+    return _host_profile_payload()
+
+@app.get("/api/host_avatar")
+async def host_avatar():
+    path = app_state.config.host_avatar_path()
+    if path is None:
+        raise HTTPException(status_code=404, detail="未设置头像")
+    return FileResponse(str(path))
 
 @app.post("/upload")
 async def upload_file(request: Request, files: list[UploadFile] = File(...)):
@@ -1162,7 +1226,9 @@ async def upload_file(request: Request, files: list[UploadFile] = File(...)):
         file_info = {"name": filename, "size": file_size}
         if batch:
             file_info["batch"] = batch
-        app_state.record_incoming_chat("", file_info)
+        app_state.record_incoming_chat(
+            "", file_info,
+            sender=getattr(request.client, "host", "") or "")
     
     return {
         "status": "success",
@@ -1412,12 +1478,12 @@ async def set_view_mode(request: Request):
 _TEXT_MAX_CHARS = 1024 * 1024
 
 
-async def _handle_incoming_text(text: str) -> dict:
+async def _handle_incoming_text(text: str, sender: str = "") -> dict:
     """设备 → 主机：记入聊天并通知桌面端。文本本身已由 chat_history.json 持久化，
     工作目录只当缓存，再落一份 .txt 只会在文件列表里制造噪音。"""
     text = text[:_TEXT_MAX_CHARS]
 
-    entry = app_state.record_incoming_chat(text)
+    entry = app_state.record_incoming_chat(text, sender=sender)
     preview = text if len(text) <= 40 else text[:40] + "…"
     logger.append(f"收到纸条: {preview}", "SUCCESS")
 
@@ -1438,7 +1504,8 @@ async def post_chat(request: Request):
     text = data.get("text")
     if not isinstance(text, str) or not text.strip():
         raise HTTPException(status_code=400, detail="缺少 text 字段")
-    return await _handle_incoming_text(text)
+    sender = getattr(request.client, "host", "") or ""
+    return await _handle_incoming_text(text, sender=sender)
 
 
 @app.get("/api/chat")
@@ -2706,8 +2773,8 @@ _CHAT_THUMB_CACHE_LIMIT = 80
 _CHAT_GROUP_AUTO_EXPAND = 3
 _CHAT_THUMB_EXTS = {".jpg", ".jpeg", ".png", ".gif", ".bmp", ".webp", ".ico"}
 
-_CHAT_INLINE_W = 220
-_CHAT_INLINE_H = 180
+_CHAT_INLINE_W = 240
+_CHAT_INLINE_H = 300
 _CHAT_GROUP_GAP = 180
 _CHAT_TIME_SEP_GAP = 300
 _CHAT_TEXT_MAX_LINES = 12
@@ -2718,6 +2785,12 @@ _CHAT_SEND_W = 64
 _CHAT_INPUT_MIN_H = 32
 _CHAT_INPUT_MAX_H = 132
 _CHAT_INPUT_PLACEHOLDER = "输入文字 / 网址 / 代码，Enter 发送，Shift+Enter 换行"
+_CHAT_AVATAR_SIZE = 36
+_CHAT_AVATAR_COLORS = (
+    "#5B8FF9", "#5AD8A6", "#F6BD16", "#E8684A",
+    "#6DC8EC", "#9270CA", "#FF9D4D", "#269A99",
+    "#FF99C3", "#73C0DE", "#FC7C7B", "#9D6FE0",
+)
 _HOTSPOT_QR_SIZE = 116
 _ACCESS_QR_SIZE = 96
 _ACCESS_TILE_H = 132
@@ -2762,6 +2835,61 @@ def _chat_collapse_text(text: str) -> str:
     if len(text) > _CHAT_TEXT_MAX_CHARS:
         return text[:_CHAT_TEXT_MAX_CHARS] + "…"
     return text
+
+
+def _chat_sender_key(m: dict) -> str:
+    """分组用的发送方身份：主机发出统一算 host，设备按 IP 区分。"""
+    if m.get("direction") == "out":
+        return "host"
+    return (m.get("sender") or "").strip() or "unknown"
+
+
+def _avatar_color(key: str) -> str:
+    h = int(hashlib.md5((key or "?").encode("utf-8")).hexdigest(), 16)
+    return _CHAT_AVATAR_COLORS[h % len(_CHAT_AVATAR_COLORS)]
+
+
+def _make_default_avatar_pil(name: str, key: str, size: int = 72) -> Image.Image:
+    from PIL import ImageDraw, ImageFont
+    img = Image.new("RGBA", (size, size), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(img)
+    draw.ellipse((0, 0, size - 1, size - 1), fill=_avatar_color(key))
+    letter = (name or "?").strip()[:1].upper() or "?"
+    try:
+        font = ImageFont.truetype("arial.ttf", int(size * 0.5))
+    except Exception:
+        font = ImageFont.load_default()
+    bbox = draw.textbbox((0, 0), letter, font=font)
+    draw.text(
+        ((size - (bbox[2] - bbox[0])) / 2 - bbox[0],
+         (size - (bbox[3] - bbox[1])) / 2 - bbox[1]),
+        letter, fill="white", font=font)
+    return img
+
+
+def _make_photo_avatar_pil(path, size: int = 72) -> Image.Image:
+    from PIL import ImageDraw
+    with Image.open(path) as im:
+        im = ImageOps.exif_transpose(im).convert("RGBA")
+    im = ImageOps.fit(im, (size, size), method=Image.LANCZOS)
+    mask = Image.new("L", (size, size), 0)
+    ImageDraw.Draw(mask).ellipse((0, 0, size - 1, size - 1), fill=255)
+    out = Image.new("RGBA", (size, size), (0, 0, 0, 0))
+    out.paste(im, (0, 0), mask)
+    return out
+
+
+def _round_corners_pil(img, radius):
+    from PIL import ImageDraw
+    img = img.convert("RGBA")
+    w, h = img.size
+    r = max(0, min(radius, min(w, h) // 2))
+    mask = Image.new("L", (w, h), 0)
+    ImageDraw.Draw(mask).rounded_rectangle((0, 0, w - 1, h - 1), radius=r, fill=255)
+    out = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+    out.paste(img, (0, 0), mask)
+    return out
+
 
 _WM_DROPFILES = 0x0233
 _GWLP_WNDPROC = -4
@@ -2938,6 +3066,7 @@ class ServerUI:
         self._chat_thumb_loading: set[tuple] = set()
         self._chat_inline_cache: dict[tuple, ctk.CTkImage] = {}
         self._chat_inline_loading: set[tuple] = set()
+        self._chat_avatar_cache: dict = {}
         self._chat_widgets = {}
         self._chat_pack = {}
         self._chat_order = []
@@ -3470,23 +3599,24 @@ class ServerUI:
         return items
 
     def _group_chat(self, msgs):
-        """相邻 + 同批次的文件合成一张卡片；同向、间隔不超过 3 分钟的连续文本合成一组。
+        """相邻 + 同批次的文件合成一张卡片；同一发送方、间隔不超过 3 分钟的连续文本合成一组。
+        分组按发送方身份（主机 / 设备 IP）而不是单纯方向，否则两个设备会挤进同一组共用一个头像。
         存储层仍是一条消息一条记录：增量轮询按 id 下发，合并存储会让后追加的消息拿不到新 id。"""
         groups = []
         for m in msgs:
             f = m.get("file")
             ts = _chat_ts(m)
+            skey = _chat_sender_key(m)
             if not isinstance(f, dict):
                 last = groups[-1] if groups else None
                 if (last is not None and last["kind"] == "text"
-                        and last["direction"] == m.get("direction")
+                        and last["sender"] == skey
                         and ts is not None and last["last_ts"] is not None
                         and 0 <= ts - last["last_ts"] <= _CHAT_GROUP_GAP):
                     last["msgs"].append(m)
                     last["last_ts"] = ts
                     continue
-                groups.append({"kind": "text", "direction": m.get("direction"),
-                               "msgs": [m], "last_ts": ts})
+                groups.append({"kind": "text", "sender": skey, "msgs": [m], "last_ts": ts})
                 continue
             batch = f.get("batch") or ""
             if batch and groups and groups[-1]["kind"] == "files" and groups[-1]["batch"] == batch:
@@ -3494,6 +3624,133 @@ class ServerUI:
                 continue
             groups.append({"kind": "files", "batch": batch, "msgs": [m]})
         return groups
+
+    def _chat_sender_name(self, m: dict) -> str:
+        if m.get("direction") == "out":
+            return app_state.config.host_display_name or "我"
+        sender = (m.get("sender") or "").strip()
+        return sender or "未知设备"
+
+    def _chat_avatar_image(self, m: dict):
+        if m.get("direction") == "out":
+            path = app_state.config.host_avatar_path()
+            if path is not None:
+                try:
+                    st = os.stat(path)
+                    key = ("host", str(path), st.st_mtime, st.st_size)
+                    cached = self._chat_avatar_cache.get(key)
+                    if cached is not None:
+                        return cached
+                    pil = _make_photo_avatar_pil(path)
+                    img = ctk.CTkImage(light_image=pil, dark_image=pil,
+                                       size=(_CHAT_AVATAR_SIZE, _CHAT_AVATAR_SIZE))
+                    self._chat_avatar_cache[key] = img
+                    return img
+                except Exception:
+                    pass
+            name = app_state.config.host_display_name or "我"
+            key = ("default", "host", name[:1])
+        else:
+            name = (m.get("sender") or "").strip() or "未知设备"
+            key = ("default", name, name[:1])
+        cached = self._chat_avatar_cache.get(key)
+        if cached is not None:
+            return cached
+        pil = _make_default_avatar_pil(name, key[1])
+        img = ctk.CTkImage(light_image=pil, dark_image=pil,
+                           size=(_CHAT_AVATAR_SIZE, _CHAT_AVATAR_SIZE))
+        self._chat_avatar_cache[key] = img
+        return img
+
+    def _pack_chat_avatar(self, row, m: dict, out: bool, head: bool):
+        """头像放在气泡外侧（in 左 / out 右）。仅组首条显示头像，其余留同宽透明占位，
+        让连续消息的气泡左/右边界对齐，不会因为没头像而顶到边上。"""
+        if head:
+            img = self._chat_avatar_image(m)
+            widget = ctk.CTkLabel(row, image=img, text="", fg_color="transparent")
+            widget.image = img
+        else:
+            widget = ctk.CTkFrame(
+                row, width=_CHAT_AVATAR_SIZE, height=_CHAT_AVATAR_SIZE, fg_color="transparent")
+            widget.pack_propagate(False)
+        widget.pack(side=tk.RIGHT if out else tk.LEFT)
+        return widget
+
+    def _clear_chat_avatar_cache(self):
+        self._chat_avatar_cache.clear()
+
+    def _force_rebuild_chat(self):
+        """主机名字/头像变更后渲染项 key 不变，增量同步不会重建控件；这里清空全部重画。"""
+        for w in self._chat_widgets.values():
+            try:
+                w.destroy()
+            except Exception:
+                pass
+        self._chat_widgets.clear()
+        self._chat_pack.clear()
+        self._chat_order.clear()
+        self._chat_last_key = None
+        self._clear_chat_avatar_cache()
+        self._sync_chat_view()
+
+    def _on_host_name_changed(self):
+        app_state.config.host_display_name = self.host_name_var.get()
+        self._refresh_host_avatar_preview()
+        self._force_rebuild_chat()
+
+    def _refresh_host_avatar_preview(self):
+        path = app_state.config.host_avatar_path()
+        try:
+            if path is not None:
+                pil = _make_photo_avatar_pil(path, size=112)
+            else:
+                pil = _make_default_avatar_pil(
+                    app_state.config.host_display_name or "我", "host", size=112)
+        except Exception:
+            pil = _make_default_avatar_pil(
+                app_state.config.host_display_name or "我", "host", size=112)
+        img = ctk.CTkImage(light_image=pil, dark_image=pil, size=(56, 56))
+        try:
+            self._host_avatar_preview.configure(image=img, text="")
+            self._host_avatar_preview.image = img
+        except Exception:
+            pass
+
+    def _pick_host_avatar(self):
+        from tkinter import filedialog
+        path = filedialog.askopenfilename(
+            title="选择头像图片",
+            filetypes=[("图片文件", "*.png *.jpg *.jpeg *.gif *.bmp *.webp"),
+                       ("所有文件", "*.*")])
+        if not path:
+            return
+        try:
+            with Image.open(path) as im:
+                im = ImageOps.exif_transpose(im).convert("RGBA")
+                im = ImageOps.fit(im, (256, 256), method=Image.LANCZOS)
+                target = _config_dir() / "host_avatar.png"
+                im.save(target, "PNG")
+            app_state.config.host_avatar = str(target)
+        except Exception as e:
+            logger.append(f"设置头像失败: {e}", "ERROR")
+            try:
+                messagebox.showerror("设置头像失败", str(e))
+            except Exception:
+                pass
+            return
+        self._refresh_host_avatar_preview()
+        self._force_rebuild_chat()
+
+    def _clear_host_avatar(self):
+        old = app_state.config.host_avatar_path()
+        app_state.config.host_avatar = ""
+        if old is not None:
+            try:
+                os.remove(old)
+            except Exception:
+                pass
+        self._refresh_host_avatar_preview()
+        self._force_rebuild_chat()
 
     def _render_chat_files_card(self, group):
         msgs = group["msgs"]
@@ -3506,28 +3763,34 @@ class ServerUI:
         short_time = (" · " + time_str[11:16]) if len(time_str) >= 16 else ""
 
         row = ctk.CTkFrame(self._chat_scroll, fg_color="transparent")
+        self._pack_chat_avatar(row, msgs[0], out, True)
+        meta_anchor = "e" if out else "w"
+        col = ctk.CTkFrame(row, fg_color="transparent")
+        col.pack(side=tk.RIGHT if out else tk.LEFT, padx=6)
+
+        meta = ctk.CTkLabel(
+            col, text=self._chat_sender_name(msgs[0]) + short_time, anchor=meta_anchor,
+            text_color=self.TEXT_SECONDARY,
+            font=ctk.CTkFont(family="Segoe UI", size=10))
+        meta.pack(anchor=meta_anchor, pady=(0, 2))
+
         bubble = ctk.CTkFrame(
-            row, corner_radius=10,
+            col, corner_radius=6,
             fg_color=self.ACCENT_COLOR if out else ("#f0f0f0", "#3a3a3a"))
-        bubble.pack(side=tk.RIGHT if out else tk.LEFT, padx=6)
+        bubble.pack(anchor=meta_anchor)
 
         head = ctk.CTkFrame(bubble, fg_color="transparent")
         head.pack(fill=tk.X, padx=10, pady=(6, 4))
         title = ctk.CTkLabel(
             head,
-            text=f"{'▾' if expanded else '▸'} {len(files)} 个文件 · {_human_size(total)}{short_time}",
+            text=f"{'▾' if expanded else '▸'} {len(files)} 个文件 · {_human_size(total)}",
             anchor="w", cursor="hand2",
             text_color="#ffffff" if out else self.TEXT_PRIMARY,
             font=ctk.CTkFont(family="Segoe UI", size=12))
-        title.pack(side=tk.LEFT)
+        title.pack(side=tk.LEFT, fill=tk.X)
         title.bind("<Button-1>", lambda e, b=batch: self._toggle_chat_batch(b))
-        ctk.CTkButton(
-            head, text="另存全部", width=72, height=22, corner_radius=4,
-            fg_color="#ffffff", hover_color="#e8e8e8", text_color="#333333",
-            font=ctk.CTkFont(family="Segoe UI", size=10),
-            command=lambda ms=msgs: self._save_batch_files(ms)).pack(side=tk.RIGHT)
         self._bind_chat_menu(
-            [row, bubble, head, title],
+            [row, bubble, head, title, meta],
             [("展开/收起", lambda b=batch: self._toggle_chat_batch(b)),
              ("另存全部", lambda ms=msgs: self._save_batch_files(ms))])
 
@@ -3582,19 +3845,6 @@ class ServerUI:
             text=_human_size(file_info.get("size") or 0) + (" · 已删除" if deleted else ""),
             anchor="w", text_color="#ffffff" if out else self.TEXT_SECONDARY,
             font=ctk.CTkFont(family="Segoe UI", size=10)).pack(anchor="w")
-
-        if not deleted:
-            btn_col = ctk.CTkFrame(row, fg_color="transparent")
-            btn_col.pack(side=tk.RIGHT)
-            for btn_text, cmd in (
-                ("打开", lambda n=name: self._open_chat_file(n)),
-                ("另存为", lambda n=name: self._save_chat_file_as(n)),
-            ):
-                ctk.CTkButton(
-                    btn_col, text=btn_text, width=48, height=22, corner_radius=4,
-                    fg_color="#ffffff", hover_color="#e8e8e8", text_color="#333333",
-                    font=ctk.CTkFont(family="Segoe UI", size=10),
-                    command=cmd).pack(side=tk.LEFT, padx=(4, 0))
 
         if deleted:
             actions = [("复制文件名", lambda n=name: self._copy_chat_text(n))]
@@ -3686,7 +3936,7 @@ class ServerUI:
                 img.thumbnail((_CHAT_INLINE_W, _CHAT_INLINE_H))
                 if img.mode not in ("RGB", "L"):
                     img = img.convert("RGB")
-                pil = img.copy()
+                pil = _round_corners_pil(img.copy(), 6)
         except Exception:
             self._chat_inline_loading.discard(key)
             return
@@ -3704,7 +3954,7 @@ class ServerUI:
             if len(self._chat_inline_cache) >= _CHAT_THUMB_CACHE_LIMIT:
                 self._chat_inline_cache.pop(next(iter(self._chat_inline_cache)))
             self._chat_inline_cache[key] = img
-            label.configure(image=img, text="")
+            label.configure(image=img, text="", fg_color="transparent")
         except Exception:
             pass
 
@@ -3913,35 +4163,53 @@ class ServerUI:
         text = m.get("text", "")
         file_info = m.get("file") if isinstance(m.get("file"), dict) else None
         row = ctk.CTkFrame(self._chat_scroll, fg_color="transparent")
-        bubble = ctk.CTkFrame(
-            row, corner_radius=10,
-            fg_color=self.ACCENT_COLOR if out else ("#f0f0f0", "#3a3a3a"))
-        bubble.pack(side=tk.RIGHT if out else tk.LEFT, padx=6)
+        self._pack_chat_avatar(row, m, out, head)
+        meta_anchor = "e" if out else "w"
+        col = ctk.CTkFrame(row, fg_color="transparent")
+        col.pack(side=tk.RIGHT if out else tk.LEFT, padx=6)
         time_str = m.get("time") or ""
         short_time = (" · " + time_str[11:16]) if len(time_str) >= 16 else ""
         meta = None
         if head:
             meta = ctk.CTkLabel(
-                bubble, text=("我" if out else "设备") + short_time, anchor="w",
-                text_color="#ffffff" if out else self.TEXT_SECONDARY,
+                col, text=self._chat_sender_name(m) + short_time, anchor=meta_anchor,
+                text_color=self.TEXT_SECONDARY,
                 font=ctk.CTkFont(family="Segoe UI", size=10))
-            meta.pack(anchor="w", padx=10, pady=(6, 0))
+            meta.pack(anchor=meta_anchor, pady=(0, 2))
         opts = {"fill": tk.X, "pady": 3 if head else (0, 3)}
 
         if file_info:
             name = file_info.get("name", "")
             deleted = bool(file_info.get("deleted"))
-            if not deleted and Path(name).suffix.lower() in _CHAT_THUMB_EXTS:
+            is_image = (not deleted) and Path(name).suffix.lower() in _CHAT_THUMB_EXTS
+            if is_image:
                 holder = ctk.CTkLabel(
-                    bubble, text="图片加载中…",
-                    text_color="#ffffff" if out else self.TEXT_SECONDARY,
-                    font=ctk.CTkFont(family="Segoe UI", size=10), cursor="hand2")
-                holder.pack(padx=10, pady=(4, 2))
+                    col, text="图片加载中…",
+                    text_color=self.TEXT_SECONDARY,
+                    font=ctk.CTkFont(family="Segoe UI", size=10), cursor="hand2",
+                    fg_color=("#ececec", "#2c2c2c"), corner_radius=6)
+                holder.pack(anchor=meta_anchor, padx=2, pady=(0, 2))
                 holder.bind("<Button-1>", lambda e, n=name: self._open_chat_preview(n))
                 self._load_chat_inline(name, holder)
-            self._render_chat_file_row(bubble, file_info, out, wraplength=300, pady=(2, 8))
+                self._bind_chat_menu(
+                    [row, col, holder],
+                    [("打开预览", lambda n=name: self._open_chat_preview(n)),
+                     ("打开", lambda n=name: self._open_chat_file(n)),
+                     ("另存为", lambda n=name: self._save_chat_file_as(n)),
+                     ("复制文件名", lambda n=name: self._copy_chat_text(n))])
+            else:
+                bubble = ctk.CTkFrame(
+                    col, corner_radius=6,
+                    fg_color=self.ACCENT_COLOR if out else ("#f0f0f0", "#3a3a3a"))
+                bubble.pack(anchor=meta_anchor)
+                self._render_chat_file_row(bubble, file_info, out, wraplength=300, pady=(6, 8))
             row.pack(**opts)
             return row, opts
+
+        bubble = ctk.CTkFrame(
+            col, corner_radius=10,
+            fg_color=self.ACCENT_COLOR if out else ("#f0f0f0", "#3a3a3a"))
+        bubble.pack(anchor=meta_anchor)
 
         collapsed = (not expanded) and _chat_needs_collapse(text)
         shown = _chat_collapse_text(text) if collapsed else text
@@ -3949,7 +4217,7 @@ class ServerUI:
             bubble, text=shown, anchor="w", justify="left", wraplength=460,
             text_color="#ffffff" if out else self.TEXT_PRIMARY,
             font=ctk.CTkFont(family="Segoe UI", size=13))
-        txt.pack(anchor="w", padx=10, pady=(2, 2 if _chat_needs_collapse(text) else 8))
+        txt.pack(anchor="w", padx=10, pady=(6, 2 if _chat_needs_collapse(text) else 8))
         if _chat_needs_collapse(text):
             toggle = ctk.CTkLabel(
                 bubble, text=("收起" if expanded else "展开全文"), anchor="w", cursor="hand2",
@@ -3961,7 +4229,7 @@ class ServerUI:
         for w in (bubble, txt):
             w.bind("<Double-Button-1>", lambda e, t=text: self._copy_chat_text(t))
         self._bind_chat_menu(
-            [row, bubble, txt, meta],
+            [row, col, bubble, txt, meta],
             [("复制文字", lambda t=text: self._copy_chat_text(t))])
         row.pack(**opts)
         return row, opts
@@ -4298,7 +4566,32 @@ class ServerUI:
                 font=_label_font, checkbox_width=18, checkbox_height=18,
             )
 
-        # ---------- 卡片1：传输与网络 ----------
+        # ---------- 卡片1：聊天身份 ----------
+        identity_card = self._make_card(page, "聊天身份")
+        id_row = _row(identity_card, first=True)
+        self._host_avatar_preview = ctk.CTkLabel(
+            id_row, text="", width=56, height=56, fg_color="transparent")
+        self._host_avatar_preview.pack(side=tk.LEFT, padx=(0, 12))
+        _label(id_row, "名字", width=44).pack(side=tk.LEFT)
+        self.host_name_var = tk.StringVar(value=app_state.config.host_display_name)
+        self.host_name_entry = ctk.CTkEntry(
+            id_row, width=150, height=28, corner_radius=4,
+            textvariable=self.host_name_var, font=_entry_font, placeholder_text="默认「我」")
+        self.host_name_entry.pack(side=tk.LEFT, padx=(0, 8))
+        self.host_name_entry.bind("<KeyRelease>", lambda e: self._debounce("host_name", self._on_host_name_changed))
+        self.host_name_entry.bind("<FocusOut>", lambda e: self._flush_debounce("host_name", self._on_host_name_changed))
+        ctk.CTkButton(
+            id_row, text="选择头像", width=80, height=28, corner_radius=4,
+            font=_entry_font, command=self._pick_host_avatar).pack(side=tk.LEFT, padx=(0, 6))
+        ctk.CTkButton(
+            id_row, text="清除", width=56, height=28, corner_radius=4, font=_entry_font,
+            fg_color=("#f0f0f0", "#333333"), hover_color=("#e0e0e0", "#444444"),
+            text_color=self.TEXT_PRIMARY, command=self._clear_host_avatar).pack(side=tk.LEFT)
+        self._refresh_host_avatar_preview()
+        self._bind_tooltip(identity_card,
+                           "聊天里主机发出的消息显示这个头像和名字；\n设备端显示各自 IP 作为名字、IP 上色的默认头像")
+
+        # ---------- 卡片2：传输与网络 ----------
         net_card = self._make_card(page, "传输与网络")
 
         # 端口 + 上限同一行（两个数值项，合并省一行）
@@ -4394,7 +4687,7 @@ class ServerUI:
                            "该上限同时也是单文件上传上限，避免刚传完就被清理\n"
                            "填 0 表示不自动清理，文件只在手动删除时消失")
 
-        # ---------- 卡片2：启动与窗口 ----------
+        # ---------- 卡片3：启动与窗口 ----------
         start_card = self._make_card(page, "启动与窗口")
 
         # 两个启动开关同一行
@@ -4428,7 +4721,7 @@ class ServerUI:
         ).pack(side=tk.LEFT)
         self._bind_tooltip(close_row, "点击窗口关闭按钮时的行为：最小化到托盘可让服务继续运行")
 
-        # ---------- 卡片3：界面 ----------
+        # ---------- 卡片4：界面 ----------
         look_card = self._make_card(page, "界面")
 
         font_row = _row(look_card, first=True)
@@ -4482,7 +4775,7 @@ class ServerUI:
         self._font_size_var.trace_add("write", lambda *a: self._on_font_changed())
         self._bind_tooltip(font_row, "修改字体或字号后需重启应用才能生效")
 
-        # ---------- 卡片4：关于与更新 ----------
+        # ---------- 卡片5：关于与更新 ----------
         about_card = self._make_card(page, "关于与更新")
 
         info_row = _row(about_card, first=True)

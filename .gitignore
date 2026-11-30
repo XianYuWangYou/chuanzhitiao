@@ -24,6 +24,7 @@ Thumbs.db
 # Config & Data
 config.json
 chat_history.json
+host_avatar.png
 /output/
 /work/
 *.log
