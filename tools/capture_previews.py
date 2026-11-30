@@ -12,6 +12,7 @@ import ctypes
 import os
 import re
 import shutil
+import subprocess
 import sys
 import tempfile
 import time
@@ -29,6 +30,17 @@ os.environ["CZT_CONFIG_DIR"] = str(TMP_DIR)
 import chuanzhitiao as app
 
 PIC_DIR = REPO_ROOT / "pic"
+_WEB_VIEW = (430, 900)
+_WEB_SHOTS = (
+    ("pic4.PNG", "聊天页", ""),
+    ("pic5.PNG", "文件列表页", "#files"),
+)
+_BROWSER_CANDIDATES = (
+    r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
+    r"C:\Program Files\Microsoft\Edge\Application\msedge.exe",
+    r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+    r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe",
+)
 _PREVIEW_NAME_RE = re.compile(r"^pic\d+\.(png|jpe?g)$", re.IGNORECASE)
 _PW_RENDERFULLCONTENT = 0x00000002
 
@@ -164,6 +176,108 @@ def _capture_page(root, hwnd: int, target: Path) -> tuple[int, int]:
     return image.size
 
 
+def _find_browser() -> str:
+    """优先用环境变量指定的浏览器，其次找本机 Edge/Chrome，都没有则返回空串。"""
+    override = os.environ.get("CZT_PREVIEW_BROWSER", "").strip()
+    if override and Path(override).is_file():
+        return override
+    for candidate in _BROWSER_CANDIDATES:
+        if Path(candidate).is_file():
+            return candidate
+    for name in ("msedge", "chrome"):
+        found = shutil.which(name)
+        if found:
+            return found
+    return ""
+
+
+def _capture_web_page(url: str, target: Path, viewport: tuple[int, int]) -> tuple[int, int]:
+    """用无头浏览器截网页端；virtual-time-budget 让页面把消息和缩略图都拉完再拍。"""
+    browser = _find_browser()
+    if not browser:
+        raise RuntimeError("未找到 Edge/Chrome")
+    if target.exists():
+        target.unlink()
+    target.parent.mkdir(parents=True, exist_ok=True)
+    profile = TMP_DIR / ("browser_" + target.stem)
+    args = [
+        browser,
+        "--headless=new",
+        "--disable-gpu",
+        "--hide-scrollbars",
+        "--no-first-run",
+        "--no-default-browser-check",
+        "--disable-extensions",
+        "--disable-sync",
+        f"--user-data-dir={profile}",
+        f"--window-size={viewport[0]},{viewport[1]}",
+        "--virtual-time-budget=5000",
+        f"--screenshot={target}",
+        url,
+    ]
+    subprocess.run(
+        args, timeout=90, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
+    )
+    if not target.is_file():
+        raise RuntimeError("浏览器没有生成截图文件")
+    with Image.open(target) as img:
+        size = img.size
+        if _looks_blank(img):
+            raise RuntimeError("截图内容为空")
+    return size
+
+
+def _capture_web(stage: Path) -> list[tuple[str, tuple[int, int]]]:
+    """网页端截图：单独起一个 uvicorn，按标签页逐个拍，不经过 Tk 窗口。
+
+    桌面截图要在 Tk 主循环里跑，而无头浏览器从 Tk 回调里拉起来会让整个进程被系统
+    直接杀掉（退出码 0xCFFFFFFF），所以网页端挪到建窗之前单独完成。
+    """
+    import threading
+    import uvicorn
+
+    shots: list[tuple[str, tuple[int, int]]] = []
+    port, sock, err = app.open_listen_socket(None)
+    if sock is None:
+        print(f"[!] 无法分配端口，跳过网页端截图: {err}")
+        return shots
+    config = uvicorn.Config(
+        app.app, host="127.0.0.1", port=port, log_level="warning", log_config=None
+    )
+    server = uvicorn.Server(config)
+    thread = threading.Thread(
+        target=server.run, kwargs={"sockets": [sock]}, name="preview-uvicorn", daemon=True
+    )
+    thread.start()
+    try:
+        deadline = time.monotonic() + 20
+        while time.monotonic() < deadline:
+            if server.started:
+                break
+            if not thread.is_alive():
+                raise RuntimeError("uvicorn 启动失败")
+            time.sleep(0.05)
+        else:
+            raise RuntimeError("uvicorn 启动超时")
+        for name, label, anchor in _WEB_SHOTS:
+            url = f"http://127.0.0.1:{port}/{anchor}"
+            try:
+                size = _capture_web_page(url, stage / name, _WEB_VIEW)
+            except Exception as e:
+                print(f"[!] 网页端{label}截图失败，跳过: {e}")
+                continue
+            shots.append((name, size))
+            print(f"[OK] pic/{name} 网页端{label} {size[0]}x{size[1]}")
+    except Exception as e:
+        print(f"[!] 网页端截图失败，跳过: {e}")
+        return shots
+    finally:
+        server.should_exit = True
+        thread.join(timeout=10)
+        app.close_listen_socket(sock)
+    return shots
+
+
 def _remove_stale_previews(keep: set[str]) -> list[str]:
     removed: list[str] = []
     if not PIC_DIR.exists():
@@ -234,7 +348,11 @@ class _CaptureJob:
         PIC_DIR.mkdir(parents=True, exist_ok=True)
         for name in self.sizes:
             shutil.move(str(self.stage / name), str(PIC_DIR / name))
-        removed = _remove_stale_previews(set(self.sizes))
+        keep = set(self.sizes)
+        for name, _label, _anchor in _WEB_SHOTS:
+            if name not in keep and (PIC_DIR / name).is_file():
+                keep.add(name)
+        removed = _remove_stale_previews(keep)
         if removed:
             print(f"[OK] 已清理旧预览图: {', '.join(removed)}")
         self.ui.root.quit()
@@ -290,11 +408,15 @@ def main() -> int:
         ]
         app.app_state._next_chat_id = len(app.app_state.chat_messages) + 1
 
-        ui = app.ServerUI()
-        ui.root.geometry("760x680")
         stage = tmp_dir / "shots"
         stage.mkdir()
+        web_shots = _capture_web(stage)
+
+        ui = app.ServerUI()
+        ui.root.geometry("760x680")
         job = _CaptureJob(ui, stage)
+        for name, size in web_shots:
+            job.sizes[name] = size
         job.start()
         ui.root.mainloop()
         return 1 if job.failed else 0
