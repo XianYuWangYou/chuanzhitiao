@@ -409,6 +409,8 @@ class ConfigManager:
             "chat_poll_interval_sec": CHAT_POLL_INTERVAL_DEFAULT,
             "host_display_name": "",
             "host_avatar": "",
+            "last_send_dir": "",
+            "last_save_dir": "",
         }
 
     _VALID_VIEW_MODES = ("large", "medium", "small", "details")
@@ -562,6 +564,41 @@ class ConfigManager:
             return path if path.is_file() else None
         except Exception:
             return None
+
+    def _remember_dir(self, key: str) -> str:
+        """记住上次用过的目录，供文件对话框 initialdir 使用。目录已不存在（如拔掉的 U 盘）
+        就返回空串，让调用方回退到默认目录，避免对话框弹在无效路径上。"""
+        value = (self.config.get(key) or "").strip()
+        if not value:
+            return ""
+        try:
+            return value if os.path.isdir(value) else ""
+        except Exception:
+            return ""
+
+    def _set_remember_dir(self, key: str, value: str):
+        """值没变就不写盘：每次发送都重写 config.json 是没必要的磁盘抖动。"""
+        value = (value or "").strip()
+        if not value or value == self.config.get(key):
+            return
+        self.config[key] = value
+        self.save()
+
+    @property
+    def last_send_dir(self) -> str:
+        return self._remember_dir("last_send_dir")
+
+    @last_send_dir.setter
+    def last_send_dir(self, value: str):
+        self._set_remember_dir("last_send_dir", value)
+
+    @property
+    def last_save_dir(self) -> str:
+        return self._remember_dir("last_save_dir")
+
+    @last_save_dir.setter
+    def last_save_dir(self, value: str):
+        self._set_remember_dir("last_save_dir", value)
 
     @property
     def hotspot_enabled(self) -> bool:
@@ -1584,6 +1621,22 @@ def _unique_filepath(save_dir: str, filename: str):
         if not os.path.exists(candidate_path):
             return candidate, candidate_path
         counter += 1
+
+
+def _existing_source_name(save_dir: str, src: str, base: str) -> str:
+    """源文件本身就是工作目录里的正式文件时返回它的文件名，否则返回空串。
+    要求 base 未被 _sanitize_filename 改写，否则 .czt-upload-*.part 这类半成品
+    会被当成正式文件登记进聊天记录。"""
+    if base != os.path.basename(src):
+        return ""
+    try:
+        src_dir = os.path.realpath(os.path.dirname(os.path.abspath(src)))
+        if os.path.normcase(src_dir) != os.path.normcase(os.path.realpath(save_dir)):
+            return ""
+    except Exception:
+        return ""
+    path = _resolve_safe_path(save_dir, base)
+    return base if path and os.path.isfile(path) else ""
 
 
 _NAME_ALLOC_LOCK = threading.Lock()
@@ -2911,6 +2964,81 @@ def _clipboard_payload():
     return [], None
 
 
+_GMEM_MOVEABLE = 0x0002
+_CF_UNICODETEXT = 13
+_CF_HDROP = 15
+
+
+def _copy_files_to_clipboard(paths) -> bool:
+    """把文件本体放进剪贴板（CF_HDROP），同时附一份路径文本（CF_UNICODETEXT）。
+    两种格式各取所需：资源管理器/微信读 CF_HDROP 粘出文件，记事本这类只认文本的
+    程序读 CF_UNICODETEXT 粘出路径。只写前者会出现「粘贴毫无反应」。
+    GlobalAlloc 返回 64 位句柄，ctypes 默认 restype 是 int 会截断高位，必须显式声明。"""
+    paths = [os.path.abspath(p) for p in paths if p]
+    if not paths:
+        return False
+
+    class DROPFILES(ctypes.Structure):
+        _fields_ = [("pFiles", ctypes.c_uint32),
+                    ("pt", ctypes.c_uint32 * 2),
+                    ("fNC", ctypes.c_uint32),
+                    ("fWide", ctypes.c_uint32)]
+
+    user32 = ctypes.WinDLL("user32", use_last_error=True)
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    user32.OpenClipboard.restype = ctypes.c_bool
+    user32.OpenClipboard.argtypes = [ctypes.c_void_p]
+    user32.SetClipboardData.restype = ctypes.c_void_p
+    user32.SetClipboardData.argtypes = [ctypes.c_uint32, ctypes.c_void_p]
+    kernel32.GlobalAlloc.restype = ctypes.c_void_p
+    kernel32.GlobalAlloc.argtypes = [ctypes.c_uint32, ctypes.c_size_t]
+    kernel32.GlobalLock.restype = ctypes.c_void_p
+    kernel32.GlobalLock.argtypes = [ctypes.c_void_p]
+    kernel32.GlobalUnlock.argtypes = [ctypes.c_void_p]
+    kernel32.GlobalFree.argtypes = [ctypes.c_void_p]
+
+    # 剪贴板可能被别的程序短暂占用，重试比直接失败体验好
+    opened = False
+    for _ in range(10):
+        if user32.OpenClipboard(None):
+            opened = True
+            break
+        time.sleep(0.05)
+    if not opened:
+        return False
+
+    def _put(fmt, raw):
+        h = kernel32.GlobalAlloc(_GMEM_MOVEABLE, len(raw))
+        if not h:
+            return False
+        ptr = kernel32.GlobalLock(h)
+        if not ptr:
+            kernel32.GlobalFree(h)
+            return False
+        ctypes.memmove(ptr, raw, len(raw))
+        kernel32.GlobalUnlock(h)
+        # SetClipboardData 成功后内存归系统所有，再 GlobalFree 会崩
+        if not user32.SetClipboardData(fmt, h):
+            kernel32.GlobalFree(h)
+            return False
+        return True
+
+    ok = False
+    try:
+        user32.EmptyClipboard()
+        header = DROPFILES()
+        header.pFiles = ctypes.sizeof(DROPFILES)
+        header.fWide = 1
+        head_raw = ctypes.string_at(ctypes.byref(header), ctypes.sizeof(header))
+        body = ("".join(p + "\0" for p in paths) + "\0").encode("utf-16-le")
+        hdrop_ok = _put(_CF_HDROP, head_raw + body)
+        _put(_CF_UNICODETEXT, ("\r\n".join(paths)).encode("utf-16-le") + b"\0\0")
+        ok = hdrop_ok
+    finally:
+        user32.CloseClipboard()
+    return ok
+
+
 class _FileDropHook:
     """把主窗口登记成系统文件拖放目标，拖入的文件丢进队列交给 Tk 主线程处理。
     窗口过程里只做「取路径 + 入队」，不碰任何 Tk 对象：消息泵正处在 Tcl 调用栈里，
@@ -3023,6 +3151,7 @@ class ServerUI:
     BG_CARD = ("#ffffff", "#2d2d2d")
     BG_NAV_HOVER = ("#e5e5e5", "#3a3a3a")
     BG_NAV_ACTIVE = ("#e5f1fb", "#2a3f4f")
+    CHAT_BG = ("#ededed", "#181818")
     TEXT_PRIMARY = ("#000000", "#ffffff")
     TEXT_SECONDARY = ("#616161", "#a0a0a0")
 
@@ -3066,6 +3195,7 @@ class ServerUI:
         self._chat_thumb_loading: set[tuple] = set()
         self._chat_inline_cache: dict[tuple, ctk.CTkImage] = {}
         self._chat_inline_loading: set[tuple] = set()
+        self._chat_inline_waiters: dict[str, list] = {}
         self._chat_avatar_cache: dict = {}
         self._chat_widgets = {}
         self._chat_pack = {}
@@ -3074,7 +3204,6 @@ class ServerUI:
         self._chat_menu = None
         self._chat_hint_job = None
         self._chat_input_height = _CHAT_INPUT_MIN_H
-        self._last_save_dir: str | None = None
         self._drop_queue = queue.Queue()
         self._file_drop_hook = None
         self._chat_preview_overlay = None
@@ -3390,7 +3519,7 @@ class ServerUI:
         self._pages["chat"] = page
         self._chat_last_key = None
 
-        wrap = ctk.CTkFrame(page, fg_color=self.BG_CARD, corner_radius=6,
+        wrap = ctk.CTkFrame(page, fg_color=self.CHAT_BG, corner_radius=6,
                             border_width=1, border_color=("#e5e5e5", "#404040"))
         wrap.pack(fill=tk.BOTH, expand=True)
         self._chat_scroll = ctk.CTkScrollableFrame(wrap, fg_color="transparent", corner_radius=0)
@@ -3468,6 +3597,7 @@ class ServerUI:
 
     def _chat_tick(self):
         try:
+            self._retry_chat_inline()
             self._refresh_chat_ui()
         finally:
             self.root.after(1500, self._chat_tick)
@@ -3554,7 +3684,7 @@ class ServerUI:
 
     def _render_chat_time_sep(self, label):
         row = ctk.CTkFrame(self._chat_scroll, fg_color="transparent")
-        pill = ctk.CTkFrame(row, fg_color=("#ececec", "#333333"), corner_radius=8)
+        pill = ctk.CTkFrame(row, fg_color=("#e0e0e0", "#333333"), corner_radius=8)
         pill.pack()
         ctk.CTkLabel(
             pill, text=label, text_color=self.TEXT_SECONDARY,
@@ -3775,8 +3905,8 @@ class ServerUI:
         meta.pack(anchor=meta_anchor, pady=(0, 2))
 
         bubble = ctk.CTkFrame(
-            col, corner_radius=6,
-            fg_color=self.ACCENT_COLOR if out else ("#f0f0f0", "#3a3a3a"))
+            col, corner_radius=6, fg_color=self.BG_CARD,
+            border_width=1, border_color=("#e5e5e5", "#404040"))
         bubble.pack(anchor=meta_anchor)
 
         head = ctk.CTkFrame(bubble, fg_color="transparent")
@@ -3785,7 +3915,7 @@ class ServerUI:
             head,
             text=f"{'▾' if expanded else '▸'} {len(files)} 个文件 · {_human_size(total)}",
             anchor="w", cursor="hand2",
-            text_color="#ffffff" if out else self.TEXT_PRIMARY,
+            text_color=self.TEXT_PRIMARY,
             font=ctk.CTkFont(family="Segoe UI", size=12))
         title.pack(side=tk.LEFT, fill=tk.X)
         title.bind("<Button-1>", lambda e, b=batch: self._toggle_chat_batch(b))
@@ -3797,7 +3927,7 @@ class ServerUI:
         if expanded:
             for idx, f in enumerate(files):
                 self._render_chat_file_row(
-                    bubble, f, out, pady=(0, 8) if idx == len(files) - 1 else (0, 4))
+                    bubble, f, pady=(0, 8) if idx == len(files) - 1 else (0, 4))
 
         opts = {"fill": tk.X, "pady": 3}
         row.pack(**opts)
@@ -3810,7 +3940,7 @@ class ServerUI:
             self._expanded_batches.add(batch)
         self._sync_chat_view()
 
-    def _render_chat_file_row(self, parent, file_info, out, wraplength=300, pady=(0, 4)):
+    def _render_chat_file_row(self, parent, file_info, wraplength=300, pady=(0, 4)):
         name = file_info.get("name", "")
         deleted = bool(file_info.get("deleted"))
         row = ctk.CTkFrame(parent, fg_color="transparent")
@@ -3837,13 +3967,13 @@ class ServerUI:
         info.pack(side=tk.LEFT, fill=tk.X, expand=True)
         name_label = ctk.CTkLabel(
             info, text=name, anchor="w", justify="left", wraplength=wraplength,
-            text_color="#ffffff" if out else self.TEXT_PRIMARY,
+            text_color=self.TEXT_PRIMARY,
             font=ctk.CTkFont(family="Segoe UI", size=12))
         name_label.pack(anchor="w")
         ctk.CTkLabel(
             info,
             text=_human_size(file_info.get("size") or 0) + (" · 已删除" if deleted else ""),
-            anchor="w", text_color="#ffffff" if out else self.TEXT_SECONDARY,
+            anchor="w", text_color=self.TEXT_SECONDARY,
             font=ctk.CTkFont(family="Segoe UI", size=10)).pack(anchor="w")
 
         if deleted:
@@ -3852,7 +3982,8 @@ class ServerUI:
             actions = [
                 ("打开", lambda n=name: self._open_chat_file(n)),
                 ("另存为", lambda n=name: self._save_chat_file_as(n)),
-                ("复制文件名", lambda n=name: self._copy_chat_text(n)),
+                ("复制文件", lambda n=name: self._copy_chat_file(n)),
+                ("删除", lambda n=name: self._delete_chat_file(n)),
             ]
         self._bind_chat_menu([row, info, name_label], actions)
         return row
@@ -3909,9 +4040,31 @@ class ServerUI:
             pass
 
     def _load_chat_inline(self, name, label):
+        # 同一张图可能出现在多条消息里，也可能加载途中控件被重建：等待中的 label
+        # 统一按文件名登记、加载完成后一起回填，否则后登记的那份会永远停在「加载中」。
         path = self._chat_file_path(name)
         if not path:
             return
+        waiters = self._chat_inline_waiters.setdefault(name, [])
+        if label not in waiters:
+            waiters.append(label)
+        self._start_chat_inline(name, path)
+
+    def _start_chat_inline(self, name, path):
+        labels = self._chat_inline_waiters.get(name)
+        if not labels:
+            return
+        alive = []
+        for label in labels:
+            try:
+                if label.winfo_exists():
+                    alive.append(label)
+            except Exception:
+                pass
+        if not alive:
+            self._chat_inline_waiters.pop(name, None)
+            return
+        self._chat_inline_waiters[name] = alive
         try:
             st = os.stat(path)
         except OSError:
@@ -3919,17 +4072,15 @@ class ServerUI:
         key = (path, st.st_mtime, st.st_size)
         cached = self._chat_inline_cache.get(key)
         if cached is not None:
-            try:
-                label.configure(image=cached, text="")
-            except Exception:
-                pass
+            self._apply_chat_inline(name, cached)
             return
         if key in self._chat_inline_loading:
             return
         self._chat_inline_loading.add(key)
-        threading.Thread(target=self._chat_inline_worker, args=(key, label), daemon=True).start()
+        threading.Thread(
+            target=self._chat_inline_worker, args=(name, key), daemon=True).start()
 
-    def _chat_inline_worker(self, key, label):
+    def _chat_inline_worker(self, name, key):
         try:
             with Image.open(key[0]) as img:
                 img = ImageOps.exif_transpose(img)
@@ -3937,26 +4088,46 @@ class ServerUI:
                 if img.mode not in ("RGB", "L"):
                     img = img.convert("RGB")
                 pil = _round_corners_pil(img.copy(), 6)
-        except Exception:
+        except Exception as e:
             self._chat_inline_loading.discard(key)
+            try:
+                logger.append(f"图片缩略图加载失败 {os.path.basename(key[0])}: {e}", "WARN")
+            except Exception:
+                pass
             return
         try:
-            self.root.after(0, self._apply_chat_inline, key, pil, label)
+            self.root.after(0, self._finish_chat_inline, name, key, pil)
         except Exception:
-            pass
+            # 事件循环尚未就绪时 after 会抛错，丢掉标记让 _retry_chat_inline 重新拉起
+            self._chat_inline_loading.discard(key)
 
-    def _apply_chat_inline(self, key, pil, label):
+    def _finish_chat_inline(self, name, key, pil):
         self._chat_inline_loading.discard(key)
         try:
-            if not label.winfo_exists():
-                return
             img = ctk.CTkImage(light_image=pil, dark_image=pil, size=pil.size)
-            if len(self._chat_inline_cache) >= _CHAT_THUMB_CACHE_LIMIT:
-                self._chat_inline_cache.pop(next(iter(self._chat_inline_cache)))
-            self._chat_inline_cache[key] = img
-            label.configure(image=img, text="", fg_color="transparent")
         except Exception:
-            pass
+            return
+        if len(self._chat_inline_cache) >= _CHAT_THUMB_CACHE_LIMIT:
+            self._chat_inline_cache.pop(next(iter(self._chat_inline_cache)))
+        self._chat_inline_cache[key] = img
+        self._apply_chat_inline(name, img)
+
+    def _apply_chat_inline(self, name, img):
+        labels = self._chat_inline_waiters.pop(name, [])
+        for label in labels:
+            try:
+                if label.winfo_exists():
+                    label.configure(image=img, text="", fg_color="transparent")
+            except Exception:
+                pass
+
+    def _retry_chat_inline(self):
+        for name in list(self._chat_inline_waiters):
+            path = self._chat_file_path(name)
+            if not path:
+                self._chat_inline_waiters.pop(name, None)
+                continue
+            self._start_chat_inline(name, path)
 
     def _open_chat_preview(self, name):
         """缩略图点开就是大图预览，预览层贴在主窗口内容区上，不开新窗口。"""
@@ -4115,8 +4286,8 @@ class ServerUI:
             return
         from tkinter import filedialog
         kw = {"title": "另存全部文件"}
-        if self._last_save_dir and os.path.isdir(self._last_save_dir):
-            kw["initialdir"] = self._last_save_dir
+        if app_state.config.last_save_dir:
+            kw["initialdir"] = app_state.config.last_save_dir
         target = filedialog.askdirectory(**kw)
         if not target:
             return
@@ -4124,7 +4295,7 @@ class ServerUI:
                 os.path.normcase(os.path.abspath(app_state.save_directory)):
             self._chat_set_hint("请选择工作目录以外的位置")
             return
-        self._last_save_dir = target
+        app_state.config.last_save_dir = target
         self._chat_hint_show(f"正在另存 {len(names)} 个文件…")
         threading.Thread(target=self._save_batch_files_thread,
                          args=(names, target), daemon=True).start()
@@ -4187,7 +4358,7 @@ class ServerUI:
                     col, text="图片加载中…",
                     text_color=self.TEXT_SECONDARY,
                     font=ctk.CTkFont(family="Segoe UI", size=10), cursor="hand2",
-                    fg_color=("#ececec", "#2c2c2c"), corner_radius=6)
+                    fg_color=("#e0e0e0", "#2c2c2c"), corner_radius=6)
                 holder.pack(anchor=meta_anchor, padx=2, pady=(0, 2))
                 holder.bind("<Button-1>", lambda e, n=name: self._open_chat_preview(n))
                 self._load_chat_inline(name, holder)
@@ -4196,19 +4367,20 @@ class ServerUI:
                     [("打开预览", lambda n=name: self._open_chat_preview(n)),
                      ("打开", lambda n=name: self._open_chat_file(n)),
                      ("另存为", lambda n=name: self._save_chat_file_as(n)),
-                     ("复制文件名", lambda n=name: self._copy_chat_text(n))])
+                     ("复制文件", lambda n=name: self._copy_chat_file(n)),
+                     ("删除", lambda n=name: self._delete_chat_file(n))])
             else:
                 bubble = ctk.CTkFrame(
-                    col, corner_radius=6,
-                    fg_color=self.ACCENT_COLOR if out else ("#f0f0f0", "#3a3a3a"))
+                    col, corner_radius=6, fg_color=self.BG_CARD,
+                    border_width=1, border_color=("#e5e5e5", "#404040"))
                 bubble.pack(anchor=meta_anchor)
-                self._render_chat_file_row(bubble, file_info, out, wraplength=300, pady=(6, 8))
+                self._render_chat_file_row(bubble, file_info, wraplength=300, pady=(6, 8))
             row.pack(**opts)
             return row, opts
 
         bubble = ctk.CTkFrame(
             col, corner_radius=10,
-            fg_color=self.ACCENT_COLOR if out else ("#f0f0f0", "#3a3a3a"))
+            fg_color=self.ACCENT_COLOR if out else self.BG_CARD)
         bubble.pack(anchor=meta_anchor)
 
         collapsed = (not expanded) and _chat_needs_collapse(text)
@@ -4368,9 +4540,14 @@ class ServerUI:
 
     def _send_chat_files(self):
         from tkinter import filedialog
-        paths = filedialog.askopenfilenames(title="选择要发送的文件")
+        kw = {"title": "选择要发送的文件"}
+        start_dir = app_state.config.last_send_dir or app_state.save_directory
+        if os.path.isdir(start_dir):
+            kw["initialdir"] = start_dir
+        paths = filedialog.askopenfilenames(**kw)
         if not paths:
             return
+        app_state.config.last_send_dir = os.path.dirname(paths[0])
         self._start_chat_file_send(list(paths))
         self._chat_set_hint(f"正在发送 {len(paths)} 个文件…")
 
@@ -4392,13 +4569,17 @@ class ServerUI:
                         logger.append(f"文件超过上限，已跳过: {os.path.basename(src)}", "WARN")
                         continue
                     base = _sanitize_filename(os.path.basename(src))
-                    part_path = _make_part_path(save_dir)
-                    try:
-                        shutil.copyfile(src, part_path)
-                        name, _ = _commit_part_file(save_dir, part_path, base)
-                    except BaseException:
-                        _discard_part_file(part_path)
-                        raise
+                    # 源文件已在工作目录里就直接复用，不再复制副本：否则每发一次
+                    # 就多出「名字_1」，且副本 mtime 更新，缓存清理会先删原件、留下副本。
+                    name = _existing_source_name(save_dir, src, base)
+                    if not name:
+                        part_path = _make_part_path(save_dir)
+                        try:
+                            shutil.copyfile(src, part_path)
+                            name, _ = _commit_part_file(save_dir, part_path, base)
+                        except BaseException:
+                            _discard_part_file(part_path)
+                            raise
                     app_state.send_outgoing_chat("", {"name": name, "size": size, "batch": batch})
                     sent += 1
                 except Exception as e:
@@ -4517,6 +4698,46 @@ class ServerUI:
         except Exception as e:
             logger.append(f"另存为失败: {e}", "ERROR")
             messagebox.showerror("另存为失败", str(e))
+
+    def _copy_chat_file(self, name: str):
+        path = self._chat_file_path(name)
+        if not path or not os.path.exists(path):
+            self._chat_set_hint("文件已不存在")
+            return
+        if _copy_files_to_clipboard([path]):
+            self._chat_set_hint("已复制文件，可粘贴到资源管理器或聊天窗口")
+        else:
+            logger.append(f"复制文件到剪贴板失败: {name}", "ERROR")
+            self._chat_set_hint("复制失败，剪贴板可能被其他程序占用")
+
+    def _delete_chat_file(self, name: str):
+        path = self._chat_file_path(name)
+        if not path or not os.path.exists(path):
+            self._chat_set_hint("文件已不存在")
+            return
+        if not messagebox.askyesno("删除文件", f"确定要删除文件「{name}」吗？此操作不可撤销。"):
+            return
+        try:
+            os.remove(path)
+        except PermissionError:
+            logger.append(f"删除文件失败（无权限）: {name}", "ERROR")
+            self._chat_set_hint("删除失败：文件被占用或无权限")
+            return
+        except Exception as e:
+            logger.append(f"删除文件失败: {e}", "ERROR")
+            self._chat_set_hint("删除失败")
+            return
+        for key in [k for k in _thumbnail_cache if k[0] == path]:
+            _thumbnail_cache.pop(key, None)
+        for key in [k for k in self._chat_thumb_cache if k[0] == path]:
+            self._chat_thumb_cache.pop(key, None)
+        for key in [k for k in self._chat_inline_cache if k[0] == path]:
+            self._chat_inline_cache.pop(key, None)
+        self._chat_inline_waiters.pop(name, None)
+        logger.append(f"已删除文件: {name}", "WARN")
+        app_state.mark_file_deleted(name)
+        self._sync_chat_view()
+        self._chat_set_hint("已删除文件")
 
     def _chat_hint_show(self, text: str):
         try:
