@@ -1,12 +1,12 @@
 {
-  "version": "1.5.0",
-  "tag": "v1.5.0",
-  "title": "v1.5.0",
-  "file": "chuanzhitiao-v1.5.0.exe",
-  "url": "https://gitee.com/xianyuwangyou/chuanzhitiao/releases/download/v1.5.0/chuanzhitiao-v1.5.0.exe",
-  "size": 27232342,
-  "sha256": "7cce22eb5da6ff8c65a75b72b9e5d2975d56a26743b2a1fba16e47b27d78e7c8",
-  "notes": "- style: 界面去加粗、访问卡片紧凑化、热点卡片关态收起占位\n- feat: 纸条页布局对齐聊天软件，二维码与访问地址移到输入框下方\n- feat: 聊天交互对齐主流聊天软件，支持拖拽/粘贴发送\n- feat: 多选文件合并为合集卡片并按批打包下载",
-  "published_at": "2026-11-29",
-  "release_url": "https://gitee.com/xianyuwangyou/chuanzhitiao/releases/tag/v1.5.0"
+  "version": "1.5.1",
+  "tag": "v1.5.1",
+  "title": "v1.5.1",
+  "file": "chuanzhitiao-v1.5.1.exe",
+  "url": "https://gitee.com/xianyuwangyou/chuanzhitiao/releases/download/v1.5.1/chuanzhitiao-v1.5.1.exe",
+  "size": 27240724,
+  "sha256": "51b736587e9487068a9268bb08a27126b9c7952d798021e4227fd99cf4ed8132",
+  "notes": "- feat: 新增聊天头像系统与消息差异化展示",
+  "published_at": "2026-11-30",
+  "release_url": "https://gitee.com/xianyuwangyou/chuanzhitiao/releases/tag/v1.5.1"
 }
