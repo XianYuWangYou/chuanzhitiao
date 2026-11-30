@@ -8,6 +8,8 @@
 ![预览](pic/pic1.PNG)
 ![预览](pic/pic2.PNG)
 ![预览](pic/pic3.PNG)
+![预览](pic/pic4.PNG)
+![预览](pic/pic5.PNG)
 <!-- preview:end -->
 
 ## 使用
