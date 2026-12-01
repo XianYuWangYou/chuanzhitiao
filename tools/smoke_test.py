@@ -220,7 +220,8 @@ class SmokeTest:
         text = body.decode("utf-8", "ignore")
         for marker in ("chat-time-sep", "chat-text-toggle", "chat-inline-img",
                        "chatRenderEntries", "_chatExpandedTexts", "toggleChatBatch",
-                       "chatSendBtn", "autoGrowChatInput"):
+                       "chatSendBtn", "autoGrowChatInput",
+                       "retryChatFile", "state_revision"):
             assert marker in text, f"首页缺少聊天交互实现: {marker}"
 
     def t_static_pdfjs(self):
@@ -334,6 +335,8 @@ class SmokeTest:
         max_id = payload["max_id"]
         rev = payload.get("revision")
         assert isinstance(rev, int), f"聊天接口缺少 revision 字段: {payload}"
+        assert isinstance(payload.get("state_revision"), int), \
+            f"聊天接口缺少 state_revision 字段，网页端无法感知删除/重试改写: {payload}"
 
         status, payload, _ = self.jreq("GET", f"/api/chat?since_id={max_id}")
         assert payload["messages"] == [], f"无新消息时增量拉取应为空: {payload}"
@@ -398,6 +401,33 @@ class SmokeTest:
                  if isinstance(m.get("file"), dict) and m["file"]["name"] == "ghost.bin"]
         assert ghost and ghost[0].get("deleted") is True, f"不存在的文件引用未被自愈标记: {ghost}"
 
+    def t_chat_failure_record(self):
+        """失败卡片：error/src 跨重启保留、不被自愈标成已删除、重试就地改写不新建条目"""
+        st = self.czt.app_state
+        st.clear_chat()
+        entry = st.record_incoming_chat(
+            "", {"name": "fail.bin", "size": 10, "error": "超过上限",
+                 "src": str(self.tmp / "fail.bin")}, notify=False)
+        st._heal_chat_file_refs()
+        last = st.chat_messages[-1]
+        assert not last["file"].get("deleted"), "失败条目不应被自愈标成已删除"
+        assert last["file"].get("error") == "超过上限"
+
+        st._save_chat()
+        st._load_chat()
+        reloaded = st.chat_messages[-1]
+        assert reloaded["file"].get("error") == "超过上限", f"error 字段未持久化: {reloaded}"
+        assert reloaded["file"].get("src"), f"src 字段未持久化，重试会丢失原文件路径: {reloaded}"
+        mid = reloaded["id"]
+
+        assert st.replace_chat_file(mid, {"name": "fail_ok.bin", "size": 10}), \
+            "replace_chat_file 未改写目标条目"
+        fixed = st.chat_messages[-1]
+        assert fixed["id"] == mid, "重试成功后不应新建条目"
+        assert not fixed["file"].get("error"), "重试成功后仍残留失败标记"
+        assert fixed["file"]["name"] == "fail_ok.bin", f"重试成功未换成实际落盘文件名: {fixed}"
+        st.clear_chat()
+
     def t_config_migrate(self):
         """旧版自定义工作目录应被迁移回固定 work/，且只改指向、不搬文件"""
         import os
@@ -449,11 +479,17 @@ class SmokeTest:
         cfg.cache_limit_value = 1
         try:
             big = b"x" * (2 * 1024 * 1024)
-            status, _, _ = self.req(
+            status, _, body = self.req(
                 "POST", f"/upload?filename=big.bin&size={len(big)}", big,
                 {"Content-Type": "application/octet-stream"})
             assert status == 413, f"超限上传应返回 413，实际 {status}"
             assert not (self.work / "big.bin").exists(), "超限文件未被清理"
+            payload = json.loads(body)
+            assert payload.get("chat_id"), f"超限响应缺少 chat_id，网页端无法绑定重试: {payload}"
+            msgs = self.czt.app_state.chat_messages
+            assert any(m["file"].get("name") == "big.bin" and m["file"].get("error") == "超过上限"
+                       for m in msgs if isinstance(m.get("file"), dict)), \
+                f"超限上传未在聊天里留下失败卡片: {msgs}"
         finally:
             cfg.cache_limit_value, cfg.cache_limit_unit = old
 
@@ -745,6 +781,7 @@ class SmokeTest:
             self.check("已绑定 socket 直接交给 uvicorn", self.t_socket_handoff)
             self.check("缓存容量清理", self.t_cache_clean)
             self.check("聊天引用失效标记跨重启保留", self.t_chat_deleted_persist)
+            self.check("失败卡片持久化与重试改写", self.t_chat_failure_record)
             self.check("旧工作目录配置迁移", self.t_config_migrate)
             self.check("旧缓存清理配置迁移", self.t_config_migrate_cache_limit)
             self.check("单文件上限跟随缓存上限", self.t_max_file_follows_cache)

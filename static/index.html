@@ -827,6 +827,7 @@
             color: var(--text-primary);
             text-decoration: none;
             white-space: nowrap;
+            cursor: pointer;
         }
         .chat-file-row {
             display: flex;
@@ -1107,6 +1108,7 @@
         let _chatMessages = [];
         let _chatMaxId = 0;
         let _chatRevision = -1;
+        let _chatStateRevision = -1;
 
         function fallbackCopy(text) {
             let holder = null;
@@ -1264,7 +1266,8 @@
             col.appendChild(meta);
             const name = (m.file && m.file.name) || '';
             const ext = name.split('.').pop().toLowerCase();
-            if (name && !m.file.deleted && _CHAT_THUMB_EXTS.includes(ext)) {
+            const broken = !!(m.file && (m.file.deleted || m.file.error));
+            if (name && !broken && _CHAT_THUMB_EXTS.includes(ext)) {
                 const img = document.createElement('img');
                 img.className = 'chat-inline-img';
                 img.src = '/thumbnail/' + encodeURIComponent(name);
@@ -1346,12 +1349,13 @@
         function renderChatFileRow(m) {
             const name = m.file.name;
             const deleted = !!m.file.deleted;
+            const error = m.file.error || '';
             const row = document.createElement('div');
             row.className = 'chat-file-row';
             const thumb = document.createElement('div');
             thumb.className = 'chat-file-thumb';
             const ext = name.split('.').pop().toLowerCase();
-            if (!deleted && _CHAT_THUMB_EXTS.includes(ext)) {
+            if (!deleted && !error && _CHAT_THUMB_EXTS.includes(ext)) {
                 const img = document.createElement('img');
                 img.src = '/thumbnail/' + encodeURIComponent(name);
                 img.loading = 'lazy';
@@ -1370,10 +1374,11 @@
             nameEl.textContent = name;
             const sizeEl = document.createElement('div');
             sizeEl.className = 'chat-file-size';
-            sizeEl.textContent = formatFileSize(m.file.size || 0) + (deleted ? ' · 已删除' : '');
+            sizeEl.textContent = formatFileSize(m.file.size || 0)
+                + (error ? ' 失败：' + error : (deleted ? ' 已删除' : ''));
             info.appendChild(nameEl);
             info.appendChild(sizeEl);
-            if (!deleted && _CHAT_PREVIEW_EXTS.includes(ext)) {
+            if (!deleted && !error && _CHAT_PREVIEW_EXTS.includes(ext)) {
                 thumb.style.cursor = 'pointer';
                 thumb.addEventListener('click', function () {
                     previewFile(name, '/preview/' + encodeURIComponent(name));
@@ -1381,7 +1386,21 @@
             }
             row.appendChild(thumb);
             row.appendChild(info);
-            if (!deleted) {
+            if (error) {
+                // 只给「本机这次上传失败」的卡片重试：历史里的失败条目（别的设备发的、
+                // 或刷新前的）手上已经没有 File 对象，给个按钮只会误导。
+                if (m.direction === 'in' && _chatRetryFiles.has(m.id)) {
+                    const retry = document.createElement('button');
+                    retry.type = 'button';
+                    retry.className = 'chat-file-dl';
+                    retry.textContent = '重试';
+                    retry.addEventListener('click', function (e) {
+                        e.stopPropagation();
+                        retryChatFile(m);
+                    });
+                    row.appendChild(retry);
+                }
+            } else if (!deleted) {
                 const dl = document.createElement('a');
                 dl.className = 'chat-file-dl';
                 dl.href = '/download/' + encodeURIComponent(name);
@@ -1389,6 +1408,13 @@
                 row.appendChild(dl);
             }
             return row;
+        }
+
+        const _chatRetryFiles = new Map();
+
+        function retryChatFile(m) {
+            const file = _chatRetryFiles.get(m.id);
+            if (file) handleFiles([file], m.id);
         }
 
         function groupChat(messages) {
@@ -1442,13 +1468,16 @@
                     g.batchKey = 'g' + g.msgs[0].id;
                     g.expanded = _expandedBatches.has(g.batchKey) || g.msgs.length <= 3;
                     const deleted = g.msgs.filter(function (m) { return m.file && m.file.deleted; }).length;
-                    g.domKey = 'f:' + g.batchKey + ':' + g.msgs.length + ':' + (g.expanded ? 1 : 0) + ':' + deleted;
+                    const errored = g.msgs.filter(function (m) { return m.file && m.file.error; }).length;
+                    g.domKey = 'f:' + g.batchKey + ':' + g.msgs.length + ':' + (g.expanded ? 1 : 0)
+                        + ':' + deleted + ':' + errored;
                     entries.push({ kind: 'files', group: g });
                     return;
                 }
                 if (g.kind === 'files') {
                     const m = g.msgs[0];
-                    m.domKey = 'm:' + m.id + ':' + (m.file && m.file.deleted ? 1 : 0);
+                    m.domKey = 'm:' + m.id + ':' + (m.file && m.file.deleted ? 1 : 0)
+                        + ':' + (m.file && m.file.error ? 1 : 0);
                     entries.push({ kind: 'filemsg', msg: m });
                     return;
                 }
@@ -1589,12 +1618,15 @@
                     return loadChat(true);
                 }
                 const incoming = data.messages || [];
-                const revChanged = data.revision !== undefined && data.revision !== _chatRevision;
+                const stateChanged = data.state_revision !== undefined
+                    && data.state_revision !== _chatStateRevision;
+                if (data.state_revision !== undefined) _chatStateRevision = data.state_revision;
                 if (since > 0) {
                     if (incoming.length) {
                         _chatMessages = _chatMessages.concat(incoming).slice(-500);
                         renderChat(_chatMessages);
-                    } else if (revChanged) {
+                    }
+                    if (stateChanged) {
                         return loadChat(true);
                     }
                 } else {
@@ -1749,6 +1781,8 @@
             if (document.getElementById('chat').classList.contains('active')) {
                 loadChat();
                 refreshHostProfile();
+            } else if (document.getElementById('download').classList.contains('active')) {
+                loadFileList();
             }
         }, CHAT_POLL_MS);
 
@@ -1770,20 +1804,23 @@
             handleFiles(e.dataTransfer.files);
         });
 
-        async function handleFiles(files) {
+        async function handleFiles(files, retryId) {
             if (!files || files.length === 0) return;
             const status = document.getElementById('chatSendStatus');
             const batch = newBatchId();
             let okCount = 0;
+            let failCount = 0;
 
             for (let i = 0; i < files.length; i++) {
                 const file = files[i];
+                const rid = (retryId && i === 0) ? retryId : 0;
                 status.style.color = 'var(--text-secondary)';
                 status.textContent = `上传中 ${i + 1}/${files.length}：${file.name} 0%`;
 
                 const ok = await new Promise((resolve) => {
                     const xhr = new XMLHttpRequest();
-                    xhr.open('POST', `/upload?filename=${encodeURIComponent(file.name)}&size=${file.size}&batch=${encodeURIComponent(batch)}`);
+                    xhr.open('POST', `/upload?filename=${encodeURIComponent(file.name)}&size=${file.size}&batch=${encodeURIComponent(batch)}`
+                        + (rid ? `&replace_id=${rid}` : ''));
                     xhr.setRequestHeader('Content-Type', 'application/octet-stream');
 
                     xhr.upload.addEventListener('progress', (e) => {
@@ -1794,12 +1831,15 @@
                     });
 
                     xhr.addEventListener('load', () => {
+                        let payload = null;
+                        try { payload = JSON.parse(xhr.responseText); } catch (e) {}
                         if (xhr.status === 200) {
+                            if (rid) _chatRetryFiles.delete(rid);
                             resolve(true);
                             return;
                         }
-                        let detail = '传输失败';
-                        try { detail = JSON.parse(xhr.responseText).detail || detail; } catch (e) {}
+                        const detail = (payload && payload.detail) || '传输失败';
+                        if (payload && payload.chat_id) _chatRetryFiles.set(payload.chat_id, file);
                         status.textContent = `${file.name}：${detail}`;
                         status.style.color = '#e74c3c';
                         resolve(false);
@@ -1814,14 +1854,19 @@
                     xhr.send(file);
                 });
                 if (ok) okCount++;
+                else failCount++;
             }
 
             if (okCount) {
                 status.style.color = '#27ae60';
                 status.textContent = `已发送 ${okCount} 个文件`;
+            }
+            if (okCount || failCount) {
                 await loadChat();
                 const box = document.getElementById('chatBox');
                 box.scrollTop = box.scrollHeight;
+            }
+            if (okCount) {
                 setTimeout(() => { status.textContent = ''; }, 2500);
             }
         }
@@ -1915,15 +1960,21 @@
 
         let cachedFiles = [];
 
-        async function loadFileList() {
+        async function loadFileList(force) {
             try {
                 const response = await fetch('/api/files');
                 const data = await response.json();
-                cachedFiles = data.files || [];
-
+                const files = data.files || [];
+                const sig = files.map(function (f) {
+                    return f.name + ':' + f.size + ':' + f.mtime;
+                }).join('|');
                 const fileCount = document.getElementById('fileCount');
-
-                fileCount.textContent = cachedFiles.length;
+                fileCount.textContent = files.length;
+                // 轮询时列表没变就跳过重绘，否则每 3 秒重建一次 innerHTML，
+                // 缩略图闪烁、正在滑动的列表也会被打断。
+                if (!force && sig === _fileListSig) return;
+                _fileListSig = sig;
+                cachedFiles = files;
 
                 if (cachedFiles.length === 0) {
                     document.getElementById('fileList').innerHTML = '<li class="file-empty">暂无可用文件</li>';
@@ -1934,6 +1985,8 @@
                 console.error('加载文件列表失败:', error);
             }
         }
+
+        let _fileListSig = null;
 
         const _thumbUrlCache = {};
 
