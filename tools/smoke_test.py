@@ -722,6 +722,59 @@ class SmokeTest:
         finally:
             self.czt.app_state.config.chat_poll_interval_sec = old
 
+    def t_device_profile(self):
+        """设备昵称/头像按来源 IP 固化：读写、超长截断、非法图片拒绝、超限拒绝、清除"""
+        from PIL import Image
+
+        status, payload, _ = self.jreq("GET", "/api/device_profile")
+        assert status == 200, f"GET /api/device_profile 返回 {status}"
+        assert payload["self_ip"] == HOST, f"self_ip 异常: {payload}"
+        assert payload["self"] == {"name": "", "avatar": False, "avatar_url": ""}, \
+            f"初始资料应为空: {payload}"
+
+        status, payload, _ = self.jreq("POST", "/api/device_profile", {"name": "昵" * 30})
+        assert status == 200, f"保存昵称返回 {status}: {payload}"
+        assert payload["profile"]["self"]["name"] == "昵" * 20, "昵称未截断到 20 字"
+        assert self.czt.app_state.devices.name(HOST) == "昵" * 20, "主机端未同步昵称"
+        assert (self.tmp / "devices.json").exists(), "devices.json 未落盘"
+
+        status, _, body = self.req("GET", "/")
+        text = body.decode("utf-8", "ignore")
+        assert "__DEVICE_PROFILE__" not in text, "首页设备资料占位符未被替换"
+        assert "昵" * 20 in text, "首页未注入设备昵称"
+
+        buf = io.BytesIO()
+        Image.new("RGB", (64, 64), (200, 40, 40)).save(buf, "PNG")
+        status, _, raw = self.req("POST", "/api/device_avatar", buf.getvalue(),
+                                  {"Content-Type": "application/octet-stream"})
+        assert status == 200, f"上传头像返回 {status}: {raw}"
+        profile = json.loads(raw)["profile"]["self"]
+        assert profile["avatar"] is True and profile["avatar_url"].startswith("/api/device_avatar/"), \
+            f"头像地址异常: {profile}"
+        status, hdrs, data = self.req("GET", profile["avatar_url"])
+        assert status == 200 and hdrs.get("content-type", "").startswith("image/png"), \
+            f"头像读取失败: {status} {hdrs.get('content-type')}"
+        with Image.open(io.BytesIO(data)) as im:
+            assert im.size == (256, 256), f"头像未归一化到 256×256: {im.size}"
+
+        status, _, _ = self.req("POST", "/api/device_avatar", b"not an image",
+                                {"Content-Type": "application/octet-stream"})
+        assert status == 400, f"非图片数据应返回 400，实际 {status}"
+
+        status, _, _ = self.req("POST", "/api/device_avatar",
+                                b"\x89PNG\r\n\x1a\n" + b"0" * (2 * 1024 * 1024),
+                                {"Content-Type": "application/octet-stream"})
+        assert status == 413, f"超过 2MB 应返回 413，实际 {status}"
+
+        status, payload, _ = self.jreq("DELETE", "/api/device_avatar")
+        assert status == 200, f"清除头像返回 {status}: {payload}"
+        assert payload["profile"]["self"]["avatar"] is False, f"清除后仍标记有头像: {payload}"
+        assert self.czt.app_state.devices.avatar_path(HOST) is None, "头像文件未删除"
+
+        status, payload, _ = self.jreq("POST", "/api/device_profile", {"name": ""})
+        assert payload["profile"]["self"]["name"] == "", f"昵称未清空: {payload}"
+        assert self.czt.app_state.devices.entries() == {}, f"清空后设备资料应被移除: {payload}"
+
     # ---------------- 运行 ----------------
 
     def check(self, name, fn, known_issue=False):
@@ -752,6 +805,7 @@ class SmokeTest:
             self.check("首页可访问", self.t_index)
             self.check("首页不依赖外网", self.t_index_offline)
             self.check("网页轮询间隔可配置", self.t_poll_interval)
+            self.check("设备资料读写", self.t_device_profile)
             self.check("网页聊天页交互", self.t_index_chat_features)
             self.check("本地 pdf.js 资源", self.t_static_pdfjs)
             self.check("服务状态接口", self.t_status)

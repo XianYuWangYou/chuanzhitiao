@@ -79,9 +79,175 @@
             font-weight: 600;
             margin-bottom: 2px;
         }
+        .header-text {
+            min-width: 0;
+            overflow: hidden;
+        }
         .header-text p {
             font-size: 12px;
             color: var(--text-secondary);
+            overflow: hidden;
+            text-overflow: ellipsis;
+            white-space: nowrap;
+        }
+        @media (max-width: 420px) {
+            .header {
+                gap: 10px;
+            }
+            .header-text p {
+                display: none;
+            }
+            .header-name {
+                max-width: 76px;
+            }
+        }
+        .header-user {
+            margin-left: auto;
+            display: flex;
+            align-items: center;
+            gap: 8px;
+            padding: 3px 8px 3px 3px;
+            border-radius: var(--radius);
+            cursor: pointer;
+            min-width: 0;
+            transition: background 0.15s;
+        }
+        .header-user:hover {
+            background: var(--bg-hover);
+        }
+        .header-avatar {
+            width: 32px;
+            height: 32px;
+            flex: none;
+            border-radius: 6px;
+            background: var(--accent);
+            color: #fff;
+            font-size: 15px;
+            font-weight: 600;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            overflow: hidden;
+        }
+        .header-avatar img {
+            width: 100%;
+            height: 100%;
+            object-fit: cover;
+            display: block;
+        }
+        .header-name {
+            font-size: 12px;
+            color: var(--text-secondary);
+            max-width: 108px;
+            overflow: hidden;
+            text-overflow: ellipsis;
+            white-space: nowrap;
+        }
+        .profile-modal {
+            display: none;
+            position: fixed;
+            inset: 0;
+            background: rgba(0,0,0,0.5);
+            z-index: 9998;
+            align-items: center;
+            justify-content: center;
+            padding: 16px;
+        }
+        .profile-modal.active {
+            display: flex;
+        }
+        .profile-panel {
+            background: var(--bg-card);
+            border: 1px solid var(--border);
+            border-radius: var(--radius);
+            box-shadow: var(--shadow);
+            width: 100%;
+            max-width: 340px;
+            padding: 14px;
+        }
+        .profile-title {
+            font-size: 13px;
+            font-weight: 600;
+            margin-bottom: 12px;
+        }
+        .profile-body {
+            display: flex;
+            gap: 12px;
+            align-items: center;
+        }
+        .profile-avatar {
+            width: 64px;
+            height: 64px;
+            flex: none;
+            border-radius: 6px;
+            background: var(--accent);
+            color: #fff;
+            font-size: 24px;
+            font-weight: 600;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            overflow: hidden;
+            cursor: pointer;
+        }
+        .profile-avatar img {
+            width: 100%;
+            height: 100%;
+            object-fit: cover;
+            display: block;
+        }
+        .profile-fields {
+            flex: 1;
+            min-width: 0;
+        }
+        .profile-fields input[type="text"] {
+            width: 100%;
+            height: 30px;
+            padding: 0 8px;
+            font-size: 13px;
+            color: var(--text-primary);
+            background: var(--bg-content);
+            border: 1px solid var(--border);
+            border-radius: var(--radius);
+            outline: none;
+        }
+        .profile-fields input[type="text"]:focus {
+            border-color: var(--accent);
+        }
+        .profile-hint {
+            font-size: 11px;
+            color: var(--text-secondary);
+            margin-top: 6px;
+        }
+        .profile-actions {
+            display: flex;
+            justify-content: flex-end;
+            gap: 8px;
+            margin-top: 14px;
+        }
+        .profile-actions button {
+            height: 28px;
+            padding: 0 10px;
+            font-size: 12px;
+            border: 1px solid var(--border);
+            border-radius: var(--radius);
+            background: var(--bg-card);
+            color: var(--text-primary);
+            cursor: pointer;
+        }
+        .profile-actions button:hover {
+            background: var(--bg-hover);
+        }
+        .profile-actions button.primary {
+            background: var(--accent);
+            border-color: var(--accent);
+            color: #fff;
+        }
+        .profile-actions button.primary:hover {
+            background: var(--accent-hover);
+        }
+        .profile-actions .spacer {
+            margin-right: auto;
         }
         .card {
             background: var(--bg-card);
@@ -1018,7 +1184,30 @@
                 <h1>传纸条</h1>
                 <p>局域网快传 · 同网设备间快速互传</p>
             </div>
+            <div class="header-user" id="headerUser" title="设置本机昵称与头像">
+                <div class="header-avatar" id="headerAvatar">?</div>
+                <span class="header-name" id="headerName"></span>
+            </div>
         </div>
+
+        <div class="profile-modal" id="profileModal">
+            <div class="profile-panel">
+                <div class="profile-title">本机资料</div>
+                <div class="profile-body">
+                    <div class="profile-avatar" id="profileAvatar" title="点击选择图片">?</div>
+                    <div class="profile-fields">
+                        <input type="text" id="profileName" maxlength="20" placeholder="昵称，留空则显示 IP">
+                        <div class="profile-hint" id="profileHint">点击左侧方块选择头像图片（自动压缩）</div>
+                    </div>
+                </div>
+                <div class="profile-actions">
+                    <button type="button" id="profileClear" class="spacer">清除头像</button>
+                    <button type="button" id="profileCancel">取消</button>
+                    <button type="button" id="profileSave" class="primary">保存</button>
+                </div>
+            </div>
+        </div>
+        <input type="file" id="profileFile" accept="image/*" style="display:none;">
         
         <div class="card">
             <div class="tabs">
@@ -1033,7 +1222,7 @@
 
                 <div class="chat-input-bar">
                     <input type="file" id="fileInput" multiple onchange="handleFiles(this.files); this.value='';" style="display:none;">
-                    <textarea id="chatInput" rows="1" placeholder="输入文字 / 网址 / 代码，回车发送，Shift+回车换行，也可拖入文件"
+                    <textarea id="chatInput" rows="1" placeholder="输入消息，回车发送"
                               onkeydown="onChatInputKey(event)" oninput="onChatInputChanged()"></textarea>
                     <button class="btn" id="chatSendBtn" data-mode="file" onclick="onSendBtnClick()"
                             title="发送文件到主机">＋</button>
@@ -1718,6 +1907,7 @@
 
         const CHAT_POLL_MS = __CHAT_POLL_MS__;
         let HOST_PROFILE = __HOST_PROFILE__;
+        let DEVICE_PROFILE = __DEVICE_PROFILE__;
         const _AVATAR_COLORS = [
             '#5B8FF9', '#5AD8A6', '#F6BD16', '#E8684A',
             '#6DC8EC', '#9270CA', '#FF9D4D', '#269A99',
@@ -1735,17 +1925,35 @@
             if (m.direction === 'out') return 'host';
             return (m.sender || '').trim() || 'unknown';
         }
+        function deviceEntry(ip) {
+            return (DEVICE_PROFILE.devices || {})[ip || ''] || null;
+        }
+        function deviceName(ip) {
+            const e = deviceEntry(ip);
+            return (e && e.name) || ip || '';
+        }
+        function selfEntry() {
+            return DEVICE_PROFILE.self || { name: '', avatar: false, avatar_url: '' };
+        }
         function chatSenderName(m) {
             if (m.direction === 'out') return (HOST_PROFILE.name || '').trim() || '主机';
-            return (m.sender || '').trim() || '未知设备';
+            const ip = (m.sender || '').trim();
+            if (!ip) return '未知设备';
+            return deviceName(ip);
         }
         function createChatAvatar(m) {
-            const out = m.direction === 'in';
             const wrap = document.createElement('div');
             wrap.className = 'chat-avatar';
-            if (m.direction === 'out' && HOST_PROFILE.avatar) {
+            let url = '';
+            if (m.direction === 'out') {
+                if (HOST_PROFILE.avatar) url = HOST_PROFILE.avatar_url || '/api/host_avatar';
+            } else {
+                const e = deviceEntry((m.sender || '').trim());
+                if (e && e.avatar && e.avatar_url) url = e.avatar_url;
+            }
+            if (url) {
                 const img = document.createElement('img');
-                img.src = HOST_PROFILE.avatar_url || '/api/host_avatar';
+                img.src = url;
                 img.alt = '';
                 img.loading = 'lazy';
                 img.onerror = function () { wrap.removeChild(img); renderDefaultAvatar(wrap, m); };
@@ -1757,7 +1965,7 @@
         }
         function renderDefaultAvatar(wrap, m) {
             const name = chatSenderName(m);
-            const key = m.direction === 'out' ? 'host' : (name || '?');
+            const key = m.direction === 'out' ? 'host' : ((m.sender || '').trim() || '?');
             wrap.style.background = _avatarColor(key);
             wrap.textContent = (name || '?').trim().slice(0, 1).toUpperCase() || '?';
         }
@@ -1770,17 +1978,206 @@
                 if (p.name === HOST_PROFILE.name && p.avatar === HOST_PROFILE.avatar
                     && (p.avatar_url || '') === (HOST_PROFILE.avatar_url || '')) return;
                 HOST_PROFILE = p;
-                const box = document.getElementById('chatBox');
-                Array.prototype.slice.call(box.querySelectorAll('[data-chat-key]')).forEach(function (r) { r.remove(); });
-                if (_chatMessages && _chatMessages.length) renderChat(_chatMessages);
+                rebuildChatRows();
             } catch (e) { /* 轮询失败忽略，下次再试 */ }
         }
+
+        async function refreshDeviceProfile() {
+            try {
+                const resp = await fetch('/api/device_profile');
+                if (!resp.ok) return;
+                const p = await resp.json();
+                if ((p.self_ip || '') === (DEVICE_PROFILE.self_ip || '')
+                    && JSON.stringify(p.devices || {}) === JSON.stringify(DEVICE_PROFILE.devices || {})) return;
+                DEVICE_PROFILE = p;
+                renderHeaderUser();
+                rebuildChatRows();
+            } catch (e) { /* 轮询失败忽略，下次再试 */ }
+        }
+
+        function rebuildChatRows() {
+            const box = document.getElementById('chatBox');
+            Array.prototype.slice.call(box.querySelectorAll('[data-chat-key]')).forEach(function (r) { r.remove(); });
+            if (_chatMessages && _chatMessages.length) renderChat(_chatMessages);
+        }
+
+        function renderHeaderUser() {
+            const e = selfEntry();
+            const ip = DEVICE_PROFILE.self_ip || '';
+            const label = (e.name || '').trim() || ip || '本机';
+            document.getElementById('headerName').textContent = label;
+            const box = document.getElementById('headerAvatar');
+            box.innerHTML = '';
+            box.style.background = _avatarColor(ip || label);
+            if (e.avatar && e.avatar_url) {
+                const img = document.createElement('img');
+                img.src = e.avatar_url;
+                img.alt = '';
+                img.onerror = function () { box.textContent = label.slice(0, 1).toUpperCase() || '?'; };
+                box.appendChild(img);
+            } else {
+                box.textContent = label.slice(0, 1).toUpperCase() || '?';
+            }
+        }
+
+        let _profileDraft = { file: null, clear: false, url: null };
+
+        const AVATAR_SIDE = 256;
+
+        function compressAvatarImage(file) {
+            return new Promise(function (resolve) {
+                const url = URL.createObjectURL(file);
+                const img = new Image();
+                const fail = function () { URL.revokeObjectURL(url); resolve(null); };
+                img.onerror = fail;
+                img.onload = function () {
+                    try {
+                        const w = img.naturalWidth || img.width;
+                        const h = img.naturalHeight || img.height;
+                        if (!w || !h) { fail(); return; }
+                        const side = Math.min(w, h);
+                        const canvas = document.createElement('canvas');
+                        canvas.width = canvas.height = AVATAR_SIDE;
+                        canvas.getContext('2d').drawImage(
+                            img, (w - side) / 2, (h - side) / 2, side, side,
+                            0, 0, AVATAR_SIDE, AVATAR_SIDE);
+                        canvas.toBlob(function (blob) {
+                            URL.revokeObjectURL(url);
+                            resolve(blob);
+                        }, 'image/png');
+                    } catch (e) { fail(); }
+                };
+                img.src = url;
+            });
+        }
+
+        function openProfileModal() {
+            const e = selfEntry();
+            _profileDraft = { file: null, clear: false, url: null };
+            document.getElementById('profileName').value = e.name || '';
+            document.getElementById('profileClear').style.display = e.avatar ? '' : 'none';
+            document.getElementById('profileHint').textContent = '点击左侧方块选择头像图片（自动压缩）';
+            renderProfilePreview();
+            document.getElementById('profileModal').classList.add('active');
+        }
+
+        function closeProfileModal() {
+            if (_profileDraft.url) URL.revokeObjectURL(_profileDraft.url);
+            _profileDraft = { file: null, clear: false, url: null };
+            document.getElementById('profileModal').classList.remove('active');
+        }
+
+        function renderProfilePreview() {
+            const box = document.getElementById('profileAvatar');
+            const e = selfEntry();
+            let url = '';
+            if (_profileDraft.file) url = _profileDraft.url;
+            else if (!_profileDraft.clear && e.avatar) url = e.avatar_url;
+            if (url) {
+                if (box.dataset.url !== url) {
+                    box.innerHTML = '';
+                    const img = document.createElement('img');
+                    img.src = url;
+                    img.alt = '';
+                    img.onerror = function () { box.innerHTML = ''; box.dataset.url = ''; };
+                    box.appendChild(img);
+                    box.dataset.url = url;
+                }
+                return;
+            }
+            if (box.dataset.url) {
+                box.innerHTML = '';
+                box.dataset.url = '';
+            }
+            const label = (document.getElementById('profileName').value || '').trim()
+                || DEVICE_PROFILE.self_ip || '本机';
+            box.style.background = _avatarColor(DEVICE_PROFILE.self_ip || 'self');
+            box.textContent = label.slice(0, 1).toUpperCase() || '?';
+        }
+
+        async function saveProfile() {
+            const hint = document.getElementById('profileHint');
+            const btn = document.getElementById('profileSave');
+            const name = document.getElementById('profileName').value.trim().slice(0, 20);
+            btn.disabled = true;
+            try {
+                let resp;
+                if (_profileDraft.file) {
+                    resp = await fetch('/api/device_avatar', {
+                        method: 'POST',
+                        headers: { 'Content-Type': 'application/octet-stream' },
+                        body: _profileDraft.file
+                    });
+                    if (!resp.ok) { hint.textContent = '头像上传失败，请换一张再试'; return; }
+                } else if (_profileDraft.clear) {
+                    resp = await fetch('/api/device_avatar', { method: 'DELETE' });
+                    if (!resp.ok) { hint.textContent = '清除头像失败，请稍后再试'; return; }
+                }
+                resp = await fetch('/api/device_profile', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ name: name })
+                });
+                if (!resp.ok) { hint.textContent = '昵称保存失败，请稍后再试'; return; }
+                const data = await resp.json();
+                if (data.profile) DEVICE_PROFILE = data.profile;
+                closeProfileModal();
+                renderHeaderUser();
+                rebuildChatRows();
+            } catch (e) {
+                hint.textContent = '网络异常，请稍后再试';
+            } finally {
+                btn.disabled = false;
+            }
+        }
+
+        document.getElementById('headerUser').addEventListener('click', openProfileModal);
+        document.getElementById('profileAvatar').addEventListener('click', function () {
+            document.getElementById('profileFile').click();
+        });
+        document.getElementById('profileCancel').addEventListener('click', closeProfileModal);
+        document.getElementById('profileSave').addEventListener('click', saveProfile);
+        document.getElementById('profileName').addEventListener('input', renderProfilePreview);
+        document.getElementById('profileClear').addEventListener('click', function () {
+            if (_profileDraft.url) { URL.revokeObjectURL(_profileDraft.url); _profileDraft.url = null; }
+            _profileDraft.file = null;
+            _profileDraft.clear = true;
+            document.getElementById('profileHint').textContent = '保存后将清除头像';
+            renderProfilePreview();
+        });
+        document.getElementById('profileModal').addEventListener('click', function (e) {
+            if (e.target === this) closeProfileModal();
+        });
+        document.getElementById('profileFile').addEventListener('change', async function () {
+            const f = this.files && this.files[0];
+            this.value = '';
+            if (!f) return;
+            const hint = document.getElementById('profileHint');
+            if (f.type && !f.type.startsWith('image/')) {
+                hint.textContent = '请选择图片文件';
+                return;
+            }
+            hint.textContent = '正在处理图片…';
+            const blob = await compressAvatarImage(f);
+            if (!blob) {
+                hint.textContent = '无法读取这张图片，请换一张';
+                return;
+            }
+            if (_profileDraft.url) URL.revokeObjectURL(_profileDraft.url);
+            _profileDraft.file = blob;
+            _profileDraft.clear = false;
+            _profileDraft.url = URL.createObjectURL(blob);
+            hint.textContent = '已选择：' + f.name;
+            renderProfilePreview();
+        });
+        renderHeaderUser();
 
         setInterval(() => {
             if (document.hidden) return;
             if (document.getElementById('chat').classList.contains('active')) {
                 loadChat();
                 refreshHostProfile();
+                refreshDeviceProfile();
             } else if (document.getElementById('download').classList.contains('active')) {
                 loadFileList();
             }

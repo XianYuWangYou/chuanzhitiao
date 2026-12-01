@@ -712,6 +712,139 @@ class ConfigManager:
         self.save()
 
 # ============================================================
+# 设备资料（网页端昵称 + 头像）
+# ============================================================
+
+_DEVICE_NAME_MAX = 20
+_DEVICE_AVATAR_MAX_BYTES = 2 * 1024 * 1024
+_DEVICE_AVATAR_SIZE = 256
+
+
+class DeviceStore:
+    """网页端设备资料，按请求来源 IP 固化到 devices.json。
+
+    身份只能用 IP：聊天与上传本来就记录了 request.client.host，而 MAC 得靠 arp -a
+    反查，设备离线或经热点中继时查不到，为了「IP 变了资料还在」这点收益不值得。
+    头像单独存 PNG、JSON 只记昵称与是否存在，改昵称时不必重写图片数据。"""
+
+    def __init__(self, config_dir):
+        self._dir = Path(config_dir)
+        self._path = self._dir / "devices.json"
+        self._lock = threading.Lock()
+        self._devices: dict = {}
+        self._load()
+
+    def _load(self):
+        try:
+            if self._path.exists():
+                with open(self._path, "r", encoding="utf-8") as f:
+                    data = json.load(f)
+                if isinstance(data, dict):
+                    for ip, info in data.items():
+                        if not isinstance(info, dict):
+                            continue
+                        name = str(info.get("name") or "").strip()[:_DEVICE_NAME_MAX]
+                        has_avatar = bool(info.get("avatar"))
+                        if name or has_avatar:
+                            self._devices[str(ip)] = {"name": name, "avatar": has_avatar}
+        except Exception as e:
+            logger.append(f"设备资料加载失败: {e}", "WARN")
+
+    def _save(self):
+        tmp = self._path.with_name(self._path.name + ".tmp")
+        try:
+            self._dir.mkdir(parents=True, exist_ok=True)
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(self._devices, f, ensure_ascii=False, indent=2)
+            os.replace(tmp, self._path)
+        except Exception as e:
+            logger.append(f"保存设备资料失败: {e}", "ERROR")
+
+    def _avatar_file(self, ip: str) -> Path:
+        """IP 可能是 IPv6（带冒号），且会出现在 URL 里，直接用哈希当文件名最省事。"""
+        digest = hashlib.sha1((ip or "").encode("utf-8")).hexdigest()[:16]
+        return self._dir / ("device_avatar_%s.png" % digest)
+
+    def name(self, ip: str) -> str:
+        info = self._devices.get(ip or "")
+        return info["name"] if info else ""
+
+    def set_name(self, ip: str, name: str) -> str:
+        name = (name or "").strip()[:_DEVICE_NAME_MAX]
+        if not ip:
+            return name
+        with self._lock:
+            info = self._devices.get(ip) or {"name": "", "avatar": False}
+            info["name"] = name
+            if name or info["avatar"]:
+                self._devices[ip] = info
+            else:
+                self._devices.pop(ip, None)
+            self._save()
+        return name
+
+    def avatar_path(self, ip: str):
+        p = self._avatar_file(ip)
+        return p if p.is_file() else None
+
+    def set_avatar(self, ip: str, data: bytes):
+        """PIL 归一化到 256×256：手机原图动辄几 MB，直接落盘会撑爆配置目录。"""
+        with Image.open(io.BytesIO(data)) as im:
+            im = ImageOps.exif_transpose(im).convert("RGBA")
+            im = ImageOps.fit(im, (_DEVICE_AVATAR_SIZE, _DEVICE_AVATAR_SIZE),
+                              method=Image.LANCZOS)
+            target = self._avatar_file(ip)
+            tmp = target.with_name(target.name + ".tmp")
+            self._dir.mkdir(parents=True, exist_ok=True)
+            im.save(tmp, "PNG")
+            os.replace(tmp, target)
+        with self._lock:
+            info = self._devices.get(ip) or {"name": "", "avatar": False}
+            info["avatar"] = True
+            self._devices[ip] = info
+            self._save()
+        return target
+
+    def clear_avatar(self, ip: str):
+        p = self._avatar_file(ip)
+        try:
+            p.unlink()
+        except FileNotFoundError:
+            pass
+        except OSError as e:
+            logger.append(f"删除设备头像失败: {e}", "WARN")
+        with self._lock:
+            info = self._devices.get(ip)
+            if info is not None:
+                info["avatar"] = False
+                if not info["name"]:
+                    self._devices.pop(ip, None)
+                self._save()
+
+    def entries(self) -> dict:
+        """IP → {name, avatar, avatar_url}，顺带自愈：头像文件被手工删掉时清掉标记。"""
+        result = {}
+        with self._lock:
+            snapshot = {ip: dict(info) for ip, info in self._devices.items()}
+        for ip, info in snapshot.items():
+            path = self.avatar_path(ip) if info["avatar"] else None
+            if info["avatar"] and path is None:
+                with self._lock:
+                    if ip in self._devices:
+                        self._devices[ip]["avatar"] = False
+                info["avatar"] = False
+            url = ""
+            if path is not None:
+                try:
+                    url = "/api/device_avatar/%s?v=%d" % (
+                        quote(ip, safe=""), int(os.stat(path).st_mtime))
+                except OSError:
+                    url = "/api/device_avatar/%s" % quote(ip, safe="")
+            result[ip] = {"name": info["name"], "avatar": bool(url), "avatar_url": url}
+        return result
+
+
+# ============================================================
 # 全局状态管理
 # ============================================================
 
@@ -721,9 +854,11 @@ class AppState:
 
     def __init__(self):
         self.config = ConfigManager()
+        self.devices = DeviceStore(Path(self.config.config_file).parent)
         self.server = None
         self.on_shutdown_request = None
         self.on_chat_received = None
+        self.on_device_profile_changed = None
         self._chat_lock = threading.Lock()
         self.chat_messages: list[dict] = []
         self.chat_revision = 0
@@ -1259,16 +1394,125 @@ def _host_profile_payload() -> dict:
         "avatar_url": avatar_url,
     }
 
+def _json_for_html(obj) -> str:
+    """注入 <script> 前把 < > 转义成 \\u003c \\u003e：昵称是用户输入，
+    直接塞进 JSON 时出现 </script> 会把页面截断。"""
+    return json.dumps(obj, ensure_ascii=False).replace("<", "\\u003c").replace(">", "\\u003e")
+
+
+def _client_ip(request: Request) -> str:
+    return getattr(request.client, "host", "") or ""
+
+
+def _device_entry(ip: str) -> dict:
+    path = app_state.devices.avatar_path(ip)
+    url = ""
+    if path is not None:
+        try:
+            url = "/api/device_avatar/%s?v=%d" % (quote(ip, safe=""), int(os.stat(path).st_mtime))
+        except OSError:
+            url = "/api/device_avatar/%s" % quote(ip, safe="")
+    return {"name": app_state.devices.name(ip), "avatar": bool(url), "avatar_url": url}
+
+
+def _device_profiles_payload(ip: str) -> dict:
+    devices = app_state.devices.entries()
+    return {
+        "self_ip": ip,
+        "self": devices.get(ip) or {"name": "", "avatar": False, "avatar_url": ""},
+        "devices": devices,
+    }
+
+
+def _notify_device_profile_changed():
+    cb = app_state.on_device_profile_changed
+    if cb is None:
+        return
+    try:
+        cb()
+    except Exception as e:
+        logger.append(f"设备资料回调异常: {e}", "WARN")
+
+
 @app.get("/", response_class=HTMLResponse)
-async def index():
+async def index(request: Request):
     poll_ms = app_state.config.chat_poll_interval_sec * 1000
     html = MAIN_HTML.replace("__CHAT_POLL_MS__", str(poll_ms))
-    html = html.replace("__HOST_PROFILE__", json.dumps(_host_profile_payload(), ensure_ascii=False))
+    html = html.replace("__HOST_PROFILE__", _json_for_html(_host_profile_payload()))
+    html = html.replace("__DEVICE_PROFILE__",
+                        _json_for_html(_device_profiles_payload(_client_ip(request))))
     return html
 
 @app.get("/api/host_profile")
 async def host_profile():
     return _host_profile_payload()
+
+@app.get("/api/device_profile")
+async def device_profile(request: Request):
+    return _device_profiles_payload(_client_ip(request))
+
+@app.post("/api/device_profile")
+async def set_device_profile(request: Request):
+    try:
+        data = await request.json()
+    except Exception:
+        raise HTTPException(status_code=400, detail="请求体必须是JSON")
+    name = data.get("name")
+    if not isinstance(name, str):
+        raise HTTPException(status_code=400, detail="缺少 name 字段")
+    ip = _client_ip(request)
+    if not ip:
+        raise HTTPException(status_code=400, detail="无法识别设备地址")
+    app_state.devices.set_name(ip, name)
+    _notify_device_profile_changed()
+    return {"status": "ok", "profile": _device_profiles_payload(ip)}
+
+@app.post("/api/device_avatar")
+async def upload_device_avatar(request: Request):
+    ip = _client_ip(request)
+    if not ip:
+        raise HTTPException(status_code=400, detail="无法识别设备地址")
+    try:
+        declared = int(request.headers.get("content-length", "0") or 0)
+    except ValueError:
+        declared = 0
+    if declared > _DEVICE_AVATAR_MAX_BYTES:
+        raise HTTPException(
+            status_code=413,
+            detail=f"头像图片过大（上限 {_human_size(_DEVICE_AVATAR_MAX_BYTES)}）")
+    chunks = []
+    size = 0
+    async for chunk in request.stream():
+        size += len(chunk)
+        if size > _DEVICE_AVATAR_MAX_BYTES:
+            raise HTTPException(
+                status_code=413,
+                detail=f"头像图片过大（上限 {_human_size(_DEVICE_AVATAR_MAX_BYTES)}）")
+        chunks.append(chunk)
+    if not size:
+        raise HTTPException(status_code=400, detail="缺少图片数据")
+    try:
+        app_state.devices.set_avatar(ip, b"".join(chunks))
+    except Exception:
+        raise HTTPException(status_code=400, detail="无法解析图片，请换一张")
+    _notify_device_profile_changed()
+    return {"status": "ok", "profile": _device_profiles_payload(ip)}
+
+@app.delete("/api/device_avatar")
+async def delete_device_avatar(request: Request):
+    ip = _client_ip(request)
+    if not ip:
+        raise HTTPException(status_code=400, detail="无法识别设备地址")
+    app_state.devices.clear_avatar(ip)
+    _notify_device_profile_changed()
+    return {"status": "ok", "profile": _device_profiles_payload(ip)}
+
+@app.get("/api/device_avatar/{ip}")
+async def device_avatar(ip: str):
+    path = app_state.devices.avatar_path(ip)
+    if path is None:
+        raise HTTPException(status_code=404, detail="该设备未设置头像")
+    return FileResponse(str(path), media_type="image/png")
 
 @app.get("/api/host_avatar")
 async def host_avatar():
@@ -1865,6 +2109,34 @@ def _classify_adapter(name: str) -> str:
     return "lan"
 
 
+_WIFI_ADAPTER_HINTS = ("wi-fi", "wifi", "wlan", "wireless", "无线", "802.11")
+
+
+def _net_label_from_adapter(ip: str, info: dict | None, hotspot_ip: str = "") -> str:
+    """把网卡信息转成地址卡片里的网络提示：热点 / 无线：SSID / 有线：网卡名。
+    无线网络名取 Windows 网络配置文件名称（即 SSID），有线取网卡名称；无法判定时返回空串。"""
+    if not ip:
+        return ""
+    if hotspot_ip and ip == hotspot_ip:
+        return "热点"
+    if not isinstance(info, dict):
+        return ""
+    alias = str(info.get("alias") or "").strip()
+    profile = str(info.get("profile") or "").strip()
+    media = str(info.get("media") or "").strip()
+    desc = str(info.get("desc") or "").strip()
+    kind = _classify_adapter(f"{alias} {desc}")
+    if kind == "hotspot":
+        return "热点"
+    if any(h in f"{alias} {desc} {media}".lower() for h in _WIFI_ADAPTER_HINTS):
+        name = profile or alias
+        return f"无线：{name}" if name else "无线网络"
+    if kind == "virtual":
+        return ""
+    name = alias or desc
+    return f"有线：{name}" if name else "有线网络"
+
+
 def _decode_console_output(raw: bytes) -> str:
     """控制台命令输出按系统代码页编码（中文 Windows 为 GBK）；UTF-8 模式下不能依赖默认解码。"""
     for enc in ("utf-8", "gbk"):
@@ -2138,12 +2410,15 @@ foreach ($ip in ($Ips -split ",")) {
     $addr = Get-NetIPAddress -AddressFamily IPv4 | Where-Object { $_.IPAddress -eq $ip } | Select-Object -First 1
     if (-not $addr) { continue }
     $prof = Get-NetConnectionProfile -InterfaceIndex $addr.InterfaceIndex | Select-Object -First 1
+    $ad = Get-NetAdapter -InterfaceIndex $addr.InterfaceIndex
     $items += [pscustomobject]@{
         ip       = $ip
         index    = [int]$addr.InterfaceIndex
         alias    = [string]$addr.InterfaceAlias
         profile  = $(if ($prof) { [string]$prof.Name } else { "" })
         category = $(if ($prof) { [string]$prof.NetworkCategory } else { "Unknown" })
+        media    = $(if ($ad) { [string]$ad.PhysicalMediaType } else { "" })
+        desc     = $(if ($ad) { [string]$ad.InterfaceDescription } else { "" })
     }
 }
 [pscustomobject]@{
@@ -2231,7 +2506,7 @@ def _run_net_ps(script: str, args: list[str], timeout: float = 8.0) -> dict | No
 def check_lan_access(ips: list[str]) -> dict:
     """检测展示用 IP 所在网卡的网络类别与公用防火墙状态。
     返回 {"checked": bool, "firewall_public": bool, "public": [网卡信息...]}"""
-    result = {"checked": False, "firewall_public": False, "public": []}
+    result = {"checked": False, "firewall_public": False, "public": [], "adapters": []}
     if not ips:
         return result
     data = _run_net_ps(NET_CHECK_PS_SCRIPT, ["-Ips", ",".join(ips)])
@@ -2242,6 +2517,7 @@ def check_lan_access(ips: list[str]) -> dict:
     adapters = data.get("adapters") or []
     if isinstance(adapters, dict):
         adapters = [adapters]
+    result["adapters"] = [a for a in adapters if isinstance(a, dict)]
     for a in adapters:
         if isinstance(a, dict) and str(a.get("category", "")).lower() == "public":
             result["public"].append(a)
@@ -2908,6 +3184,7 @@ _CHAT_THUMB_SIZE = 40
 _CHAT_FILE_NAME_W = 200
 _CHAT_FILE_BUBBLE_W = _CHAT_FILE_NAME_W + 10 + _CHAT_THUMB_SIZE + 8 + 10
 _CHAT_THUMB_CACHE_LIMIT = 80
+_CHAT_AVATAR_CACHE_LIMIT = 64
 _CHAT_GROUP_AUTO_EXPAND = 3
 _CHAT_THUMB_EXTS = {".jpg", ".jpeg", ".png", ".gif", ".bmp", ".webp", ".ico"}
 _CHAT_OPEN_GUARD_MS = 800
@@ -3009,10 +3286,7 @@ _CHAT_AVATAR_COLORS = (
     "#FF99C3", "#73C0DE", "#FC7C7B", "#9D6FE0",
 )
 _HOTSPOT_QR_SIZE = 116
-_ACCESS_QR_SIZE = 96
-_ACCESS_TILE_H = 132
-_ACCESS_GAP = 8
-_ACCESS_PAGING_W = 56
+_ACCESS_QR_SIZE = 128
 
 
 def _chat_ts(m: dict):
@@ -3402,6 +3676,7 @@ class ServerUI:
         self._net_check_busy = False
         self._net_fix_busy = False
         self._net_fix_indexes = []
+        self._net_adapter_info: dict[str, dict] = {}
 
         self._captive_hidden_ips: set[str] = set()
         self._captive_cache: dict[str, tuple[float, str]] = {}
@@ -3632,13 +3907,14 @@ class ServerUI:
         self._net_warn_card.pack(fill=tk.X, pady=(0, 6))
         self._net_warn_card.pack_forget()
 
-        if app_state.cache_drive_warning:
-            self.side_cache_label = ctk.CTkLabel(
-                panel, text="缓存目录在系统盘", anchor="w", cursor="hand2",
-                font=ctk.CTkFont(family="Segoe UI", size=10), text_color="#e0a800")
-            self.side_cache_label.pack(fill=tk.X, pady=(0, 4))
-            self.side_cache_label.bind("<Button-1>", lambda e: self.open_directory())
-            self._bind_tooltip(self.side_cache_label, "缓存目录位于系统盘，建议把程序放到非系统盘后再运行")
+        self._access_card = ctk.CTkFrame(
+            panel, fg_color=self.BG_CARD, corner_radius=6,
+            border_width=1, border_color=("#e5e5e5", "#404040"))
+        self._access_card.pack(fill=tk.X, pady=(0, 8))
+        self._addr_font = ctk.CTkFont(family="Segoe UI", size=10)
+        self._access_entries = []
+        self._access_page = 0
+        self._show_qr_placeholder()
 
         self._hotspot_card = ctk.CTkFrame(
             panel, fg_color=self.BG_CARD, corner_radius=6,
@@ -3734,36 +4010,6 @@ class ServerUI:
         self._bind_tooltip(
             self._chat_send_btn,
             "输入框为空时点这里选文件；有文字就变成发送按钮。文件也可直接拖进窗口或按 Ctrl+V 粘贴")
-        self._access_row = ctk.CTkFrame(page, fg_color="transparent")
-        self._access_row.pack(fill=tk.X, pady=(8, 0))
-        self._access_prev_btn = ctk.CTkButton(
-            self._access_row, text="‹", width=24, height=26, corner_radius=4,
-            font=ctk.CTkFont(family="Segoe UI", size=15),
-            fg_color="transparent", hover_color=self.BG_NAV_HOVER,
-            text_color=self.ACCENT_COLOR,
-            command=lambda: self._cycle_access_page(-1))
-        self._bind_tooltip(self._access_prev_btn, "上一页二维码")
-        self._access_next_btn = ctk.CTkButton(
-            self._access_row, text="›", width=24, height=26, corner_radius=4,
-            font=ctk.CTkFont(family="Segoe UI", size=15),
-            fg_color="transparent", hover_color=self.BG_NAV_HOVER,
-            text_color=self.ACCENT_COLOR,
-            command=lambda: self._cycle_access_page(1))
-        self._bind_tooltip(self._access_next_btn, "下一页二维码")
-        self._access_tiles = ctk.CTkFrame(self._access_row, fg_color="transparent",
-                                          height=_ACCESS_TILE_H)
-        self._access_tiles.pack_propagate(False)
-        self._access_prev_btn.pack(side=tk.LEFT, padx=(0, 4))
-        self._access_next_btn.pack(side=tk.RIGHT, padx=(4, 0))
-        self._access_tiles.pack(side=tk.LEFT, fill=tk.X, expand=True)
-        self._access_prev_btn.pack_forget()
-        self._access_next_btn.pack_forget()
-        self._access_tiles.bind("<Configure>", lambda e: self._layout_access_tiles())
-        self._access_tiles_children = []
-        self._access_tile_w = _ACCESS_QR_SIZE + 12
-        self._access_page = 0
-        self._access_pages = 1
-        self._show_qr_placeholder()
 
         self._refresh_chat_ui()
 
@@ -4025,7 +4271,13 @@ class ServerUI:
         if m.get("direction") == "out":
             return app_state.config.host_display_name or "我"
         sender = (m.get("sender") or "").strip()
-        return sender or "未知设备"
+        return app_state.devices.name(sender) or sender or "未知设备"
+
+    def _remember_chat_avatar(self, key, img):
+        if len(self._chat_avatar_cache) >= _CHAT_AVATAR_CACHE_LIMIT:
+            self._chat_avatar_cache.pop(next(iter(self._chat_avatar_cache)))
+        self._chat_avatar_cache[key] = img
+        return img
 
     def _chat_avatar_image(self, m: dict):
         if m.get("direction") == "out":
@@ -4040,14 +4292,28 @@ class ServerUI:
                     pil = _make_photo_avatar_pil(path)
                     img = ctk.CTkImage(light_image=pil, dark_image=pil,
                                        size=(_CHAT_AVATAR_SIZE, _CHAT_AVATAR_SIZE))
-                    self._chat_avatar_cache[key] = img
-                    return img
+                    return self._remember_chat_avatar(key, img)
                 except Exception:
                     pass
             name = app_state.config.host_display_name or "我"
             key = ("default", "host", name[:1])
         else:
-            name = (m.get("sender") or "").strip() or "未知设备"
+            sender = (m.get("sender") or "").strip()
+            path = app_state.devices.avatar_path(sender) if sender else None
+            if path is not None:
+                try:
+                    st = os.stat(path)
+                    key = ("dev", str(path), st.st_mtime, st.st_size)
+                    cached = self._chat_avatar_cache.get(key)
+                    if cached is not None:
+                        return cached
+                    pil = _make_photo_avatar_pil(path)
+                    img = ctk.CTkImage(light_image=pil, dark_image=pil,
+                                       size=(_CHAT_AVATAR_SIZE, _CHAT_AVATAR_SIZE))
+                    return self._remember_chat_avatar(key, img)
+                except Exception:
+                    pass
+            name = self._chat_sender_name(m)
             key = ("default", name, name[:1])
         cached = self._chat_avatar_cache.get(key)
         if cached is not None:
@@ -4055,8 +4321,7 @@ class ServerUI:
         pil = _make_default_avatar_pil(name, key[1])
         img = ctk.CTkImage(light_image=pil, dark_image=pil,
                            size=(_CHAT_AVATAR_SIZE, _CHAT_AVATAR_SIZE))
-        self._chat_avatar_cache[key] = img
-        return img
+        return self._remember_chat_avatar(key, img)
 
     def _pack_chat_avatar(self, row, m: dict, out: bool, head: bool):
         """头像放在气泡外侧（in 左 / out 右）。仅组首条显示头像，其余留同宽透明占位，
@@ -6086,6 +6351,7 @@ class ServerUI:
         app_state.server = None
         app_state.on_shutdown_request = lambda: self.root.after(0, self._force_quit_from_tray)
         app_state.on_chat_received = lambda entry: self.root.after(0, self._on_chat_received, entry)
+        app_state.on_device_profile_changed = lambda: self.root.after(0, self._force_rebuild_chat)
         self.server_thread = threading.Thread(target=self._run_server, args=(port, sock), daemon=True)
         self.server_thread.start()
 
@@ -6250,146 +6516,189 @@ class ServerUI:
         self._tray.update_tooltip()
         self._check_captive_async()
 
-    def _reset_access_tiles(self):
-        for tile in getattr(self, "_access_tiles_children", []):
-            tile.destroy()
-        self._access_tiles_children = []
+    def _render_access_card(self, entries):
+        """侧栏地址卡片：一页一个地址，二维码在上、地址在下，多个地址用 ‹ › 翻页。"""
+        self._access_entries = list(entries or [])
         self._access_page = 0
-        self._access_pages = 1
+        self._refresh_access_card()
 
-    def _render_access_tiles(self, entries):
-        """每个访问地址一张卡片：二维码在上、地址在下，横向依次排列，放不下时才分页。"""
-        self._reset_access_tiles()
-        if not entries:
+    def _refresh_access_card(self):
+        entries = getattr(self, "_access_entries", [])
+        total = len(entries)
+        page = max(0, min(self._access_page, total - 1)) if total else 0
+        self._access_page = page
+        for w in self._access_card.winfo_children():
+            w.destroy()
+
+        entry = entries[page] if total else {}
+        placeholder = entry.get("placeholder") or ("暂无\n可用地址" if not total else "")
+        warn = bool(entry.get("warn"))
+        if warn:
+            box_color = ("#fff8e1", "#33291a")
+        elif placeholder:
+            box_color = ("#f0f0f0", "#3a3a3a")
+        else:
+            box_color = ("#ffffff", "#3a3a3a")
+
+        text = entry.get("text") or ""
+        ctk.CTkLabel(
+            self._access_card, text="扫码或输入地址连接", anchor="center", height=14,
+            font=ctk.CTkFont(family="Segoe UI", size=10),
+            text_color=self.TEXT_SECONDARY,
+        ).pack(fill=tk.X, padx=8, pady=(2, 0))
+
+        has_addr_row = bool(text) or total > 1
+        qr_row = ctk.CTkFrame(self._access_card, fg_color="transparent")
+        qr_row.pack(fill=tk.X, padx=8, pady=(0, 0 if has_addr_row else 6))
+        box = ctk.CTkFrame(qr_row, width=_ACCESS_QR_SIZE, height=_ACCESS_QR_SIZE,
+                           corner_radius=4, fg_color=box_color)
+        box.pack()
+        box.pack_propagate(False)
+        if placeholder:
+            ctk.CTkLabel(
+                box, text=placeholder, justify="center",
+                text_color=("#8a6d00", "#f0c36d") if warn else self.TEXT_SECONDARY,
+                font=ctk.CTkFont(family="Segoe UI", size=9 if warn else 10)).place(
+                relx=0.5, rely=0.5, anchor="center")
+        else:
+            try:
+                qr_size = _ACCESS_QR_SIZE - 8
+                qr_img = get_qr_image(entry["url"]).resize((qr_size, qr_size))
+                qr_ctk = ctk.CTkImage(light_image=qr_img, dark_image=qr_img,
+                                      size=(qr_size, qr_size))
+                lbl = ctk.CTkLabel(box, image=qr_ctk, text="")
+                lbl.image = qr_ctk
+                lbl.place(relx=0.5, rely=0.5, anchor="center")
+                self._bind_tooltip(lbl, "手机扫码即可打开网页端")
+            except Exception as e:
+                logger.append(f"生成二维码失败: {e}", "ERROR")
+
+        if not has_addr_row:
             return
-        try:
-            measure = tkfont.Font(family="Segoe UI", size=-10)
-            scale = ctk.ScalingTracker.get_widget_scaling(self._access_tiles)
-            text_w = max(measure.measure(e.get("text") or "") for e in entries) * scale
-        except Exception:
-            text_w = 0
-        self._access_tile_w = max(_ACCESS_QR_SIZE + 12, int(text_w) + 12)
-        for i, entry in enumerate(entries):
-            tile = ctk.CTkFrame(
-                self._access_tiles, fg_color=self.BG_CARD, corner_radius=6,
-                border_width=1, border_color=("#e5e5e5", "#404040"),
-                width=self._access_tile_w, height=_ACCESS_TILE_H)
-            tile.place(x=i * (self._access_tile_w + _ACCESS_GAP), y=0)
-            self._access_tiles_children.append(tile)
-
-            placeholder = entry.get("placeholder")
-            warn = bool(entry.get("warn"))
-            if warn:
-                box_color = ("#fff8e1", "#33291a")
-            elif placeholder:
-                box_color = ("#f0f0f0", "#3a3a3a")
-            else:
-                box_color = ("#ffffff", "#3a3a3a")
-            box = ctk.CTkFrame(
-                tile, width=_ACCESS_QR_SIZE, height=_ACCESS_QR_SIZE, corner_radius=4,
-                fg_color=box_color)
-            box.place(relx=0.5, y=8, anchor="n")
-            box.pack_propagate(False)
-            if placeholder:
-                ctk.CTkLabel(
-                    box, text=placeholder, justify="center",
-                    text_color=("#8a6d00", "#f0c36d") if warn else self.TEXT_SECONDARY,
-                    font=ctk.CTkFont(family="Segoe UI", size=9 if warn else 10)).place(
-                    relx=0.5, rely=0.5, anchor="center")
-            else:
-                try:
-                    qr_size = _ACCESS_QR_SIZE - 8
-                    qr_img = get_qr_image(entry["url"]).resize((qr_size, qr_size))
-                    qr_ctk = ctk.CTkImage(light_image=qr_img, dark_image=qr_img,
-                                          size=(qr_size, qr_size))
-                    lbl = ctk.CTkLabel(box, image=qr_ctk, text="")
-                    lbl.image = qr_ctk
-                    lbl.place(relx=0.5, rely=0.5, anchor="center")
-                    self._bind_tooltip(lbl, "手机扫码即可打开网页端")
-                except Exception as e:
-                    logger.append(f"生成二维码失败: {e}", "ERROR")
-            text = entry.get("text") or ""
-            if text:
-                lbl = ctk.CTkLabel(
-                    tile, text=text, anchor="center", cursor="hand2",
-                    width=self._access_tile_w - 8, height=18,
-                    font=ctk.CTkFont(family="Segoe UI", size=10),
-                    text_color=self.TEXT_PRIMARY)
-                lbl.place(relx=0.5, y=8 + _ACCESS_QR_SIZE + 2, anchor="n")
-                lbl.bind("<Button-1>", lambda e, u=entry["url"]: self.copy_url(u))
-                self._bind_tooltip(lbl, "点击复制访问地址到剪贴板")
-        self._layout_access_tiles()
-
-    def _layout_access_tiles(self):
-        """按可用宽度决定每页卡片数：全部放得下就铺满，放不下才出现上/下一页按钮。"""
-        tiles = getattr(self, "_access_tiles_children", [])
-        if not tiles:
-            return
-        row_w = self._access_row.winfo_width()
-        if row_w <= 1:
-            return
-        gap = _ACCESS_GAP
-        tile_w = max(1, getattr(self, "_access_tile_w", _ACCESS_QR_SIZE + 16))
-        total = len(tiles)
-
-        def _per(avail):
-            return max(1, min(total, int((avail + gap) // (tile_w + gap))))
-
-        # 先按整行宽度试排；若需要分页，再按扣掉按钮后的宽度重算，
-        # 否则按钮一出现可用宽度就变小，页数永远回不去 1（窗口放大后按钮不消失）。
-        per = _per(row_w)
-        pages = (total + per - 1) // per
-        if pages > 1:
-            per = _per(row_w - _ACCESS_PAGING_W)
-            pages = (total + per - 1) // per
-        self._access_pages = max(1, pages)
-        self._access_page %= self._access_pages
-        start = self._access_page * per
-        for i, tile in enumerate(tiles):
-            if start <= i < start + per:
-                tile.place(x=(i - start) * (tile_w + gap), y=0)
-            else:
-                tile.place_forget()
-        paging = self._access_pages > 1
-        for btn, side, padx in ((self._access_prev_btn, tk.LEFT, (0, 4)),
-                                (self._access_next_btn, tk.RIGHT, (4, 0))):
-            if paging:
-                if not btn.winfo_manager():
-                    btn.pack(side=side, padx=padx)
-            elif btn.winfo_manager():
-                btn.pack_forget()
-        if paging:
-            self._access_prev_btn.configure(
-                state="normal" if self._access_page > 0 else "disabled")
-            self._access_next_btn.configure(
-                state="normal" if self._access_page < self._access_pages - 1 else "disabled")
+        addr_row = ctk.CTkFrame(self._access_card, fg_color="transparent")
+        addr_row.pack(fill=tk.X, padx=8, pady=(0, 4))
+        nav_w = 0
+        if total > 1:
+            nav_w = 48
+            next_btn = ctk.CTkButton(
+                addr_row, text="›", width=24, height=22, corner_radius=4,
+                font=ctk.CTkFont(family="Segoe UI", size=15),
+                fg_color="transparent", hover_color=self.BG_NAV_HOVER,
+                text_color=self.ACCENT_COLOR,
+                command=lambda: self._cycle_access_page(1))
+            next_btn.pack(side=tk.RIGHT)
+            prev_btn = ctk.CTkButton(
+                addr_row, text="‹", width=24, height=22, corner_radius=4,
+                font=ctk.CTkFont(family="Segoe UI", size=15),
+                fg_color="transparent", hover_color=self.BG_NAV_HOVER,
+                text_color=self.ACCENT_COLOR,
+                command=lambda: self._cycle_access_page(-1))
+            prev_btn.pack(side=tk.LEFT)
+            prev_btn.configure(state="normal" if page > 0 else "disabled")
+            next_btn.configure(state="normal" if page < total - 1 else "disabled")
+        if text:
+            wrap_w = 148 - nav_w
+            text = self._fit_addr_text(text, wrap_w)
+            lines = self._count_text_lines(text, wrap_w)
+            lbl = ctk.CTkLabel(
+                addr_row, text=text, anchor="center", cursor="hand2",
+                height=18 if lines <= 1 else (32 if lines == 2 else 46),
+                wraplength=wrap_w, justify="center",
+                font=self._addr_font,
+                text_color=self.TEXT_PRIMARY)
+            lbl.pack(side=tk.LEFT, fill=tk.X, expand=True)
+            lbl.bind("<Button-1>", lambda e, u=entry["url"]: self.copy_url(u))
+            net_label = entry.get("label") or ""
+            tip = "点击复制访问地址到剪贴板"
+            if net_label:
+                tip = f"{tip}\n当前网络：{net_label}"
+            self._bind_tooltip(lbl, tip)
 
     def _cycle_access_page(self, step: int):
-        if getattr(self, "_access_pages", 1) <= 1:
+        total = len(getattr(self, "_access_entries", []))
+        if total <= 1:
             return
-        self._access_page = max(0, min(self._access_pages - 1, self._access_page + step))
-        self._layout_access_tiles()
+        self._access_page = max(0, min(total - 1, self._access_page + step))
+        self._refresh_access_card()
 
     def _show_qr_placeholder(self):
-        self._render_access_tiles([{"placeholder": "暂无\n可用地址"}])
+        self._render_access_card([{"placeholder": "暂无\n可用地址"}])
 
     def _show_qr_captive_placeholder(self):
         """服务运行中，但所有展示地址都因认证网络 / 设备隔离被隐藏时的说明占位符。"""
-        self._render_access_tiles([{"placeholder": "网络需认证\n设备间不通\n请开热点", "warn": True}])
+        self._render_access_card([{"placeholder": "网络需认证\n设备间不通\n请开热点", "warn": True}])
 
     def _render_url_qr(self):
-        """每个访问地址一张二维码卡片，横向排列；热点地址额外标注。"""
+        """一个地址一张二维码，地址下方标注当前网络（热点 / 无线 / 有线）；多个地址用按钮翻页。"""
         urls = self.urls or []
         if not urls:
             self._show_qr_placeholder()
             return
+        self._render_access_card(self._build_access_entries(urls))
+
+    def _build_access_entries(self, urls=None) -> list[dict]:
+        """把访问地址转成卡片条目，附带当前网络提示。"""
+        urls = (self.urls or []) if urls is None else urls
         hotspot_ip = getattr(self, "_display_hotspot_ip", "")
-        entries = []
+        infos = getattr(self, "_net_adapter_info", {}) or {}
+        entries: list[dict] = []
         for url in urls:
             addr = url.split("//")[-1]
-            suffix = "（热点）" if hotspot_ip and addr.split(":")[0] == hotspot_ip else ""
-            entries.append({"url": url, "text": f"{addr}{suffix}"})
-        self._render_access_tiles(entries)
+            ip = addr.split(":")[0]
+            label = _net_label_from_adapter(ip, infos.get(ip), hotspot_ip)
+            text = f"{addr}\n（{label}）" if label else addr
+            entries.append({"url": url, "text": text, "label": label})
+        return entries
+
+    def _sync_access_labels(self):
+        """网络信息更新后只刷新地址卡片文字，保留当前翻页位置。"""
+        if not getattr(self, "server_running", False) or not (self.urls or []):
+            return
+        entries = self._build_access_entries()
+        old = [e.get("text") for e in getattr(self, "_access_entries", [])]
+        if [e.get("text") for e in entries] != old:
+            self._access_entries = entries
+            self._refresh_access_card()
+
+    def _text_width(self, s: str) -> int:
+        """估算文字像素宽度，优先用实际字体测量，取不到时按中英文字宽近似。"""
+        try:
+            return int(self._addr_font.measure(s))
+        except Exception:
+            return sum(11 if ord(ch) > 0x2E7F else 6 for ch in s)
+
+    def _fit_addr_text(self, text: str, max_px: int) -> str:
+        """首行地址保持原样，后面的网络提示行按像素宽度截断，避免折行撑破固定行高。"""
+        parts = text.split("\n")
+        if len(parts) <= 1 or max_px <= 0:
+            return text
+        limit = max_px - 4
+        out = [parts[0]]
+        for line in parts[1:]:
+            if self._text_width(line) <= limit:
+                out.append(line)
+                continue
+            bracketed = line.startswith("（") and line.endswith("）")
+            body = line[1:-1] if bracketed else line
+            while body and self._text_width(("（" if bracketed else "") + body + "…" +
+                                           ("）" if bracketed else "")) > limit:
+                body = body[:-1]
+            if not body:
+                out.append("")
+            elif bracketed:
+                out.append(f"（{body}…）")
+            else:
+                out.append(f"{body}…")
+        return "\n".join(out)
+
+    def _count_text_lines(self, text: str, max_px: int) -> int:
+        """估算标签实际占用行数（含自动折行），用于确定地址行高度。"""
+        if max_px <= 0:
+            return 1
+        total = 0
+        for line in text.split("\n"):
+            total += max(1, -(-self._text_width(line) // max_px))
+        return max(1, total)
 
     def _check_net_access_async(self):
         """后台检测网络类别，避免 PowerShell 调用阻塞界面。"""
@@ -6412,6 +6721,12 @@ class ServerUI:
 
     def _on_net_access_result(self, result: dict):
         self._net_check_busy = False
+        adapters = result.get("adapters") or []
+        infos = {str(a.get("ip")): a for a in adapters
+                 if isinstance(a, dict) and a.get("ip")}
+        if infos and infos != getattr(self, "_net_adapter_info", {}):
+            self._net_adapter_info = infos
+            self._sync_access_labels()
         public = result.get("public") or []
         self._net_fix_indexes = [int(a["index"]) for a in public if a.get("index")]
         if not public or not result.get("firewall_public"):
