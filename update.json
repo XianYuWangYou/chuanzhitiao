@@ -1,12 +1,12 @@
 {
-  "version": "1.7.0",
-  "tag": "v1.7.0",
-  "title": "v1.7.0",
-  "file": "chuanzhitiao-v1.7.0.exe",
-  "url": "https://gitee.com/xianyuwangyou/chuanzhitiao/releases/download/v1.7.0/chuanzhitiao-v1.7.0.exe",
-  "size": 27260736,
-  "sha256": "c2ba9f90884ab64691a37e244c112fc09d1bac0411a2e73248071efb006e1c2f",
-  "notes": "- feat: 聊天文件卡片增加发送状态展示，优化批次展开折叠与滚动体验\n- style: 网页端收紧标题栏与对话框间距，窄屏改为填满剩余高度免整页滚动\n- 优化了一些功能，修复了一些bug",
-  "published_at": "2026-12-01",
-  "release_url": "https://gitee.com/xianyuwangyou/chuanzhitiao/releases/tag/v1.7.0"
+  "version": "1.8.0",
+  "tag": "v1.8.0",
+  "title": "v1.8.0",
+  "file": "chuanzhitiao-v1.8.0.exe",
+  "url": "https://gitee.com/xianyuwangyou/chuanzhitiao/releases/download/v1.8.0/chuanzhitiao-v1.8.0.exe",
+  "size": 27361355,
+  "sha256": "f5fe21d863b9f62e9084561e0b371a00bc1bf60383a8bb93da4ddff777eed2b2",
+  "notes": "- feat: 支持设置本机昵称与头像，地址卡片标注当前网络",
+  "published_at": "2026-12-02",
+  "release_url": "https://gitee.com/xianyuwangyou/chuanzhitiao/releases/tag/v1.8.0"
 }
