@@ -2825,9 +2825,14 @@ _CHAT_THUMB_SIZE = 40
 _CHAT_THUMB_CACHE_LIMIT = 80
 _CHAT_GROUP_AUTO_EXPAND = 3
 _CHAT_THUMB_EXTS = {".jpg", ".jpeg", ".png", ".gif", ".bmp", ".webp", ".ico"}
-_CHAT_ICON_WORD_EXTS = {"doc", "docx", "rtf", "odt"}
-_CHAT_ICON_EXCEL_EXTS = {"xls", "xlsx", "ods", "csv", "tsv"}
-_CHAT_ICON_PPT_EXTS = {"ppt", "pptx", "odp", "pps", "ppsx"}
+_CHAT_OPEN_GUARD_MS = 800
+_CHAT_DANGEROUS_EXTS = {
+    "exe", "msi", "bat", "cmd", "ps1", "psm1", "vbs", "vbe", "wsf", "wsh",
+    "scr", "com", "cpl", "reg", "hta", "msc", "pif", "jar", "apk",
+}
+_CHAT_ICON_WORD_EXTS = {"doc", "docx", "rtf", "odt", "wps", "wpt"}
+_CHAT_ICON_EXCEL_EXTS = {"xls", "xlsx", "ods", "csv", "tsv", "et", "ett"}
+_CHAT_ICON_PPT_EXTS = {"ppt", "pptx", "odp", "pps", "ppsx", "dps", "dpt"}
 _CHAT_ICON_TXT_EXTS = {"txt", "md", "markdown", "log", "rst"}
 _CHAT_ICON_CODE_EXTS = {"html", "htm", "css", "scss", "sass", "less", "js", "jsx", "ts", "tsx", "vue", "svelte", "mjs", "cjs", "py", "pyi", "java", "kt", "go", "rs", "rb", "php", "swift", "c", "cpp", "h", "cs", "sh", "bat", "cmd", "ps1", "yml", "yaml", "toml", "ini", "sql", "json", "xml"}
 _CHAT_ICON_DATA_EXTS = {"db", "sqlite", "sqlite3", "parquet", "avro"}
@@ -2873,6 +2878,32 @@ def _file_icon_color(name: str) -> tuple[str, str]:
     return ("#7F8C8D", "#95A5A6")
 
 
+def _text_cells(text: str) -> int:
+    """估算显示宽度：中日韩等全角字符占 2 格，其余占 1 格"""
+    return sum(2 if ord(c) > 0x2E7F or 0x1100 <= ord(c) <= 0x115F else 1 for c in text)
+
+
+def _chat_display_name(name: str, wraplength: int) -> str:
+    """文件名限两行：按显示宽度折叠中间、保留扩展名，避免长文件名把行高撑开。
+    wraplength 是像素值，12px Segoe UI 下单格约 7px，据此换算出两行的字符预算。"""
+    budget = max(12, int(wraplength / 7) * 2)
+    if _text_cells(name) <= budget:
+        return name
+    ext = Path(name).suffix
+    head_budget = budget - _text_cells(ext) - 1
+    if head_budget < 4:
+        return name[:max(1, budget - 1)] + "…"
+    kept = []
+    cells = 0
+    for ch in name:
+        w = _text_cells(ch)
+        if cells + w > head_budget:
+            break
+        kept.append(ch)
+        cells += w
+    return "".join(kept) + "…" + ext
+
+
 _CHAT_INLINE_W = 240
 _CHAT_INLINE_H = 300
 _CHAT_GROUP_GAP = 180
@@ -2886,6 +2917,7 @@ _CHAT_INPUT_MIN_H = 32
 _CHAT_INPUT_MAX_H = 132
 _CHAT_INPUT_PLACEHOLDER = "输入文字 / 网址 / 代码，Enter 发送，Shift+Enter 换行"
 _CHAT_AVATAR_SIZE = 36
+_CHAT_AVATAR_RADIUS = 6
 _CHAT_AVATAR_COLORS = (
     "#5B8FF9", "#5AD8A6", "#F6BD16", "#E8684A",
     "#6DC8EC", "#9270CA", "#FF9D4D", "#269A99",
@@ -2949,11 +2981,17 @@ def _avatar_color(key: str) -> str:
     return _CHAT_AVATAR_COLORS[h % len(_CHAT_AVATAR_COLORS)]
 
 
+def _chat_avatar_radius(size: int) -> int:
+    """头像用圆角方块，圆角比例对齐网页端 border-radius:6px / 36px"""
+    return max(2, round(size * _CHAT_AVATAR_RADIUS / _CHAT_AVATAR_SIZE))
+
+
 def _make_default_avatar_pil(name: str, key: str, size: int = 72) -> Image.Image:
     from PIL import ImageDraw, ImageFont
     img = Image.new("RGBA", (size, size), (0, 0, 0, 0))
     draw = ImageDraw.Draw(img)
-    draw.ellipse((0, 0, size - 1, size - 1), fill=_avatar_color(key))
+    draw.rounded_rectangle((0, 0, size - 1, size - 1),
+                           radius=_chat_avatar_radius(size), fill=_avatar_color(key))
     letter = (name or "?").strip()[:1].upper() or "?"
     try:
         font = ImageFont.truetype("arial.ttf", int(size * 0.5))
@@ -2968,15 +3006,10 @@ def _make_default_avatar_pil(name: str, key: str, size: int = 72) -> Image.Image
 
 
 def _make_photo_avatar_pil(path, size: int = 72) -> Image.Image:
-    from PIL import ImageDraw
     with Image.open(path) as im:
         im = ImageOps.exif_transpose(im).convert("RGBA")
     im = ImageOps.fit(im, (size, size), method=Image.LANCZOS)
-    mask = Image.new("L", (size, size), 0)
-    ImageDraw.Draw(mask).ellipse((0, 0, size - 1, size - 1), fill=255)
-    out = Image.new("RGBA", (size, size), (0, 0, 0, 0))
-    out.paste(im, (0, 0), mask)
-    return out
+    return _round_corners_pil(im, _chat_avatar_radius(size))
 
 
 def _round_corners_pil(img, radius):
@@ -3249,6 +3282,7 @@ class ServerUI:
         self._chat_order = []
         self._chat_expanded_texts: set[int] = set()
         self._chat_menu = None
+        self._chat_open_guard = None
         self._chat_hint_job = None
         self._chat_input_height = _CHAT_INPUT_MIN_H
         self._drop_queue = queue.Queue()
@@ -3850,7 +3884,7 @@ class ServerUI:
             widget = ctk.CTkFrame(
                 row, width=_CHAT_AVATAR_SIZE, height=_CHAT_AVATAR_SIZE, fg_color="transparent")
             widget.pack_propagate(False)
-        widget.pack(side=tk.RIGHT if out else tk.LEFT)
+        widget.pack(side=tk.RIGHT if out else tk.LEFT, anchor="n")
         return widget
 
     def _clear_chat_avatar_cache(self):
@@ -3966,15 +4000,13 @@ class ServerUI:
             font=ctk.CTkFont(family="Segoe UI", size=12))
         title.pack(side=tk.LEFT, fill=tk.X)
         title.bind("<Button-1>", lambda e, b=batch: self._toggle_chat_batch(b))
-        self._bind_chat_menu(
-            [row, bubble, head, title, meta],
-            [("展开/收起", lambda b=batch: self._toggle_chat_batch(b)),
-             ("另存全部", lambda ms=msgs: self._save_batch_files(ms))])
 
         if expanded:
+            batch_msgs = msgs if len(msgs) > 1 else None
             for idx, f in enumerate(files):
                 self._render_chat_file_row(
-                    bubble, f, pady=(0, 8) if idx == len(files) - 1 else (0, 4))
+                    bubble, f, pady=(0, 8) if idx == len(files) - 1 else (0, 4),
+                    batch_msgs=batch_msgs)
 
         opts = {"fill": tk.X, "pady": 3}
         row.pack(**opts)
@@ -3987,7 +4019,8 @@ class ServerUI:
             self._expanded_batches.add(batch)
         self._sync_chat_view()
 
-    def _render_chat_file_row(self, parent, file_info, wraplength=300, pady=(0, 4)):
+    def _render_chat_file_row(self, parent, file_info, wraplength=300, pady=(0, 4),
+                              batch_msgs=None):
         name = file_info.get("name", "")
         deleted = bool(file_info.get("deleted"))
         row = ctk.CTkFrame(parent, fg_color="transparent")
@@ -4002,37 +4035,48 @@ class ServerUI:
         if not deleted and ("." + ext) in _CHAT_THUMB_EXTS:
             holder = ctk.CTkLabel(thumb_box, text="", fg_color="transparent", cursor="hand2")
             holder.pack(expand=True)
-            holder.bind("<Button-1>", lambda e, n=name: self._open_chat_preview(n))
             self._load_chat_thumb(name, holder)
         else:
-            ctk.CTkLabel(
+            holder = ctk.CTkLabel(
                 thumb_box, text=(ext[:4].upper() or "FILE"),
                 text_color=("#ffffff", "#ffffff"),
-                font=ctk.CTkFont(family="Segoe UI", size=9, weight="bold")).pack(expand=True)
+                font=ctk.CTkFont(family="Segoe UI", size=9, weight="bold"))
+            holder.pack(expand=True)
 
         info = ctk.CTkFrame(row, fg_color="transparent")
         info.pack(side=tk.LEFT, fill=tk.X, expand=True)
         name_label = ctk.CTkLabel(
-            info, text=name, anchor="w", justify="left", wraplength=wraplength,
+            info, text=_chat_display_name(name, wraplength), anchor="w", justify="left",
+            wraplength=wraplength,
             text_color=self.TEXT_PRIMARY,
             font=ctk.CTkFont(family="Segoe UI", size=12))
         name_label.pack(anchor="w")
-        ctk.CTkLabel(
+        size_label = ctk.CTkLabel(
             info,
             text=_human_size(file_info.get("size") or 0) + (" · 已删除" if deleted else ""),
             anchor="w", text_color=self.TEXT_SECONDARY,
-            font=ctk.CTkFont(family="Segoe UI", size=10)).pack(anchor="w")
+            font=ctk.CTkFont(family="Segoe UI", size=10))
+        size_label.pack(anchor="w")
 
         if deleted:
             actions = [("复制文件名", lambda n=name: self._copy_chat_text(n))]
         else:
             actions = [
-                ("打开", lambda n=name: self._open_chat_file(n)),
+                ("打开所在文件夹", lambda n=name: self._open_chat_file_folder(n)),
                 ("另存为", lambda n=name: self._save_chat_file_as(n)),
                 ("复制文件", lambda n=name: self._copy_chat_file(n)),
                 ("删除", lambda n=name: self._delete_chat_file(n)),
             ]
-        self._bind_chat_menu([row, info, name_label], actions)
+            if batch_msgs:
+                actions.insert(
+                    0, (f"另存全部（{len(batch_msgs)} 个）",
+                        lambda ms=batch_msgs: self._save_batch_files(ms)))
+        targets = [row, thumb_box, holder, info, name_label, size_label]
+        self._bind_chat_menu(targets, actions)
+        if not deleted:
+            # tkinter 的 bind 只作用于控件自身、不向父控件冒泡，必须逐个绑，
+            # 否则点在图标或文件名上不会触发。
+            self._bind_chat_click(targets, name)
         return row
 
     def _load_chat_thumb(self, name, label):
@@ -4407,12 +4451,12 @@ class ServerUI:
                     font=ctk.CTkFont(family="Segoe UI", size=10), cursor="hand2",
                     fg_color=("#e0e0e0", "#2c2c2c"), corner_radius=6)
                 holder.pack(anchor=meta_anchor, padx=2, pady=(0, 2))
-                holder.bind("<Button-1>", lambda e, n=name: self._open_chat_preview(n))
+                holder.bind("<Button-1>", lambda e, n=name: self._chat_file_click(n))
                 self._load_chat_inline(name, holder)
                 self._bind_chat_menu(
                     [row, col, holder],
                     [("打开预览", lambda n=name: self._open_chat_preview(n)),
-                     ("打开", lambda n=name: self._open_chat_file(n)),
+                     ("打开所在文件夹", lambda n=name: self._open_chat_file_folder(n)),
                      ("另存为", lambda n=name: self._save_chat_file_as(n)),
                      ("复制文件", lambda n=name: self._copy_chat_file(n)),
                      ("删除", lambda n=name: self._delete_chat_file(n))])
@@ -4573,6 +4617,16 @@ class ServerUI:
             except Exception:
                 pass
 
+    def _bind_chat_click(self, widgets, name):
+        for w in widgets:
+            if w is None:
+                continue
+            try:
+                w.bind("<Button-1>", lambda e, n=name: self._chat_file_click(n))
+                w.configure(cursor="hand2")
+            except Exception:
+                pass
+
     def _send_chat(self):
         text = self._chat_input.get("1.0", "end").strip()
         if not text:
@@ -4717,6 +4771,38 @@ class ServerUI:
 
     def _chat_file_path(self, name: str):
         return _resolve_safe_path(app_state.save_directory, name)
+
+    def _chat_file_click(self, name: str):
+        """左键单击文件行：图片走应用内预览，危险扩展名先确认，其余交给系统打开。
+        双击会连发两次 Button-1，按「同名 + 时间窗」抑制第二次，避免弹出两个窗口；
+        时间窗取 800ms，比系统双击间隔宽，慢设备上的连击也能被吃掉。"""
+        ext = Path(name).suffix.lower().lstrip(".")
+        now = time.monotonic()
+        last = self._chat_open_guard
+        if last and last[0] == name and now - last[1] < _CHAT_OPEN_GUARD_MS / 1000:
+            return
+        self._chat_open_guard = (name, now)
+        if ("." + ext) in _CHAT_THUMB_EXTS:
+            self._open_chat_preview(name)
+            return
+        if ext in _CHAT_DANGEROUS_EXTS:
+            if not messagebox.askyesno(
+                    "打开可执行文件",
+                    f"「{name}」可能是可执行文件，打开后会运行它。\n确定要打开吗？"):
+                return
+        self._open_chat_file(name)
+
+    def _open_chat_file_folder(self, name: str):
+        path = self._chat_file_path(name)
+        if not path or not os.path.exists(path):
+            self._chat_set_hint("文件已不存在，改为打开工作目录")
+            self.open_directory()
+            return
+        try:
+            subprocess.Popen(["explorer", "/select,", os.path.normpath(path)])
+        except Exception as e:
+            logger.append(f"打开所在文件夹失败: {e}", "ERROR")
+            self._chat_set_hint("打开所在文件夹失败")
 
     def _open_chat_file(self, name: str):
         path = self._chat_file_path(name)

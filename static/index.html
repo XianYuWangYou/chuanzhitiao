@@ -802,7 +802,14 @@
         .chat-file-name {
             font-size: 13px;
             font-weight: 600;
+            overflow: hidden;
+            text-overflow: ellipsis;
+            display: -webkit-box;
+            -webkit-line-clamp: 2;
+            line-clamp: 2;
+            -webkit-box-orient: vertical;
             word-break: break-all;
+            line-height: 1.3;
         }
         .chat-file-size {
             font-size: 11px;
@@ -1769,7 +1776,7 @@
             font: ['woff', 'woff2', 'ttf', 'otf'],
             fontWide: ['woff', 'woff2', 'ttf', 'otf', 'eot'],
             archive: ['zip', 'rar', '7z', 'tar', 'gz', 'bz2', 'xz', 'tgz', 'tbz2', 'lz', 'lzma', 'zst', 'iso'],
-            doc: ['doc', 'docx', 'xls', 'xlsx', 'ppt', 'pptx', 'vsd', 'vsdx', 'odt', 'ods', 'odp', 'odg'],
+            doc: ['doc', 'docx', 'xls', 'xlsx', 'ppt', 'pptx', 'vsd', 'vsdx', 'odt', 'ods', 'odp', 'odg', 'wps', 'wpt', 'et', 'ett', 'dps', 'dpt'],
             ebook: ['epub', 'mobi', 'azw3', 'fb2'],
             data: ['json', 'xml', 'yaml', 'yml', 'toml', 'ini', 'csv', 'tsv', 'sql', 'db', 'sqlite', 'sqlite3', 'parquet', 'avro'],
             design: ['psd', 'ai', 'sketch', 'fig', 'xd', 'cdr', 'eps'],
@@ -1781,9 +1788,9 @@
             const dot = name.lastIndexOf('.');
             const ext = dot > 0 ? name.slice(dot + 1).toLowerCase() : '';
             if (!ext) return { light: '#7F8C8D', dark: '#95A5A6' };
-            if (['doc', 'docx', 'rtf', 'odt'].includes(ext)) return { light: '#2B579A', dark: '#3A6FB5' };
-            if (['xls', 'xlsx', 'ods', 'csv', 'tsv'].includes(ext)) return { light: '#217346', dark: '#2E8B5C' };
-            if (['ppt', 'pptx', 'odp', 'pps', 'ppsx'].includes(ext)) return { light: '#C43E1C', dark: '#D9533B' };
+            if (['doc', 'docx', 'rtf', 'odt', 'wps', 'wpt'].includes(ext)) return { light: '#2B579A', dark: '#3A6FB5' };
+            if (['xls', 'xlsx', 'ods', 'csv', 'tsv', 'et', 'ett'].includes(ext)) return { light: '#217346', dark: '#2E8B5C' };
+            if (['ppt', 'pptx', 'odp', 'pps', 'ppsx', 'dps', 'dpt'].includes(ext)) return { light: '#C43E1C', dark: '#D9533B' };
             if (ext === 'pdf') return { light: '#D93025', dark: '#E5534B' };
             if (['txt', 'md', 'markdown', 'log', 'rst'].includes(ext)) return { light: '#5D6D7E', dark: '#7F8C9B' };
             if (EXT.html.includes(ext) || EXT.web.includes(ext) || EXT.text.includes(ext)) return { light: '#2C3E50', dark: '#41556A' };
