@@ -243,9 +243,6 @@
             height: 100%;
             object-fit: cover;
         }
-        .file-area.view-large .file-thumb .emoji-icon {
-            font-size: 36px;
-        }
         .file-area.view-large .file-name {
             font-size: 12px;
             width: 100%;
@@ -317,9 +314,6 @@
             height: 100%;
             object-fit: cover;
         }
-        .file-area.view-medium .file-thumb .emoji-icon {
-            font-size: 28px;
-        }
         .file-area.view-medium .file-name {
             font-size: 11px;
             width: 100%;
@@ -372,9 +366,6 @@
             height: 100%;
             object-fit: cover;
         }
-        .file-area.view-small .file-thumb .emoji-icon {
-            font-size: 20px;
-        }
         .file-area.view-small .file-name {
             font-size: 11px;
             width: 100%;
@@ -420,9 +411,6 @@
             width: 100%;
             height: 100%;
             object-fit: cover;
-        }
-        .file-area.view-details .file-thumb .emoji-icon {
-            font-size: 14px;
         }
         .file-area.view-details .file-name {
             overflow: hidden;
@@ -712,7 +700,7 @@
         }
         .chat-msg {
             display: flex;
-            align-items: flex-end;
+            align-items: flex-start;
             gap: 4px;
         }
         .chat-msg.out { justify-content: flex-end; }
@@ -727,7 +715,7 @@
             flex: none;
             width: 36px;
             height: 36px;
-            border-radius: 50%;
+            border-radius: 6px;
             display: flex;
             align-items: center;
             justify-content: center;
@@ -854,8 +842,29 @@
             height: 100%;
             object-fit: cover;
         }
-        .chat-file-thumb .emoji-icon {
-            font-size: 16px;
+        .file-thumb { color: var(--text-secondary); }
+        .chat-file-thumb { color: var(--text-secondary); }
+        .file-ico {
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            width: 100%;
+            height: 100%;
+            background: var(--bgl, #7F8C8D);
+            color: #fff;
+            font-family: 'Segoe UI', sans-serif;
+            font-weight: 600;
+            line-height: 1;
+            white-space: nowrap;
+            overflow: hidden;
+        }
+        .file-area.view-large .file-ico { font-size: 13px; }
+        .file-area.view-medium .file-ico { font-size: 11px; }
+        .file-area.view-small .file-ico { font-size: 9px; }
+        .file-area.view-details .file-ico { font-size: 8px; }
+        .chat-file-thumb .file-ico { font-size: 10px; }
+        @media (prefers-color-scheme: dark) {
+            .file-ico { background: var(--bgd, #95A5A6); }
         }
         .chat-file-row .chat-file-dl {
             padding: 2px 8px;
@@ -1293,7 +1302,6 @@
             row.className = 'chat-file-row';
             const thumb = document.createElement('div');
             thumb.className = 'chat-file-thumb';
-            const icon = getFileIcon(name);
             const ext = name.split('.').pop().toLowerCase();
             if (!deleted && _CHAT_THUMB_EXTS.includes(ext)) {
                 const img = document.createElement('img');
@@ -1301,11 +1309,11 @@
                 img.loading = 'lazy';
                 img.alt = name;
                 img.onerror = function () {
-                    thumb.innerHTML = '<span class="emoji-icon">' + icon + '</span>';
+                    thumb.innerHTML = fileIconHtml(name, 4);
                 };
                 thumb.appendChild(img);
             } else {
-                thumb.innerHTML = '<span class="emoji-icon">' + icon + '</span>';
+                thumb.innerHTML = fileIconHtml(name, 4);
             }
             const info = document.createElement('div');
             info.className = 'chat-file-info';
@@ -1769,24 +1777,41 @@
             exe: ['exe', 'msi', 'dmg', 'pkg', 'deb', 'rpm', 'appimage', 'apk', 'ipa', 'bin', 'dll', 'so', 'dylib']
         };
 
-        function getFileIcon(name) {
-            const ext = name.split('.').pop().toLowerCase();
-
-            if (EXT.imageWide.includes(ext)) return '🖼️';
-            if (EXT.pdf.includes(ext)) return '📕';
-            if (EXT.ebook.includes(ext)) return '📖';
-            if (EXT.doc.includes(ext)) return '📄';
-            if (EXT.design.includes(ext)) return '🎨';
-            if (EXT.html.includes(ext) || EXT.web.includes(ext)) return '🌐';
-            if (EXT.text.includes(ext)) return '💻';
-            if (EXT.data.includes(ext)) return '📊';
-            if (EXT.audioWide.includes(ext)) return '🎵';
-            if (EXT.videoWide.includes(ext)) return '🎬';
-            if (EXT.fontWide.includes(ext)) return '🔤';
-            if (EXT.archive.includes(ext)) return '🗜️';
-            if (EXT.exe.includes(ext)) return '⚙️';
-            return '📎';
+        function getFileIconColor(name) {
+            const dot = name.lastIndexOf('.');
+            const ext = dot > 0 ? name.slice(dot + 1).toLowerCase() : '';
+            if (!ext) return { light: '#7F8C8D', dark: '#95A5A6' };
+            if (['doc', 'docx', 'rtf', 'odt'].includes(ext)) return { light: '#2B579A', dark: '#3A6FB5' };
+            if (['xls', 'xlsx', 'ods', 'csv', 'tsv'].includes(ext)) return { light: '#217346', dark: '#2E8B5C' };
+            if (['ppt', 'pptx', 'odp', 'pps', 'ppsx'].includes(ext)) return { light: '#C43E1C', dark: '#D9533B' };
+            if (ext === 'pdf') return { light: '#D93025', dark: '#E5534B' };
+            if (['txt', 'md', 'markdown', 'log', 'rst'].includes(ext)) return { light: '#5D6D7E', dark: '#7F8C9B' };
+            if (EXT.html.includes(ext) || EXT.web.includes(ext) || EXT.text.includes(ext)) return { light: '#2C3E50', dark: '#41556A' };
+            if (EXT.data.includes(ext)) return { light: '#16A085', dark: '#1ABC9C' };
+            if (EXT.audioWide.includes(ext)) return { light: '#E67E22', dark: '#EB984E' };
+            if (EXT.videoWide.includes(ext)) return { light: '#2980B9', dark: '#3E95CE' };
+            if (EXT.imageWide.includes(ext) || EXT.design.includes(ext) || ['vsd', 'vsdx', 'odg'].includes(ext)) return { light: '#8E44AD', dark: '#A569BD' };
+            if (EXT.fontWide.includes(ext)) return { light: '#6C3483', dark: '#8E44AD' };
+            if (EXT.archive.includes(ext)) return { light: '#B9770E', dark: '#CA8F1E' };
+            if (EXT.ebook.includes(ext)) return { light: '#117A65', dark: '#148F77' };
+            if (EXT.exe.includes(ext)) return { light: '#1F4E79', dark: '#2E6499' };
+            return { light: '#7F8C8D', dark: '#95A5A6' };
         }
+        function fileIconHtml(name, maxLen) {
+            const c = getFileIconColor(name);
+            const dot = name.lastIndexOf('.');
+            let label = dot > 0 ? name.slice(dot + 1).toUpperCase() : 'FILE';
+            if (maxLen) label = label.slice(0, maxLen);
+            return '<span class="file-ico" style="--bgl:' + c.light + ';--bgd:' + c.dark + '">' + escapeHtml(label) + '</span>';
+        }
+        window.__fileIconFallback = function (img) {
+            const name = img.getAttribute('data-ficon');
+            if (!name) return;
+            const maxLen = (typeof currentView !== 'undefined' && currentView === 'details') ? 2 : 4;
+            const tmp = document.createElement('div');
+            tmp.innerHTML = fileIconHtml(name, maxLen);
+            img.replaceWith(tmp.firstChild);
+        };
 
         function isImageFile(name) {
             const ext = name.split('.').pop().toLowerCase();
@@ -1912,17 +1937,18 @@
             const attrUrl = escapeHtml(thumbUrl);
             const attrPreview = escapeHtml(previewUrl);
             const altText = escapeHtml(file.name);
-            const icon = getFileIcon(file.name);
+            const attrName = escapeHtml(file.name);
+            const maxLen = currentView === 'details' ? 2 : 4;
             if (file.is_image) {
-                return `<img src="${attrUrl}" alt="${altText}" loading="lazy" onerror="this.parentNode.innerHTML='<span class=\\'emoji-icon\\'>${icon}</span>'">`;
+                return `<img src="${attrUrl}" alt="${altText}" loading="lazy" data-ficon="${attrName}" onerror="__fileIconFallback(this)">`;
             }
             if (isPdfFile(file.name)) {
-                return `<img data-thumb-type="pdf" data-thumb-url="${attrPreview}" alt="${altText}" loading="lazy" onerror="this.style.display='none';this.parentNode.insertAdjacentHTML('beforeend','<span class=\\'emoji-icon\\'>${icon}</span>')">`;
+                return `<img data-thumb-type="pdf" data-thumb-url="${attrPreview}" alt="${altText}" loading="lazy" data-ficon="${attrName}" onerror="__fileIconFallback(this)">`;
             }
             if (isVideoFile(file.name)) {
-                return `<img data-thumb-type="video" data-thumb-url="${attrPreview}" alt="${altText}" loading="lazy" onerror="this.style.display='none';this.parentNode.insertAdjacentHTML('beforeend','<span class=\\'emoji-icon\\'>${icon}</span>')">`;
+                return `<img data-thumb-type="video" data-thumb-url="${attrPreview}" alt="${altText}" loading="lazy" data-ficon="${attrName}" onerror="__fileIconFallback(this)">`;
             }
-            return `<span class="emoji-icon">${icon}</span>`;
+            return fileIconHtml(file.name, maxLen);
         }
 
         function newBatchId() {

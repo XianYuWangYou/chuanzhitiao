@@ -2825,6 +2825,53 @@ _CHAT_THUMB_SIZE = 40
 _CHAT_THUMB_CACHE_LIMIT = 80
 _CHAT_GROUP_AUTO_EXPAND = 3
 _CHAT_THUMB_EXTS = {".jpg", ".jpeg", ".png", ".gif", ".bmp", ".webp", ".ico"}
+_CHAT_ICON_WORD_EXTS = {"doc", "docx", "rtf", "odt"}
+_CHAT_ICON_EXCEL_EXTS = {"xls", "xlsx", "ods", "csv", "tsv"}
+_CHAT_ICON_PPT_EXTS = {"ppt", "pptx", "odp", "pps", "ppsx"}
+_CHAT_ICON_TXT_EXTS = {"txt", "md", "markdown", "log", "rst"}
+_CHAT_ICON_CODE_EXTS = {"html", "htm", "css", "scss", "sass", "less", "js", "jsx", "ts", "tsx", "vue", "svelte", "mjs", "cjs", "py", "pyi", "java", "kt", "go", "rs", "rb", "php", "swift", "c", "cpp", "h", "cs", "sh", "bat", "cmd", "ps1", "yml", "yaml", "toml", "ini", "sql", "json", "xml"}
+_CHAT_ICON_DATA_EXTS = {"db", "sqlite", "sqlite3", "parquet", "avro"}
+_CHAT_ICON_AUDIO_EXTS = {"mp3", "wav", "ogg", "m4a", "aac", "flac", "opus", "weba", "aiff", "alac", "wma"}
+_CHAT_ICON_VIDEO_EXTS = {"mp4", "webm", "mov", "m4v", "ogv", "avi", "mkv", "flv", "wmv", "3gp"}
+_CHAT_ICON_IMAGE_EXTS = {"jpg", "jpeg", "png", "gif", "bmp", "webp", "svg", "ico", "avif", "heic", "heif", "psd", "ai", "eps", "sketch", "fig", "xd", "cdr", "vsd", "vsdx", "odg"}
+_CHAT_ICON_FONT_EXTS = {"woff", "woff2", "ttf", "otf", "eot"}
+_CHAT_ICON_ARCHIVE_EXTS = {"zip", "rar", "7z", "tar", "gz", "bz2", "xz", "tgz", "tbz2", "lz", "lzma", "zst", "iso"}
+_CHAT_ICON_EBOOK_EXTS = {"epub", "mobi", "azw3", "fb2"}
+_CHAT_ICON_EXE_EXTS = {"exe", "msi", "apk", "ipa", "bin", "dll"}
+
+
+def _file_icon_color(name: str) -> tuple[str, str]:
+    ext = Path(name).suffix.lower().lstrip(".")
+    if ext in _CHAT_ICON_WORD_EXTS:
+        return ("#2B579A", "#3A6FB5")
+    if ext in _CHAT_ICON_EXCEL_EXTS:
+        return ("#217346", "#2E8B5C")
+    if ext in _CHAT_ICON_PPT_EXTS:
+        return ("#C43E1C", "#D9533B")
+    if ext == "pdf":
+        return ("#D93025", "#E5534B")
+    if ext in _CHAT_ICON_TXT_EXTS:
+        return ("#5D6D7E", "#7F8C9B")
+    if ext in _CHAT_ICON_CODE_EXTS:
+        return ("#2C3E50", "#41556A")
+    if ext in _CHAT_ICON_DATA_EXTS:
+        return ("#16A085", "#1ABC9C")
+    if ext in _CHAT_ICON_AUDIO_EXTS:
+        return ("#E67E22", "#EB984E")
+    if ext in _CHAT_ICON_VIDEO_EXTS:
+        return ("#2980B9", "#3E95CE")
+    if ext in _CHAT_ICON_IMAGE_EXTS:
+        return ("#8E44AD", "#A569BD")
+    if ext in _CHAT_ICON_FONT_EXTS:
+        return ("#6C3483", "#8E44AD")
+    if ext in _CHAT_ICON_ARCHIVE_EXTS:
+        return ("#B9770E", "#CA8F1E")
+    if ext in _CHAT_ICON_EBOOK_EXTS:
+        return ("#117A65", "#148F77")
+    if ext in _CHAT_ICON_EXE_EXTS:
+        return ("#1F4E79", "#2E6499")
+    return ("#7F8C8D", "#95A5A6")
+
 
 _CHAT_INLINE_W = 240
 _CHAT_INLINE_H = 300
@@ -3949,7 +3996,7 @@ class ServerUI:
         ext = Path(name).suffix.lower().lstrip(".")
         thumb_box = ctk.CTkFrame(
             row, width=_CHAT_THUMB_SIZE, height=_CHAT_THUMB_SIZE, corner_radius=4,
-            fg_color=("#e8e8e8", "#3f3f3f"))
+            fg_color=_file_icon_color(name))
         thumb_box.pack(side=tk.LEFT, padx=(0, 8))
         thumb_box.pack_propagate(False)
         if not deleted and ("." + ext) in _CHAT_THUMB_EXTS:
@@ -3959,9 +4006,9 @@ class ServerUI:
             self._load_chat_thumb(name, holder)
         else:
             ctk.CTkLabel(
-                thumb_box, text=(ext[:4].upper() or "文件"),
-                text_color=("#444444", "#dddddd"),
-                font=ctk.CTkFont(family="Segoe UI", size=9)).pack(expand=True)
+                thumb_box, text=(ext[:4].upper() or "FILE"),
+                text_color=("#ffffff", "#ffffff"),
+                font=ctk.CTkFont(family="Segoe UI", size=9, weight="bold")).pack(expand=True)
 
         info = ctk.CTkFrame(row, fg_color="transparent")
         info.pack(side=tk.LEFT, fill=tk.X, expand=True)
