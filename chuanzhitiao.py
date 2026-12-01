@@ -4455,8 +4455,7 @@ class ServerUI:
                 self._load_chat_inline(name, holder)
                 self._bind_chat_menu(
                     [row, col, holder],
-                    [("打开预览", lambda n=name: self._open_chat_preview(n)),
-                     ("打开所在文件夹", lambda n=name: self._open_chat_file_folder(n)),
+                    [("打开所在文件夹", lambda n=name: self._open_chat_file_folder(n)),
                      ("另存为", lambda n=name: self._save_chat_file_as(n)),
                      ("复制文件", lambda n=name: self._copy_chat_file(n)),
                      ("删除", lambda n=name: self._delete_chat_file(n))])

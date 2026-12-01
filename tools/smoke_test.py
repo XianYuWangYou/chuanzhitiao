@@ -219,7 +219,8 @@ class SmokeTest:
         _, _, body = self.req("GET", "/")
         text = body.decode("utf-8", "ignore")
         for marker in ("chat-time-sep", "chat-text-toggle", "chat-inline-img",
-                       "chatRenderEntries", "_chatExpandedTexts", "toggleChatBatch"):
+                       "chatRenderEntries", "_chatExpandedTexts", "toggleChatBatch",
+                       "chatSendBtn", "autoGrowChatInput"):
             assert marker in text, f"首页缺少聊天交互实现: {marker}"
 
     def t_static_pdfjs(self):

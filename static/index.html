@@ -2,7 +2,7 @@
 <html lang="zh-CN">
 <head>
     <meta charset="UTF-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, interactive-widget=resizes-content">
     <title>传纸条 · 局域网快传</title>
     <style>
         :root {
@@ -50,14 +50,14 @@
         .container {
             max-width: 900px;
             margin: 0 auto;
-            padding: 24px 20px;
+            padding: 10px 12px;
         }
         .header {
             background: var(--bg-card);
             border: 1px solid var(--border);
             border-radius: var(--radius);
-            padding: 20px 24px;
-            margin-bottom: 16px;
+            padding: 10px 12px;
+            margin-bottom: 8px;
             display: flex;
             align-items: center;
             gap: 16px;
@@ -87,14 +87,14 @@
             background: var(--bg-card);
             border: 1px solid var(--border);
             border-radius: var(--radius);
-            padding: 20px 24px;
-            margin-bottom: 16px;
+            padding: 12px;
+            margin-bottom: 8px;
         }
         .tabs {
             display: flex;
             gap: 4px;
             border-bottom: 1px solid var(--border);
-            margin-bottom: 20px;
+            margin-bottom: 8px;
         }
         .tab {
             padding: 10px 16px;
@@ -948,7 +948,7 @@
         .chat-input-bar {
             display: flex;
             gap: 8px;
-            margin-top: 12px;
+            margin-top: 8px;
             align-items: flex-end;
         }
         .chat-input-bar textarea {
@@ -962,8 +962,48 @@
             background: var(--bg-content);
             color: var(--text-primary);
             font-size: 14px;
-            resize: vertical;
+            line-height: 22px;
+            resize: none;
+            overflow-y: hidden;
             font-family: inherit;
+        }
+        .chat-input-bar .btn {
+            flex: none;
+            width: 64px;
+            height: 44px;
+            padding: 0;
+            justify-content: center;
+        }
+        @media (max-width: 768px) {
+            body {
+                height: 100vh;
+                height: 100dvh;
+                overflow: hidden;
+                display: flex;
+                flex-direction: column;
+            }
+            .container {
+                width: 100%;
+                max-width: none;
+                flex: 1;
+                min-height: 0;
+                display: flex;
+                flex-direction: column;
+                padding: 8px 10px;
+            }
+            .header { flex: none; }
+            .card {
+                flex: 1;
+                min-height: 0;
+                margin-bottom: 0;
+                display: flex;
+                flex-direction: column;
+                overflow: hidden;
+            }
+            .tabs { flex: none; }
+            .tab-content.active { flex: 1; min-height: 0; }
+            #chat.tab-content.active { height: auto; }
+            #download { overflow-y: auto; }
         }
     </style>
     <script src="/static/pdf/pdf.min.js"></script>
@@ -992,10 +1032,10 @@
 
                 <div class="chat-input-bar">
                     <input type="file" id="fileInput" multiple onchange="handleFiles(this.files); this.value='';" style="display:none;">
-                    <button class="btn btn-secondary" onclick="document.getElementById('fileInput').click()"
-                            style="height:44px;flex-shrink:0;padding:0 14px;" title="发送文件到主机">📎</button>
-                    <textarea id="chatInput" placeholder="输入文字 / 网址 / 代码，回车发送，Shift+回车换行，也可拖入文件" onkeydown="onChatInputKey(event)"></textarea>
-                    <button class="btn" onclick="sendChatMessage()" style="height:44px;">发送</button>
+                    <textarea id="chatInput" rows="1" placeholder="输入文字 / 网址 / 代码，回车发送，Shift+回车换行，也可拖入文件"
+                              onkeydown="onChatInputKey(event)" oninput="onChatInputChanged()"></textarea>
+                    <button class="btn" id="chatSendBtn" data-mode="file" onclick="onSendBtnClick()"
+                            title="发送文件到主机">＋</button>
                 </div>
                 <span id="chatSendStatus" style="color:var(--text-secondary);font-size:12px;margin-top:4px;"></span>
             </div>
@@ -1060,6 +1100,7 @@
                 loadFileList();
             } else if (tabName === 'chat') {
                 loadChat();
+                onChatInputChanged();
             }
         }
 
@@ -1571,6 +1612,45 @@
             }
         }
 
+        const CHAT_INPUT_MAX_H = 140;
+
+        function chatInputEmpty() {
+            const el = document.getElementById('chatInput');
+            return !(el && el.value.trim());
+        }
+
+        function syncChatSendBtn() {
+            const btn = document.getElementById('chatSendBtn');
+            if (!btn) return;
+            const mode = chatInputEmpty() ? 'file' : 'text';
+            if (btn.dataset.mode === mode) return;
+            btn.dataset.mode = mode;
+            btn.textContent = mode === 'file' ? '＋' : '发送';
+            btn.title = mode === 'file' ? '发送文件到主机' : '发送消息（回车）';
+        }
+
+        function autoGrowChatInput() {
+            const el = document.getElementById('chatInput');
+            if (!el) return;
+            el.style.height = 'auto';
+            const full = el.scrollHeight + 2;
+            el.style.height = Math.min(full, CHAT_INPUT_MAX_H) + 'px';
+            el.style.overflowY = full > CHAT_INPUT_MAX_H ? 'auto' : 'hidden';
+        }
+
+        function onChatInputChanged() {
+            syncChatSendBtn();
+            autoGrowChatInput();
+        }
+
+        function onSendBtnClick() {
+            if (chatInputEmpty()) {
+                document.getElementById('fileInput').click();
+            } else {
+                sendChatMessage();
+            }
+        }
+
         async function sendChatMessage() {
             const input = document.getElementById('chatInput');
             const status = document.getElementById('chatSendStatus');
@@ -1587,6 +1667,7 @@
                 const data = await resp.json();
                 if (resp.ok) {
                     input.value = '';
+                    onChatInputChanged();
                     status.textContent = '已发送';
                     status.style.color = '#27ae60';
                     await loadChat();
@@ -2302,6 +2383,7 @@
                 currentView = localStorage.getItem('fileView') || 'large';
             }
             switchView(currentView);
+            onChatInputChanged();
             if (location.hash === "#files") {
                 switchTab("download");
             } else {
