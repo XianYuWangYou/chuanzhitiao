@@ -1,12 +1,12 @@
 {
-  "version": "1.6.0",
-  "tag": "v1.6.0",
-  "title": "v1.6.0",
-  "file": "chuanzhitiao-v1.6.0.exe",
-  "url": "https://gitee.com/xianyuwangyou/chuanzhitiao/releases/download/v1.6.0/chuanzhitiao-v1.6.0.exe",
-  "size": 27245105,
-  "sha256": "3a02ee8ac64ca6060ba6e1329a0c689c736f3f32ab14b75a8ccf5f25460f6b46",
-  "notes": "- chore: 打包截图新增网页端聊天页与文件列表页预览图\n- style: 网页端同步微信风格配色，支持 #files 直达文件列表页\n- feat: 聊天文件支持右键删除与复制文件本体，发送记住上次目录，文件卡片改微信白卡样式",
+  "version": "1.6.1",
+  "tag": "v1.6.1",
+  "title": "v1.6.1",
+  "file": "chuanzhitiao-v1.6.1.exe",
+  "url": "https://gitee.com/xianyuwangyou/chuanzhitiao/releases/download/v1.6.1/chuanzhitiao-v1.6.1.exe",
+  "size": 27248353,
+  "sha256": "e74c1e7227f94b95f90ec3dfa0cd881531470d6a595002848ea06a8795de01f1",
+  "notes": "- style: 双端文件图标改为微信风格彩色色块+白色扩展名",
   "published_at": "2026-12-01",
-  "release_url": "https://gitee.com/xianyuwangyou/chuanzhitiao/releases/tag/v1.6.0"
+  "release_url": "https://gitee.com/xianyuwangyou/chuanzhitiao/releases/tag/v1.6.1"
 }
