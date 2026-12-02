@@ -961,12 +961,14 @@ class AppState:
             logger.append(f"保存聊天记录失败: {e}", "ERROR")
 
     def _append_chat(self, direction: str, text: str, file: dict | None = None,
-                     sender: str = "") -> dict:
+                     sender: str = "", time: str = "") -> dict:
         entry = {
             "id": self._next_chat_id,
             "direction": direction,
             "text": text,
-            "time": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+            # time 由调用方传入时沿用：发送中的占位卡片和落库后的消息必须同属一个
+            # 时间点，否则首批落库会多插一条时间分隔条，触发整片聊天区重排。
+            "time": time or datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
             "sender": sender,
         }
         if file:
@@ -1002,10 +1004,11 @@ class AppState:
                     return True
         return False
 
-    def send_outgoing_chat(self, text: str, file: dict | None = None) -> dict:
+    def send_outgoing_chat(self, text: str, file: dict | None = None,
+                           time: str = "") -> dict:
         """主机 → 设备：主机发出的消息，供网页端拉取显示。"""
         with self._chat_lock:
-            return self._append_chat("out", text, file)
+            return self._append_chat("out", text, file, time=time)
 
     def file_batches(self) -> dict:
         """文件名 → 批次号，供 /api/files 与打包下载按批筛选。
@@ -3361,6 +3364,21 @@ def _chat_sender_key(m: dict) -> str:
     return (m.get("sender") or "").strip() or "unknown"
 
 
+def _chat_file_row_sig(m: dict) -> tuple:
+    """一行文件的状态指纹：只有它变化时才重建那一行，其余行原样保留。"""
+    f = m.get("file") if isinstance(m.get("file"), dict) else {}
+    return (int(m.get("id") or 0), str(m.get("pid") or ""),
+            str(f.get("name") or ""), int(f.get("size") or 0),
+            int(bool(f.get("pending"))), int(bool(f.get("deleted"))),
+            str(f.get("error") or ""))
+
+
+def _chat_batch_sig(msgs: list) -> tuple:
+    """批次卡片的整体指纹：卡片 key 只绑批次号，内容变化靠它触发原地更新。"""
+    return (str(msgs[0].get("time") or ""), str(msgs[0].get("direction") or ""),
+            tuple(_chat_file_row_sig(m) for m in msgs))
+
+
 def _avatar_color(key: str) -> str:
     h = int(hashlib.md5((key or "?").encode("utf-8")).hexdigest(), 16)
     return _CHAT_AVATAR_COLORS[h % len(_CHAT_AVATAR_COLORS)]
@@ -3659,6 +3677,7 @@ class ServerUI:
         self._expanded_batches: set[str] = set()
         self._chat_thumb_cache: dict[tuple, ctk.CTkImage] = {}
         self._chat_thumb_loading: set[tuple] = set()
+        self._chat_thumb_waiters: dict[tuple, list] = {}
         self._chat_inline_cache: dict[tuple, ctk.CTkImage] = {}
         self._chat_inline_loading: set[tuple] = set()
         self._chat_inline_waiters: dict[str, list] = {}
@@ -3666,6 +3685,7 @@ class ServerUI:
         self._chat_widgets = {}
         self._chat_pack = {}
         self._chat_order = []
+        self._chat_sig = {}
         self._chat_expanded_texts: set[int] = set()
         self._chat_batch_widget: dict = {}
         self._chat_text_widget: dict = {}
@@ -3740,7 +3760,23 @@ class ServerUI:
         if app_state.config.hide_main_window_on_start:
             self.root.after(150, self._start_hidden_to_tray)
         else:
-            self.root.attributes('-alpha', 1.0)
+            self._reveal_main_window()
+
+    def _reveal_main_window(self):
+        """居中与首屏布局都在 alpha=0 期间做完，聊天滚到底后再一次性显示窗口。
+        否则用户会先看到窗口出现、再看到会话列表跳到最底部。"""
+        try:
+            canvas = self._chat_scroll._parent_canvas
+            for _ in range(12):
+                self.root.update_idletasks()
+                if canvas.winfo_height() > 1:
+                    canvas.yview_moveto(1.0)
+                    self._chat_initial_scrolled = True
+                    break
+                self.root.update()
+        except Exception:
+            pass
+        self.root.attributes('-alpha', 1.0)
 
     def _build_layout(self):
         self.root.configure(fg_color=self.BG_CONTENT)
@@ -4041,6 +4077,7 @@ class ServerUI:
 
     def _chat_tick(self):
         try:
+            self._retry_chat_thumb()
             self._retry_chat_inline()
             self._chat_heal_tick += 1
             if self._chat_heal_tick % 3 == 0:
@@ -4074,6 +4111,7 @@ class ServerUI:
                 continue
             w = widgets.pop(key)
             pack_opts.pop(key, None)
+            self._chat_sig.pop(key, None)
             self._unregister_toggle_widget(w)
             try:
                 w.destroy()
@@ -4083,8 +4121,27 @@ class ServerUI:
         created = False
         for it in items:
             key = it["key"]
-            if key in widgets:
-                continue
+            sig = it.get("sig")
+            w = widgets.get(key)
+            if w is not None:
+                if sig is None or self._chat_sig.get(key) == sig:
+                    continue
+                updater = getattr(w, "_update_sig", None)
+                if updater is not None:
+                    self._chat_sig[key] = sig
+                    try:
+                        updater(it["group"])
+                        continue
+                    except Exception as e:
+                        logger.append(f"更新纸条失败: {e}", "ERROR")
+                widgets.pop(key, None)
+                pack_opts.pop(key, None)
+                self._chat_sig.pop(key, None)
+                self._unregister_toggle_widget(w)
+                try:
+                    w.destroy()
+                except Exception:
+                    pass
             try:
                 widget, opts = self._create_chat_item(it)
             except Exception as e:
@@ -4092,6 +4149,8 @@ class ServerUI:
                 continue
             widgets[key] = widget
             pack_opts[key] = opts
+            if sig is not None:
+                self._chat_sig[key] = sig
             created = True
 
         new_order = [it["key"] for it in items]
@@ -4201,9 +4260,12 @@ class ServerUI:
 
     def _chat_render_items(self, msgs):
         """把消息列表翻译成渲染项：时间分隔条 + 文件卡片 + 文本气泡。
-        key 只带「已删除/出错」等持久状态；展开/折叠是运行时态，由卡片自身
-        原地切换显隐，不销毁重建，避免抖动与缩略图重载。"""
+        批次卡片 key 只绑批次号，行数/状态变化走卡片自身的原地更新；展开/折叠是
+        运行时态，由卡片自身切换显隐。两者都不销毁重建，避免整片聊天区重排。"""
         items = []
+        batch_items = {}
+        pending_groups = self._pending_chat_groups()
+        pending_batches = {g["batch"] for g in pending_groups}
         prev_ts = None
         for group in self._group_chat(msgs):
             first = group["msgs"][0]
@@ -4215,15 +4277,15 @@ class ServerUI:
             last_ts = _chat_ts(group["msgs"][-1])
             if last_ts is not None:
                 prev_ts = last_ts
-            if group["kind"] == "files" and len(group["msgs"]) > 1:
-                batch = group["batch"]
-                files = [m["file"] for m in group["msgs"]]
-                deleted = sum(1 for f in files if f.get("deleted"))
-                errored = sum(1 for f in files if f.get("error"))
-                items.append({
-                    "kind": "files",
-                    "key": (f"f:{batch}:{len(files)}:{deleted}:{errored}"),
-                    "group": group})
+            # 多文件批次在发送途中会先落库 1 条，此时也必须继续用批次卡片渲染，
+            # 否则它会先退化成单文件气泡、等第 2 条落库再变回卡片，来回重建。
+            if group["kind"] == "files" and (len(group["msgs"]) > 1
+                                             or group["batch"] in pending_batches):
+                batch = group["batch"] or f"@{group['msgs'][0].get('id')}"
+                item = {"kind": "files", "key": f"f:{batch}", "group": group,
+                        "sig": _chat_batch_sig(group["msgs"])}
+                items.append(item)
+                batch_items[batch] = item
                 continue
             for idx, m in enumerate(group["msgs"]):
                 f = m.get("file") if isinstance(m.get("file"), dict) else None
@@ -4233,20 +4295,34 @@ class ServerUI:
                     "key": (f"m:{m['id']}:{int(bool(f and f.get('deleted')))}"
                             f":{int(bool(f and f.get('error')))}"),
                     "msg": m, "head": idx == 0, "expanded": expanded})
-        for group in self._pending_chat_groups():
+        for group in pending_groups:
             first_pid = group["msgs"][0]["pid"]
+            batch = group["batch"]
+            target = batch_items.get(batch)
+            if target is not None:
+                target["group"]["msgs"].extend(group["msgs"])
+                target["sig"] = _chat_batch_sig(target["group"]["msgs"])
+                continue
+            # 发送中的卡片也要按同一规则出时间分隔条，否则首批落库时会凭空多出
+            # 一条分隔条插在卡片上方，把整片聊天区挤成重排。
+            ts = _chat_ts(group["msgs"][0])
+            if ts is not None and (prev_ts is None or ts - prev_ts >= _CHAT_TIME_SEP_GAP):
+                items.append({
+                    "kind": "sep", "key": f"sep:{ts}",
+                    "label": _chat_time_label(group["msgs"][0].get("time") or "")})
+            last_ts = _chat_ts(group["msgs"][-1])
+            if last_ts is not None:
+                prev_ts = last_ts
             if len(group["msgs"]) == 1:
                 items.append({
                     "kind": "text",
                     "key": f"p:{first_pid}",
                     "msg": group["msgs"][0], "head": True, "expanded": False})
-            else:
-                expanded = (group["batch"] in self._expanded_batches
-                            or len(group["msgs"]) <= _CHAT_GROUP_AUTO_EXPAND)
-                items.append({
-                    "kind": "files",
-                    "key": f"p:{first_pid}:{len(group['msgs'])}:{int(expanded)}",
-                    "group": group})
+                continue
+            item = {"kind": "files", "key": f"f:{batch}", "group": group,
+                    "sig": _chat_batch_sig(group["msgs"])}
+            items.append(item)
+            batch_items[batch] = item
         return items
 
     def _pending_chat_groups(self):
@@ -4376,6 +4452,7 @@ class ServerUI:
         self._chat_widgets.clear()
         self._chat_pack.clear()
         self._chat_order.clear()
+        self._chat_sig.clear()
         self._chat_batch_widget.clear()
         self._chat_text_widget.clear()
         self._chat_last_key = None
@@ -4402,6 +4479,12 @@ class ServerUI:
         try:
             self._host_avatar_preview.configure(image=img, text="")
             self._host_avatar_preview.image = img
+        except Exception:
+            pass
+        # 没有自定义头像时「恢复默认」点了也没意义，置灰比点了没反应更好懂
+        try:
+            self.host_avatar_reset_btn.configure(
+                state="normal" if path is not None else "disabled")
         except Exception:
             pass
 
@@ -4451,15 +4534,16 @@ class ServerUI:
                      fg_color=self.BG_CARD).pack(anchor="w")
         return bubble
 
+    def _chat_meta_text(self, m):
+        time_str = m.get("time") or ""
+        short_time = (" · " + time_str[11:16]) if len(time_str) >= 16 else ""
+        return self._chat_sender_name(m) + short_time
+
     def _render_chat_files_card(self, group):
         msgs = group["msgs"]
-        files = [m["file"] for m in msgs]
         out = msgs[0].get("direction") == "out"
         batch = group["batch"]
-        total = sum(int(f.get("size") or 0) for f in files)
-        expanded = batch in self._expanded_batches or len(files) <= _CHAT_GROUP_AUTO_EXPAND
-        time_str = msgs[0].get("time") or ""
-        short_time = (" · " + time_str[11:16]) if len(time_str) >= 16 else ""
+        holder = list(msgs)
 
         row = ctk.CTkFrame(self._chat_scroll, fg_color="transparent")
         self._pack_chat_avatar(row, msgs[0], out, True)
@@ -4468,7 +4552,7 @@ class ServerUI:
         col.pack(side=tk.RIGHT if out else tk.LEFT, padx=6)
 
         meta = ctk.CTkLabel(
-            col, text=self._chat_sender_name(msgs[0]) + short_time, anchor=meta_anchor,
+            col, text=self._chat_meta_text(msgs[0]), anchor=meta_anchor,
             height=13, text_color=self.TEXT_SECONDARY,
             font=ctk.CTkFont(family="Segoe UI", size=10))
         meta.pack(anchor=meta_anchor, pady=(0, 2))
@@ -4477,68 +4561,95 @@ class ServerUI:
 
         body = ctk.CTkFrame(bubble, fg_color="transparent")
         body.pack(fill=tk.X)
-        batch_msgs = msgs if len(msgs) > 1 else None
-        collapsible = len(files) > _CHAT_GROUP_AUTO_EXPAND
-        extra_rows = []
-        for idx, m in enumerate(msgs):
-            file_row = self._render_chat_file_row(
-                body, m["file"], pady=(0, 4),
-                batch_msgs=batch_msgs, msg_id=m.get("id") or 0, retryable=out)
-            if idx >= _CHAT_GROUP_AUTO_EXPAND:
-                extra_rows.append(file_row)
 
         footer = ctk.CTkFrame(bubble, fg_color="transparent")
         footer.pack(fill=tk.X, padx=10, pady=(2, 8))
-        ctk.CTkLabel(
-            footer, text=f"{len(files)} 个文件 · {_human_size(total)}", anchor="e",
-            text_color=self.TEXT_SECONDARY,
-            font=ctk.CTkFont(family="Segoe UI", size=10)).pack(side=tk.RIGHT)
+        summary = ctk.CTkLabel(
+            footer, text="", anchor="e", text_color=self.TEXT_SECONDARY,
+            font=ctk.CTkFont(family="Segoe UI", size=10))
+        summary.pack(side=tk.RIGHT)
 
-        expand_btn = collapse_btn = None
-        if collapsible:
-            expand_btn = ctk.CTkLabel(
-                footer, text="展开…", anchor="w", cursor="hand2",
-                text_color=self.ACCENT_COLOR,
-                font=ctk.CTkFont(family="Segoe UI", size=11))
-            expand_btn.pack(side=tk.LEFT)
-            expand_btn.bind("<Button-1>", lambda e, b=batch: self._toggle_chat_batch(b))
-            collapse_btn = ctk.CTkLabel(
-                footer, text="收起", anchor="w", cursor="hand2",
-                text_color=self.ACCENT_COLOR,
-                font=ctk.CTkFont(family="Segoe UI", size=11))
-            collapse_btn.bind("<Button-1>", lambda e, b=batch: self._toggle_chat_batch(b))
+        expand_btn = ctk.CTkLabel(
+            footer, text="展开…", anchor="w", cursor="hand2",
+            text_color=self.ACCENT_COLOR,
+            font=ctk.CTkFont(family="Segoe UI", size=11))
+        expand_btn.bind("<Button-1>", lambda e, b=batch: self._toggle_chat_batch(b))
+        collapse_btn = ctk.CTkLabel(
+            footer, text="收起", anchor="w", cursor="hand2",
+            text_color=self.ACCENT_COLOR,
+            font=ctk.CTkFont(family="Segoe UI", size=11))
+        collapse_btn.bind("<Button-1>", lambda e, b=batch: self._toggle_chat_batch(b))
 
-        def _apply_visibility(exp):
-            if not collapsible:
+        state = {"rows": [], "sigs": []}
+
+        def _layout():
+            expanded = (batch in self._expanded_batches
+                        or len(holder) <= _CHAT_GROUP_AUTO_EXPAND)
+            for idx, w in enumerate(state["rows"]):
+                try:
+                    w.pack_forget()
+                except Exception:
+                    pass
+                if idx >= _CHAT_GROUP_AUTO_EXPAND and not expanded:
+                    continue
+                try:
+                    w.pack(fill=tk.X, padx=10, pady=(6, 4) if idx == 0 else (0, 4))
+                except Exception:
+                    pass
+            total = sum(int((m.get("file") or {}).get("size") or 0) for m in holder)
+            summary.configure(text=f"{len(holder)} 个文件 · {_human_size(total)}")
+            if len(holder) <= _CHAT_GROUP_AUTO_EXPAND:
+                for btn in (expand_btn, collapse_btn):
+                    if btn.winfo_manager():
+                        btn.pack_forget()
                 return
-            if exp:
-                for file_row in extra_rows:
-                    if not file_row.winfo_manager():
-                        file_row.pack(fill=tk.X, padx=10, pady=(0, 4))
+            if expanded:
                 if expand_btn.winfo_manager():
                     expand_btn.pack_forget()
                 if not collapse_btn.winfo_manager():
                     collapse_btn.pack(side=tk.LEFT)
             else:
-                for file_row in extra_rows:
-                    if file_row.winfo_manager():
-                        file_row.pack_forget()
                 if collapse_btn.winfo_manager():
                     collapse_btn.pack_forget()
                 if not expand_btn.winfo_manager():
                     expand_btn.pack(side=tk.LEFT)
 
-        _apply_visibility(expanded)
+        def _refresh(new_msgs):
+            old_rows, old_sigs = state["rows"], state["sigs"]
+            holder[:] = list(new_msgs)
+            new_sigs = [_chat_file_row_sig(m) for m in holder]
+            rows = []
+            for idx, m in enumerate(holder):
+                if (idx < len(old_rows) and idx < len(old_sigs)
+                        and old_sigs[idx] == new_sigs[idx]):
+                    rows.append(old_rows[idx])
+                    continue
+                if idx < len(old_rows):
+                    try:
+                        old_rows[idx].destroy()
+                    except Exception:
+                        pass
+                rows.append(self._render_chat_file_row(
+                    body, m["file"], pady=(6, 4) if idx == 0 else (0, 4),
+                    batch_msgs=holder, msg_id=m.get("id") or 0,
+                    retryable=out, pack=False))
+            for w in old_rows[len(holder):]:
+                try:
+                    w.destroy()
+                except Exception:
+                    pass
+            state["rows"] = rows
+            state["sigs"] = new_sigs
+            meta.configure(text=self._chat_meta_text(holder[0]))
+            _layout()
 
-        def _set_expanded(exp):
-            if len(files) <= _CHAT_GROUP_AUTO_EXPAND:
-                exp = True
-            _apply_visibility(exp)
-        row._update_expanded = _set_expanded
+        row._update_expanded = lambda exp: _layout()
+        row._update_sig = lambda g: _refresh(g["msgs"])
         row._chat_toggle_kind = "batch"
         row._chat_toggle_id = batch
         self._chat_batch_widget[batch] = row
 
+        _refresh(msgs)
         opts = {"fill": tk.X, "pady": 3}
         row.pack(**opts)
         return row, opts
@@ -4558,13 +4669,14 @@ class ServerUI:
         self._chat_restore_scroll(stick, top_px)
 
     def _render_chat_file_row(self, parent, file_info, wraplength=_CHAT_FILE_NAME_W, pady=(0, 4),
-                              batch_msgs=None, msg_id=0, retryable=False):
+                              batch_msgs=None, msg_id=0, retryable=False, pack=True):
         name = file_info.get("name", "")
         deleted = bool(file_info.get("deleted"))
         error = str(file_info.get("error") or "")
         pending = bool(file_info.get("pending"))
         row = ctk.CTkFrame(parent, fg_color="transparent")
-        row.pack(fill=tk.X, padx=10, pady=pady)
+        if pack:
+            row.pack(fill=tk.X, padx=10, pady=pady)
 
         ext = Path(name).suffix.lower().lstrip(".")
         thumb_box = ctk.CTkFrame(
@@ -4634,6 +4746,9 @@ class ServerUI:
         return row
 
     def _load_chat_thumb(self, name, label):
+        # 同一张图可能在聊天里出现多次（发送时复用工作目录里的同名文件），卡片也可能
+        # 在加载途中被重建。等待中的 label 统一按缓存 key 登记、加载完成后一起回填，
+        # 否则后登记的那一行会永远停在图标底色上。
         path = self._chat_file_path(name)
         if not path:
             return
@@ -4644,17 +4759,17 @@ class ServerUI:
         key = (path, st.st_mtime, st.st_size)
         cached = self._chat_thumb_cache.get(key)
         if cached is not None:
-            try:
-                label.configure(image=cached, text="")
-            except Exception:
-                pass
+            self._apply_chat_thumb(cached, label)
             return
+        waiters = self._chat_thumb_waiters.setdefault(key, [])
+        if label not in waiters:
+            waiters.append(label)
         if key in self._chat_thumb_loading:
             return
         self._chat_thumb_loading.add(key)
-        threading.Thread(target=self._chat_thumb_worker, args=(key, label), daemon=True).start()
+        threading.Thread(target=self._chat_thumb_worker, args=(key,), daemon=True).start()
 
-    def _chat_thumb_worker(self, key, label):
+    def _chat_thumb_worker(self, key):
         try:
             with Image.open(key[0]) as img:
                 img = ImageOps.exif_transpose(img)
@@ -4662,27 +4777,55 @@ class ServerUI:
                 if img.mode not in ("RGB", "L"):
                     img = img.convert("RGB")
                 pil = img.copy()
-        except Exception:
+        except Exception as e:
+            logger.append(f"缩略图加载失败 {os.path.basename(key[0])}: {e}", "WARN")
             self._chat_thumb_loading.discard(key)
+            self._chat_thumb_waiters.pop(key, None)
             return
         try:
-            self.root.after(0, self._apply_chat_thumb, key, pil, label)
+            self.root.after(0, self._finish_chat_thumb, key, pil)
+        except Exception:
+            # 事件循环尚未就绪时 after 会抛错，丢掉标记让 _retry_chat_thumb 重新拉起
+            self._chat_thumb_loading.discard(key)
+
+    def _finish_chat_thumb(self, key, pil):
+        self._chat_thumb_loading.discard(key)
+        try:
+            img = ctk.CTkImage(light_image=pil, dark_image=pil,
+                               size=(_CHAT_THUMB_SIZE, _CHAT_THUMB_SIZE))
+        except Exception:
+            self._chat_thumb_waiters.pop(key, None)
+            return
+        if len(self._chat_thumb_cache) >= _CHAT_THUMB_CACHE_LIMIT:
+            self._chat_thumb_cache.pop(next(iter(self._chat_thumb_cache)))
+        self._chat_thumb_cache[key] = img
+        for label in self._chat_thumb_waiters.pop(key, []):
+            self._apply_chat_thumb(img, label)
+
+    def _apply_chat_thumb(self, img, label):
+        try:
+            if label.winfo_exists():
+                label.configure(image=img, text="")
         except Exception:
             pass
 
-    def _apply_chat_thumb(self, key, pil, label):
-        self._chat_thumb_loading.discard(key)
-        try:
-            if not label.winfo_exists():
-                return
-            img = ctk.CTkImage(light_image=pil, dark_image=pil,
-                               size=(_CHAT_THUMB_SIZE, _CHAT_THUMB_SIZE))
-            if len(self._chat_thumb_cache) >= _CHAT_THUMB_CACHE_LIMIT:
-                self._chat_thumb_cache.pop(next(iter(self._chat_thumb_cache)))
-            self._chat_thumb_cache[key] = img
-            label.configure(image=img, text="")
-        except Exception:
-            pass
+    def _retry_chat_thumb(self):
+        for key in list(self._chat_thumb_waiters):
+            alive = []
+            for label in self._chat_thumb_waiters.get(key, []):
+                try:
+                    if label.winfo_exists():
+                        alive.append(label)
+                except Exception:
+                    pass
+            if not alive:
+                self._chat_thumb_waiters.pop(key, None)
+                continue
+            self._chat_thumb_waiters[key] = alive
+            if key in self._chat_thumb_loading or not os.path.exists(key[0]):
+                continue
+            self._chat_thumb_loading.add(key)
+            threading.Thread(target=self._chat_thumb_worker, args=(key,), daemon=True).start()
 
     def _load_chat_inline(self, name, label):
         # 同一张图可能出现在多条消息里，也可能加载途中控件被重建：等待中的 label
@@ -5280,7 +5423,8 @@ class ServerUI:
             self._chat_pending_seq += 1
             self._refresh_chat_ui()
 
-    def _record_chat_file_failure(self, name, size, batch, error, replace_id=0, src=""):
+    def _record_chat_file_failure(self, name, size, batch, error, replace_id=0, src="",
+                                  time=""):
         """失败记录进聊天历史，卡片常驻；重试成功时用 replace_chat_file 原地改写。"""
         file_info = {"name": name, "size": int(size or 0), "error": error}
         if batch:
@@ -5289,7 +5433,7 @@ class ServerUI:
             file_info["src"] = src
         if replace_id and app_state.replace_chat_file(replace_id, file_info):
             return
-        app_state.send_outgoing_chat("", file_info)
+        app_state.send_outgoing_chat("", file_info, time=time)
 
     def _send_chat_files_thread(self, paths: list[str], cleanup: list[str] | None = None,
                                 batch: str = "", pids: list[str] | None = None):
@@ -5310,7 +5454,8 @@ class ServerUI:
                     if size > max_size:
                         logger.append(f"文件超过上限，已跳过: {base}", "WARN")
                         self._record_chat_file_failure(
-                            base, size, batch, "超过上限", replace_id, src)
+                            base, size, batch, "超过上限", replace_id, src,
+                            p.get("time") or "")
                         failed += 1
                         continue
                     # 源文件已在工作目录里就直接复用，不再复制副本：否则每发一次
@@ -5326,12 +5471,13 @@ class ServerUI:
                             raise
                     file_info = {"name": name, "size": size, "batch": batch}
                     if not (replace_id and app_state.replace_chat_file(replace_id, file_info)):
-                        app_state.send_outgoing_chat("", file_info)
+                        app_state.send_outgoing_chat("", file_info, time=p.get("time") or "")
                     sent += 1
                 except Exception as e:
                     logger.append(f"发送文件失败 ({base}): {e}", "ERROR")
                     self._record_chat_file_failure(
-                        base, 0, batch, _upload_error_text(e), replace_id, src)
+                        base, 0, batch, _upload_error_text(e), replace_id, src,
+                        p.get("time") or "")
                     failed += 1
                 finally:
                     if pid:
@@ -5542,6 +5688,8 @@ class ServerUI:
             _thumbnail_cache.pop(key, None)
         for key in [k for k in self._chat_thumb_cache if k[0] == path]:
             self._chat_thumb_cache.pop(key, None)
+        for key in [k for k in self._chat_thumb_waiters if k[0] == path]:
+            self._chat_thumb_waiters.pop(key, None)
         for key in [k for k in self._chat_inline_cache if k[0] == path]:
             self._chat_inline_cache.pop(key, None)
         self._chat_inline_waiters.pop(name, None)
@@ -5577,23 +5725,23 @@ class ServerUI:
         identity_card = self._make_card(page, "聊天身份")
         id_row = _row(identity_card, first=True)
         self._host_avatar_preview = ctk.CTkLabel(
-            id_row, text="", width=56, height=56, fg_color="transparent")
+            id_row, text="", width=56, height=56, fg_color="transparent", cursor="hand2")
         self._host_avatar_preview.pack(side=tk.LEFT, padx=(0, 12))
+        self._host_avatar_preview.bind("<Button-1>", lambda e: self._pick_host_avatar())
+        self._bind_tooltip(self._host_avatar_preview, "点击更换头像")
+        self.host_avatar_reset_btn = ctk.CTkButton(
+            id_row, text="恢复默认", width=76, height=26, corner_radius=4, font=_entry_font,
+            fg_color=("#f0f0f0", "#333333"), hover_color=("#e0e0e0", "#444444"),
+            text_color=self.TEXT_PRIMARY, command=self._clear_host_avatar)
+        self.host_avatar_reset_btn.pack(side=tk.RIGHT, padx=(8, 0))
         _label(id_row, "名字", width=44).pack(side=tk.LEFT)
         self.host_name_var = tk.StringVar(value=app_state.config.host_display_name)
         self.host_name_entry = ctk.CTkEntry(
-            id_row, width=150, height=28, corner_radius=4,
+            id_row, height=28, corner_radius=4,
             textvariable=self.host_name_var, font=_entry_font, placeholder_text="默认「我」")
-        self.host_name_entry.pack(side=tk.LEFT, padx=(0, 8))
+        self.host_name_entry.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 8))
         self.host_name_entry.bind("<KeyRelease>", lambda e: self._debounce("host_name", self._on_host_name_changed))
         self.host_name_entry.bind("<FocusOut>", lambda e: self._flush_debounce("host_name", self._on_host_name_changed))
-        ctk.CTkButton(
-            id_row, text="选择头像", width=80, height=28, corner_radius=4,
-            font=_entry_font, command=self._pick_host_avatar).pack(side=tk.LEFT, padx=(0, 6))
-        ctk.CTkButton(
-            id_row, text="清除", width=56, height=28, corner_radius=4, font=_entry_font,
-            fg_color=("#f0f0f0", "#333333"), hover_color=("#e0e0e0", "#444444"),
-            text_color=self.TEXT_PRIMARY, command=self._clear_host_avatar).pack(side=tk.LEFT)
         self._refresh_host_avatar_preview()
         self._bind_tooltip(identity_card,
                            "聊天里主机发出的消息显示这个头像和名字；\n设备端显示各自 IP 作为名字、IP 上色的默认头像")
@@ -5601,9 +5749,9 @@ class ServerUI:
         # ---------- 卡片2：传输与网络 ----------
         net_card = self._make_card(page, "传输与网络")
 
-        # 端口 + 上限同一行（两个数值项，合并省一行）
+        # 端口 + 网页刷新同一行（两个数值项，合并省一行）
         net_row = _row(net_card, first=True)
-        port_label = _label(net_row, "固定端口")
+        port_label = _label(net_row, "固定端口", width=64)
         port_label.pack(side=tk.LEFT)
         self._bind_tooltip(port_label, "启用后使用固定端口，否则自动分配空闲端口")
         self.port_enabled_var = tk.BooleanVar(value=app_state.config.fixed_port_enabled)
@@ -5611,15 +5759,29 @@ class ServerUI:
                         command=self._on_port_changed, width=24,
                         checkbox_width=18, checkbox_height=18).pack(side=tk.LEFT)
         self.port_entry = ctk.CTkEntry(net_row, width=76, height=28, corner_radius=4, font=_entry_font)
-        self.port_entry.pack(side=tk.LEFT, padx=(6, 16))
+        self.port_entry.pack(side=tk.LEFT, padx=(6, 24))
         self.port_entry.insert(0, str(app_state.config.fixed_port))
         self.port_entry.bind("<KeyRelease>", lambda e: self._debounce("port", self._on_port_changed))
         self.port_entry.bind("<FocusOut>", lambda e: self._flush_debounce("port", self._on_port_changed))
         self._toggle_port_input()
 
+        poll_label = ctk.CTkLabel(net_row, text="网页刷新", height=24, font=_label_font,
+                                  text_color=self.TEXT_PRIMARY)
+        poll_label.pack(side=tk.LEFT, padx=(0, 6))
+        self._poll_interval_var = tk.StringVar(value=str(app_state.config.chat_poll_interval_sec))
+        ctk.CTkOptionMenu(
+            net_row, variable=self._poll_interval_var,
+            values=[str(i) for i in (1, 2, 3, 5, 10, 30)],
+            height=26, width=64, corner_radius=4, font=_entry_font,
+            command=self._on_poll_interval_changed,
+        ).pack(side=tk.LEFT)
+        ctk.CTkLabel(net_row, text="秒", height=24, font=_label_font,
+                     text_color=self.TEXT_PRIMARY).pack(side=tk.LEFT, padx=(4, 0))
+        self._bind_tooltip(poll_label, "手机网页端拉取新纸条的间隔，调大更省电，仅在纸条页可见时生效")
+
         # 热点凭据
         hs_row = _row(net_card)
-        _label(hs_row, "热点名称").pack(side=tk.LEFT)
+        _label(hs_row, "热点名称", width=64).pack(side=tk.LEFT)
         self.hotspot_ssid_var = tk.StringVar(value=app_state.config.hotspot_ssid)
         self.hotspot_ssid_entry = ctk.CTkEntry(
             hs_row, width=130, height=28, corner_radius=4,
@@ -5648,7 +5810,7 @@ class ServerUI:
         self._bind_tooltip(hs_row, "热点名称不超过 32 个字符，密码 8-63 个字符；\n开启或关闭热点请在左侧栏底部的热点开关中操作")
         self._refresh_hotspot_input_state()
 
-        # 行为开关与网页刷新同一行
+        # 隐藏网络开关与缓存上限同一行
         behavior_row = _row(net_card)
         self.hide_captive_var = tk.BooleanVar(value=app_state.config.hide_captive_network)
         self._hide_captive_cb = _check(behavior_row, "隐藏需认证的网络", self.hide_captive_var,
@@ -5657,38 +5819,23 @@ class ServerUI:
         self._bind_tooltip(self._hide_captive_cb,
                            "酒店/校园等需登录认证的网络，设备间通常无法互通；开启后自动检测并隐藏这类地址")
 
-        self._poll_interval_var = tk.StringVar(value=str(app_state.config.chat_poll_interval_sec))
-        ctk.CTkLabel(behavior_row, text="网页刷新", height=24, font=_label_font,
-                     text_color=self.TEXT_PRIMARY).pack(side=tk.LEFT, padx=(24, 4))
-        ctk.CTkOptionMenu(
-            behavior_row, variable=self._poll_interval_var,
-            values=[str(i) for i in (1, 2, 3, 5, 10, 30)],
-            height=26, width=64, corner_radius=4, font=_entry_font,
-            command=self._on_poll_interval_changed,
-        ).pack(side=tk.LEFT)
-        ctk.CTkLabel(behavior_row, text="秒", height=24, font=_label_font,
-                     text_color=self.TEXT_PRIMARY).pack(side=tk.LEFT, padx=(4, 0))
-        self._bind_tooltip(behavior_row,
-                           "隐藏需认证的网络：酒店/校园等需登录的网络，设备间通常无法互通\n"
-                           "网页刷新：手机网页端拉取新纸条的间隔，调大更省电，仅在纸条页可见时生效")
-
         # 缓存上限：0 表示不自动清理
-        cache_row = _row(net_card)
-        _label(cache_row, "缓存上限", width=64).pack(side=tk.LEFT)
+        cache_label = _label(behavior_row, "缓存上限", width=64)
+        cache_label.pack(side=tk.LEFT, padx=(24, 4))
         self.cache_limit_var = tk.StringVar(value=str(app_state.config.cache_limit_value))
         self.cache_limit_entry = ctk.CTkEntry(
-            cache_row, width=64, height=28, corner_radius=4,
+            behavior_row, width=64, height=28, corner_radius=4,
             textvariable=self.cache_limit_var, font=_entry_font)
         self.cache_limit_entry.pack(side=tk.LEFT, padx=(0, 4))
         self.cache_limit_entry.bind("<KeyRelease>", lambda e: self._debounce("cache_limit", self._on_cache_limit_changed))
         self.cache_limit_entry.bind("<FocusOut>", lambda e: self._flush_debounce("cache_limit", self._on_cache_limit_focus_out))
         self.cache_unit_var = tk.StringVar(value=app_state.config.cache_limit_unit)
         ctk.CTkOptionMenu(
-            cache_row, variable=self.cache_unit_var, values=["MB", "GB"],
+            behavior_row, variable=self.cache_unit_var, values=["MB", "GB"],
             height=26, width=64, corner_radius=4, font=_entry_font,
             command=self._on_cache_unit_changed,
         ).pack(side=tk.LEFT)
-        self._bind_tooltip(cache_row,
+        self._bind_tooltip(cache_label,
                            "工作目录只当缓存用，聊天记录里的文件引用会随文件一起失效\n"
                            "目录总大小超过该上限后，从最旧的文件开始删除（上限 100GB）\n"
                            "该上限同时也是单文件上传上限，避免刚传完就被清理\n"
@@ -6938,7 +7085,7 @@ class ServerUI:
         if self._tray._running:
             self._hide_to_tray()
         else:
-            self.root.attributes('-alpha', 1.0)
+            self._reveal_main_window()
 
     def _on_window_minimized(self, event):
         if not (app_state.config.minimize_to_tray_on_close and self._tray._running):
