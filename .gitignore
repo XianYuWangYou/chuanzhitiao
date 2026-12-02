@@ -25,6 +25,7 @@ Thumbs.db
 config.json
 chat_history.json
 devices.json
+*.corrupt.json
 device_avatar_*.png
 host_avatar.png
 /output/

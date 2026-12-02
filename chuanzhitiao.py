@@ -311,6 +311,45 @@ class Logger:
 
 logger = Logger()
 
+
+def _atomic_write_json(path, data, indent=None):
+    """整体覆盖 JSON 一律先写临时文件再 os.replace。
+    直接 open('w') 覆盖时，写到一半断电/崩溃会留下半截文件，下次加载解析失败，
+    调用方只能回退成默认配置或空聊天记录，等于把用户数据写没了。"""
+    path = Path(path)
+    tmp = path.with_name(path.name + ".tmp")
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False, indent=indent)
+        os.replace(tmp, path)
+        return True
+    except Exception as e:
+        logger.append(f"保存 {path.name} 失败: {e}", "ERROR")
+        _discard_temp_file(tmp)
+        return False
+
+
+def _discard_temp_file(path):
+    try:
+        if path.exists():
+            path.unlink()
+    except OSError:
+        pass
+
+
+def _backup_corrupt_file(path):
+    """加载失败时把原文件改名留档：不备份的话，下一次保存就会把它覆盖成默认值，
+    用户连「文件曾经存在但坏了」都看不出来。"""
+    path = Path(path)
+    backup = path.with_name(path.stem + ".corrupt" + path.suffix)
+    try:
+        os.replace(path, backup)
+        logger.append(f"{path.name} 解析失败，已备份为 {backup.name}", "WARN")
+    except Exception as e:
+        logger.append(f"备份损坏文件 {path.name} 失败: {e}", "WARN")
+
+
 # ============================================================
 # 配置管理 - 简化版，不再使用加密
 # ============================================================
@@ -338,6 +377,7 @@ class ConfigManager:
                     config.update(loaded)
             except Exception as e:
                 logger.append(f"加载配置文件出错: {e}", "ERROR")
+                _backup_corrupt_file(self.config_file)
         self._migrate_save_directory(config)
         self._migrate_cache_limit(config)
         self._migrate_legacy_keys(config)
@@ -416,11 +456,7 @@ class ConfigManager:
     _VALID_VIEW_MODES = ("large", "medium", "small", "details")
     
     def save(self):
-        try:
-            with open(self.config_file, 'w', encoding='utf-8') as f:
-                json.dump(self.config, f, ensure_ascii=False, indent=2)
-        except Exception as e:
-            logger.append(f"保存配置文件出错: {e}", "ERROR")
+        _atomic_write_json(self.config_file, self.config, indent=2)
     
     @property
     def save_directory(self) -> str:
@@ -749,16 +785,10 @@ class DeviceStore:
                             self._devices[str(ip)] = {"name": name, "avatar": has_avatar}
         except Exception as e:
             logger.append(f"设备资料加载失败: {e}", "WARN")
+            _backup_corrupt_file(self._path)
 
     def _save(self):
-        tmp = self._path.with_name(self._path.name + ".tmp")
-        try:
-            self._dir.mkdir(parents=True, exist_ok=True)
-            with open(tmp, "w", encoding="utf-8") as f:
-                json.dump(self._devices, f, ensure_ascii=False, indent=2)
-            os.replace(tmp, self._path)
-        except Exception as e:
-            logger.append(f"保存设备资料失败: {e}", "ERROR")
+        _atomic_write_json(self._path, self._devices, indent=2)
 
     def _avatar_file(self, ip: str) -> Path:
         """IP 可能是 IPv6（带冒号），且会出现在 URL 里，直接用哈希当文件名最省事。"""
@@ -789,15 +819,13 @@ class DeviceStore:
 
     def set_avatar(self, ip: str, data: bytes):
         """PIL 归一化到 256×256：手机原图动辄几 MB，直接落盘会撑爆配置目录。"""
-        with Image.open(io.BytesIO(data)) as im:
-            im = ImageOps.exif_transpose(im).convert("RGBA")
-            im = ImageOps.fit(im, (_DEVICE_AVATAR_SIZE, _DEVICE_AVATAR_SIZE),
-                              method=Image.LANCZOS)
-            target = self._avatar_file(ip)
-            tmp = target.with_name(target.name + ".tmp")
-            self._dir.mkdir(parents=True, exist_ok=True)
-            im.save(tmp, "PNG")
-            os.replace(tmp, target)
+        im = _decode_image(io.BytesIO(data), (_DEVICE_AVATAR_SIZE, _DEVICE_AVATAR_SIZE),
+                           mode="RGBA", crop=True)
+        target = self._avatar_file(ip)
+        tmp = target.with_name(target.name + ".tmp")
+        self._dir.mkdir(parents=True, exist_ok=True)
+        im.save(tmp, "PNG")
+        os.replace(tmp, target)
         with self._lock:
             info = self._devices.get(ip) or {"name": "", "avatar": False}
             info["avatar"] = True
@@ -925,7 +953,9 @@ class AppState:
                                 entry["file"]["src"] = str(file_info["src"])
                         msgs.append(entry)
                     self.chat_messages = msgs
-        except Exception:
+        except Exception as e:
+            logger.append(f"加载聊天记录失败: {e}", "ERROR")
+            _backup_corrupt_file(self._chat_file())
             self.chat_messages = []
         nid = 1
         for m in self.chat_messages:
@@ -954,11 +984,7 @@ class AppState:
 
     def _save_chat(self):
         self.chat_revision += 1
-        try:
-            with open(self._chat_file(), "w", encoding="utf-8") as f:
-                json.dump(self.chat_messages, f, ensure_ascii=False)
-        except Exception as e:
-            logger.append(f"保存聊天记录失败: {e}", "ERROR")
+        _atomic_write_json(self._chat_file(), self.chat_messages)
 
     def _append_chat(self, direction: str, text: str, file: dict | None = None,
                      sender: str = "", time: str = "") -> dict:
@@ -976,7 +1002,11 @@ class AppState:
         self._next_chat_id += 1
         self.chat_messages.append(entry)
         if len(self.chat_messages) > self.CHAT_LIMIT:
-            del self.chat_messages[:len(self.chat_messages) - self.CHAT_LIMIT]
+            dropped = len(self.chat_messages) - self.CHAT_LIMIT
+            del self.chat_messages[:dropped]
+            # 静默截断会让用户以为记录丢了却找不到原因，至少留一条日志。
+            logger.append(
+                f"聊天记录超过 {self.CHAT_LIMIT} 条上限，已丢弃最早的 {dropped} 条", "WARN")
         self._save_chat()
         return entry
 
@@ -1085,9 +1115,13 @@ class AppState:
             self.mark_file_deleted(removed)
 
     def clear_chat(self):
+        """清空聊天记录（不动工作目录里的文件）。id 从头开始，网页端下次增量轮询
+        会因 max_id < since_id 拿到 reset=True，自动丢弃本地缓存全量重拉。"""
         with self._chat_lock:
             self.chat_messages.clear()
+            self._next_chat_id = 1
             self._save_chat()
+            self.chat_state_revision += 1
 
     def _ensure_save_directory(self):
         """确保工作目录存在，并检查权限"""
@@ -1407,17 +1441,6 @@ def _client_ip(request: Request) -> str:
     return getattr(request.client, "host", "") or ""
 
 
-def _device_entry(ip: str) -> dict:
-    path = app_state.devices.avatar_path(ip)
-    url = ""
-    if path is not None:
-        try:
-            url = "/api/device_avatar/%s?v=%d" % (quote(ip, safe=""), int(os.stat(path).st_mtime))
-        except OSError:
-            url = "/api/device_avatar/%s" % quote(ip, safe="")
-    return {"name": app_state.devices.name(ip), "avatar": bool(url), "avatar_url": url}
-
-
 def _device_profiles_payload(ip: str) -> dict:
     devices = app_state.devices.entries()
     return {
@@ -1669,14 +1692,10 @@ _THUMBNAIL_CACHE_LIMIT = 200
 
 def _render_thumbnail(real_filepath: str) -> bytes:
     """在线程池中解码并缩放图片，避免阻塞事件循环"""
-    with Image.open(real_filepath) as img:
-        img = ImageOps.exif_transpose(img)
-        img.thumbnail((_THUMBNAIL_MAX_SIZE, _THUMBNAIL_MAX_SIZE))
-        if img.mode not in ("RGB", "L"):
-            img = img.convert("RGB")
-        buf = io.BytesIO()
-        img.save(buf, format="JPEG", quality=80)
-        return buf.getvalue()
+    img = _decode_image(real_filepath, (_THUMBNAIL_MAX_SIZE, _THUMBNAIL_MAX_SIZE))
+    buf = io.BytesIO()
+    img.save(buf, format="JPEG", quality=80)
+    return buf.getvalue()
 
 @app.get("/thumbnail/{filename}")
 async def thumbnail_file(filename: str):
@@ -2944,6 +2963,7 @@ class TrayIcon:
         ))
         items.append(pystray.Menu.SEPARATOR)
         items.append(pystray.MenuItem("打开工作目录", self._on_open_dir))
+        items.append(pystray.MenuItem("清空聊天记录", self._on_clear_chat))
         items.append(pystray.Menu.SEPARATOR)
         items.append(pystray.MenuItem("设置", self._on_settings))
         items.append(pystray.MenuItem("退出", self._on_quit))
@@ -3012,9 +3032,14 @@ class TrayIcon:
             self.ui.root.attributes('-alpha', 1.0)
             self.ui.root.deiconify()
             self.ui.root.lift()
+            _clear_layered_style(self.ui.root)
             self.ui.root.focus_force()
             self.ui.root.attributes('-topmost', True)
             self.ui.root.after(200, lambda: self.ui.root.attributes('-topmost', False))
+            # 人已经回到纸条页了，未读角标该跟着清掉，否则会一直挂着
+            if self.ui._current_page == "chat" and self.ui._unread_chat:
+                self.ui._unread_chat = 0
+                self.ui._set_nav_badge("chat", 0)
         except Exception:
             pass
 
@@ -3031,6 +3056,9 @@ class TrayIcon:
 
     def _on_open_dir(self, icon=None, item=None):
         self.ui.root.after(0, self.ui.open_directory)
+
+    def _on_clear_chat(self, icon=None, item=None):
+        self.ui.root.after(0, self.ui._clear_chat_history)
 
     def _on_settings(self, icon=None, item=None):
         self.ui.root.after(0, self._open_settings)
@@ -3182,6 +3210,35 @@ class TrayIcon:
 # ============================================================
 # Tkinter UI
 # ============================================================
+
+
+def _resolve_ui_color(color):
+    if isinstance(color, (tuple, list)):
+        return color[1] if ctk.get_appearance_mode() == "Dark" else color[0]
+    return color
+
+
+class _LayoutFrame(tk.Frame):
+    """纯布局容器。CTkFrame 即使 fg_color="transparent" 也会附带一个 CTkCanvas，
+    聊天页几百个控件时创建与滚动重绘成本翻倍；原生 tk.Frame 只要自己跟住外观模式
+    刷新底色，就既省控件又不会在系统深浅色切换后留下旧色。"""
+
+    def __init__(self, master, color, **kwargs):
+        super().__init__(master, bg=_resolve_ui_color(color), bd=0,
+                         highlightthickness=0, **kwargs)
+        self._layout_color = color
+        ctk.AppearanceModeTracker.add(self._refresh_layout_bg, self)
+
+    def _refresh_layout_bg(self, _mode=None):
+        try:
+            self.configure(bg=_resolve_ui_color(self._layout_color))
+        except Exception:
+            pass
+
+    def destroy(self):
+        ctk.AppearanceModeTracker.remove(self._refresh_layout_bg)
+        super().destroy()
+
 
 _CHAT_THUMB_SIZE = 40
 _CHAT_FILE_NAME_W = 200
@@ -3408,13 +3465,6 @@ def _make_default_avatar_pil(name: str, key: str, size: int = 72) -> Image.Image
     return img
 
 
-def _make_photo_avatar_pil(path, size: int = 72) -> Image.Image:
-    with Image.open(path) as im:
-        im = ImageOps.exif_transpose(im).convert("RGBA")
-    im = ImageOps.fit(im, (size, size), method=Image.LANCZOS)
-    return _round_corners_pil(im, _chat_avatar_radius(size))
-
-
 def _round_corners_pil(img, radius):
     from PIL import ImageDraw
     img = img.convert("RGBA")
@@ -3427,8 +3477,51 @@ def _round_corners_pil(img, radius):
     return out
 
 
+def _decode_image(source, size=None, mode="RGB", radius=0, crop=False) -> Image.Image:
+    """统一解码入口：EXIF 摆正 → 缩放（crop 时居中裁成正方形）→ 转 mode → 可选圆角。
+
+    缩略图、聊天内联图、大图预览、头像都走这里。散在五处各写一遍时，
+    EXIF 摆正 / 模式转换漏掉一处就会出现「手机竖拍图躺倒」或「PNG 透明底变黑」。
+    """
+    with Image.open(source) as img:
+        img = ImageOps.exif_transpose(img)
+        if size is not None:
+            if crop:
+                img = ImageOps.fit(img, size, method=Image.LANCZOS)
+            else:
+                img.thumbnail(size)
+        if img.mode != mode:
+            img = img.convert(mode)
+        out = img.copy()
+    return _round_corners_pil(out, radius) if radius else out
+
+
+def _make_photo_avatar_pil(path, size: int = 72) -> Image.Image:
+    return _decode_image(path, (size, size), mode="RGBA",
+                         radius=_chat_avatar_radius(size), crop=True)
+
+
 _WM_DROPFILES = 0x0233
 _GWLP_WNDPROC = -4
+_GWL_EXSTYLE = -20
+_WS_EX_LAYERED = 0x00080000
+
+
+def _clear_layered_style(root) -> None:
+    """Tk 只要执行过一次 wm attributes -alpha，顶层窗口就会挂上 WS_EX_LAYERED，
+    之后设回 1.0 也不会摘掉。分层窗口走 DWM 的另一条合成路径，拖动或滚动时内容
+    更新稍慢就留下拖影；淡入结束后必须显式清掉这一位。"""
+    try:
+        user32 = ctypes.WinDLL("user32", use_last_error=True)
+    except Exception:
+        return
+    for hwnd in _FileDropHook._target_hwnds(root):
+        try:
+            style = user32.GetWindowLongW(hwnd, _GWL_EXSTYLE)
+            if style & _WS_EX_LAYERED:
+                user32.SetWindowLongW(hwnd, _GWL_EXSTYLE, style & ~_WS_EX_LAYERED)
+        except Exception:
+            continue
 
 
 def _clipboard_payload():
@@ -3639,6 +3732,10 @@ class ServerUI:
     TEXT_SECONDARY = ("#616161", "#a0a0a0")
     TEXT_DANGER = ("#c42b1c", "#ff8a8a")
 
+    # ============================================================
+    # 初始化与主窗口
+    # ============================================================
+
     def __init__(self):
         ctk.set_appearance_mode("system")
         ctk.set_default_color_theme("blue")
@@ -3777,6 +3874,11 @@ class ServerUI:
         except Exception:
             pass
         self.root.attributes('-alpha', 1.0)
+        _clear_layered_style(self.root)
+
+    # ============================================================
+    # 布局与导航
+    # ============================================================
 
     def _build_layout(self):
         self.root.configure(fg_color=self.BG_CONTENT)
@@ -3795,13 +3897,13 @@ class ServerUI:
             text=APP_NAME,
             font=ctk.CTkFont(family="Segoe UI", size=15),
             text_color=self.TEXT_PRIMARY,
-        ).pack(anchor="w", padx=18)
+        ).pack(anchor="w", padx=16)
         ctk.CTkLabel(
             brand,
             text=APP_SUBTITLE,
             font=ctk.CTkFont(family="Segoe UI", size=11),
             text_color=self.TEXT_SECONDARY,
-        ).pack(anchor="w", padx=18)
+        ).pack(anchor="w", padx=16)
 
         self.nav_container = ctk.CTkFrame(self.sidebar, fg_color="transparent")
         self.nav_container.pack(fill=tk.X, pady=(4, 0))
@@ -3939,13 +4041,10 @@ class ServerUI:
                 self._tip["win"].destroy()
                 self._tip["win"] = None
 
-    def _truncate_path(self, path: str, max_len: int = 14) -> str:
-        if len(path) <= max_len:
-            return path
-        head = path[:max_len // 2]
-        tail = path[-(max_len // 2):]
-        return f"{head}...{tail}"
-    
+    # ============================================================
+    # 侧栏连接区（网络提示 + 热点卡片）
+    # ============================================================
+
     def _build_conn_panel(self):
         """侧栏底部的连接区：网络提示 + 热点卡片（二维码 / 名称密码 / 开关状态）。"""
         panel = ctk.CTkFrame(self.sidebar, fg_color="transparent")
@@ -4024,6 +4123,10 @@ class ServerUI:
 
         self._refresh_hotspot_qr()
 
+    # ============================================================
+    # 纸条页：消息渲染与图片预览
+    # ============================================================
+
     def create_chat_page(self):
         self._add_nav_item("chat", "纸条", "")
         page = ctk.CTkFrame(self.page_container, fg_color="transparent")
@@ -4037,6 +4140,10 @@ class ServerUI:
         self._chat_scroll = ctk.CTkScrollableFrame(wrap, fg_color="transparent", corner_radius=0)
         self._chat_scroll.pack(fill=tk.BOTH, expand=True, padx=8, pady=8)
         self._chat_scroll._parent_canvas.bind("<Configure>", self._chat_scroll_to_bottom, add="+")
+        # 聊天区空白处右键直接给「清空记录」入口，不为此新增任何可见控件
+        for _blank in (self._chat_scroll, self._chat_scroll._parent_canvas):
+            _blank.bind("<Button-3>", lambda e: self._show_chat_menu(
+                e, [("清空聊天记录", self._clear_chat_history)]))
         self._chat_scroll_retry = 0
 
         input_card = ctk.CTkFrame(page, fg_color=self.BG_CARD, corner_radius=6,
@@ -4248,7 +4355,7 @@ class ServerUI:
             item["msg"], head=item.get("head", True), expanded=item.get("expanded", False))
 
     def _render_chat_time_sep(self, label):
-        row = ctk.CTkFrame(self._chat_scroll, fg_color="transparent")
+        row = _LayoutFrame(self._chat_scroll, self.CHAT_BG)
         pill = ctk.CTkFrame(row, fg_color=("#e0e0e0", "#333333"), corner_radius=8)
         pill.pack()
         ctk.CTkLabel(
@@ -4381,49 +4488,37 @@ class ServerUI:
         self._chat_avatar_cache[key] = img
         return img
 
+    def _make_chat_avatar(self, pil):
+        return ctk.CTkImage(light_image=pil, dark_image=pil,
+                            size=(_CHAT_AVATAR_SIZE, _CHAT_AVATAR_SIZE))
+
     def _chat_avatar_image(self, m: dict):
         if m.get("direction") == "out":
+            kind = "host"
             path = app_state.config.host_avatar_path()
-            if path is not None:
-                try:
-                    st = os.stat(path)
-                    key = ("host", str(path), st.st_mtime, st.st_size)
-                    cached = self._chat_avatar_cache.get(key)
-                    if cached is not None:
-                        return cached
-                    pil = _make_photo_avatar_pil(path)
-                    img = ctk.CTkImage(light_image=pil, dark_image=pil,
-                                       size=(_CHAT_AVATAR_SIZE, _CHAT_AVATAR_SIZE))
-                    return self._remember_chat_avatar(key, img)
-                except Exception:
-                    pass
             name = app_state.config.host_display_name or "我"
-            key = ("default", "host", name[:1])
         else:
+            kind = "dev"
             sender = (m.get("sender") or "").strip()
             path = app_state.devices.avatar_path(sender) if sender else None
-            if path is not None:
-                try:
-                    st = os.stat(path)
-                    key = ("dev", str(path), st.st_mtime, st.st_size)
-                    cached = self._chat_avatar_cache.get(key)
-                    if cached is not None:
-                        return cached
-                    pil = _make_photo_avatar_pil(path)
-                    img = ctk.CTkImage(light_image=pil, dark_image=pil,
-                                       size=(_CHAT_AVATAR_SIZE, _CHAT_AVATAR_SIZE))
-                    return self._remember_chat_avatar(key, img)
-                except Exception:
-                    pass
             name = self._chat_sender_name(m)
-            key = ("default", name, name[:1])
+        if path is not None:
+            try:
+                st = os.stat(path)
+                key = (kind, str(path), st.st_mtime, st.st_size)
+                cached = self._chat_avatar_cache.get(key)
+                if cached is None:
+                    cached = self._remember_chat_avatar(
+                        key, self._make_chat_avatar(_make_photo_avatar_pil(path)))
+                return cached
+            except Exception:
+                pass
+        key = ("default", "host" if kind == "host" else name, name[:1])
         cached = self._chat_avatar_cache.get(key)
-        if cached is not None:
-            return cached
-        pil = _make_default_avatar_pil(name, key[1])
-        img = ctk.CTkImage(light_image=pil, dark_image=pil,
-                           size=(_CHAT_AVATAR_SIZE, _CHAT_AVATAR_SIZE))
-        return self._remember_chat_avatar(key, img)
+        if cached is None:
+            cached = self._remember_chat_avatar(
+                key, self._make_chat_avatar(_make_default_avatar_pil(name, key[1])))
+        return cached
 
     def _pack_chat_avatar(self, row, m: dict, out: bool, head: bool):
         """头像放在气泡外侧（in 左 / out 右）。仅组首条显示头像，其余留同宽透明占位，
@@ -4433,8 +4528,8 @@ class ServerUI:
             widget = ctk.CTkLabel(row, image=img, text="", fg_color="transparent")
             widget.image = img
         else:
-            widget = ctk.CTkFrame(
-                row, width=_CHAT_AVATAR_SIZE, height=_CHAT_AVATAR_SIZE, fg_color="transparent")
+            widget = _LayoutFrame(
+                row, self.CHAT_BG, width=_CHAT_AVATAR_SIZE, height=_CHAT_AVATAR_SIZE)
             widget.pack_propagate(False)
         widget.pack(side=tk.RIGHT if out else tk.LEFT, anchor="n")
         return widget
@@ -4497,11 +4592,9 @@ class ServerUI:
         if not path:
             return
         try:
-            with Image.open(path) as im:
-                im = ImageOps.exif_transpose(im).convert("RGBA")
-                im = ImageOps.fit(im, (256, 256), method=Image.LANCZOS)
-                target = _config_dir() / "host_avatar.png"
-                im.save(target, "PNG")
+            im = _decode_image(path, (256, 256), mode="RGBA", crop=True)
+            target = _config_dir() / "host_avatar.png"
+            im.save(target, "PNG")
             app_state.config.host_avatar = str(target)
         except Exception as e:
             logger.append(f"设置头像失败: {e}", "ERROR")
@@ -4545,10 +4638,10 @@ class ServerUI:
         batch = group["batch"]
         holder = list(msgs)
 
-        row = ctk.CTkFrame(self._chat_scroll, fg_color="transparent")
+        row = _LayoutFrame(self._chat_scroll, self.CHAT_BG)
         self._pack_chat_avatar(row, msgs[0], out, True)
         meta_anchor = "e" if out else "w"
-        col = ctk.CTkFrame(row, fg_color="transparent")
+        col = _LayoutFrame(row, self.CHAT_BG)
         col.pack(side=tk.RIGHT if out else tk.LEFT, padx=6)
 
         meta = ctk.CTkLabel(
@@ -4559,10 +4652,10 @@ class ServerUI:
 
         bubble = self._make_file_bubble(col, out)
 
-        body = ctk.CTkFrame(bubble, fg_color="transparent")
+        body = _LayoutFrame(bubble, self.BG_CARD)
         body.pack(fill=tk.X)
 
-        footer = ctk.CTkFrame(bubble, fg_color="transparent")
+        footer = _LayoutFrame(bubble, self.BG_CARD)
         footer.pack(fill=tk.X, padx=10, pady=(2, 8))
         summary = ctk.CTkLabel(
             footer, text="", anchor="e", text_color=self.TEXT_SECONDARY,
@@ -4674,7 +4767,7 @@ class ServerUI:
         deleted = bool(file_info.get("deleted"))
         error = str(file_info.get("error") or "")
         pending = bool(file_info.get("pending"))
-        row = ctk.CTkFrame(parent, fg_color="transparent")
+        row = _LayoutFrame(parent, self.BG_CARD)
         if pack:
             row.pack(fill=tk.X, padx=10, pady=pady)
 
@@ -4695,7 +4788,7 @@ class ServerUI:
                 font=ctk.CTkFont(family="Segoe UI", size=9, weight="bold"))
             holder.pack(expand=True)
 
-        info = ctk.CTkFrame(row, fg_color="transparent")
+        info = _LayoutFrame(row, self.BG_CARD)
         info.pack(side=tk.LEFT, fill=tk.X, expand=True)
         name_label = ctk.CTkLabel(
             info, text=_chat_display_name(name, wraplength), anchor="w", justify="left",
@@ -4771,12 +4864,7 @@ class ServerUI:
 
     def _chat_thumb_worker(self, key):
         try:
-            with Image.open(key[0]) as img:
-                img = ImageOps.exif_transpose(img)
-                img.thumbnail((_CHAT_THUMB_SIZE, _CHAT_THUMB_SIZE))
-                if img.mode not in ("RGB", "L"):
-                    img = img.convert("RGB")
-                pil = img.copy()
+            pil = _decode_image(key[0], (_CHAT_THUMB_SIZE, _CHAT_THUMB_SIZE))
         except Exception as e:
             logger.append(f"缩略图加载失败 {os.path.basename(key[0])}: {e}", "WARN")
             self._chat_thumb_loading.discard(key)
@@ -4870,12 +4958,7 @@ class ServerUI:
 
     def _chat_inline_worker(self, name, key):
         try:
-            with Image.open(key[0]) as img:
-                img = ImageOps.exif_transpose(img)
-                img.thumbnail((_CHAT_INLINE_W, _CHAT_INLINE_H))
-                if img.mode not in ("RGB", "L"):
-                    img = img.convert("RGB")
-                pil = _round_corners_pil(img.copy(), 6)
+            pil = _decode_image(key[0], (_CHAT_INLINE_W, _CHAT_INLINE_H), radius=6)
         except Exception as e:
             self._chat_inline_loading.discard(key)
             try:
@@ -4954,7 +5037,7 @@ class ServerUI:
         overlay.place(relx=0, rely=0, relwidth=1, relheight=1)
         overlay.lift()
         top = ctk.CTkFrame(overlay, fg_color="transparent")
-        top.pack(fill=tk.X, padx=12, pady=(10, 0))
+        top.pack(fill=tk.X, padx=8, pady=(8, 0))
         ctk.CTkLabel(
             top, text=name, anchor="w", text_color="#e6e6e6",
             font=ctk.CTkFont(family="Segoe UI", size=12)).pack(side=tk.LEFT)
@@ -4984,11 +5067,7 @@ class ServerUI:
 
     def _chat_preview_worker(self, path, token):
         try:
-            with Image.open(path) as img:
-                img = ImageOps.exif_transpose(img)
-                if img.mode not in ("RGB", "L"):
-                    img = img.convert("RGB")
-                pil = img.copy()
+            pil = _decode_image(path)
         except Exception as e:
             try:
                 self.root.after(0, self._chat_preview_failed, token, str(e))
@@ -5132,10 +5211,10 @@ class ServerUI:
         out = m.get("direction") == "out"
         text = m.get("text", "")
         file_info = m.get("file") if isinstance(m.get("file"), dict) else None
-        row = ctk.CTkFrame(self._chat_scroll, fg_color="transparent")
+        row = _LayoutFrame(self._chat_scroll, self.CHAT_BG)
         self._pack_chat_avatar(row, m, out, head)
         meta_anchor = "e" if out else "w"
-        col = ctk.CTkFrame(row, fg_color="transparent")
+        col = _LayoutFrame(row, self.CHAT_BG)
         col.pack(side=tk.RIGHT if out else tk.LEFT, padx=6)
         time_str = m.get("time") or ""
         short_time = (" · " + time_str[11:16]) if len(time_str) >= 16 else ""
@@ -5283,6 +5362,25 @@ class ServerUI:
         except Exception:
             pass
 
+    def _clear_chat_history(self):
+        if not app_state.chat_messages:
+            self._chat_set_hint("聊天记录已经是空的")
+            return
+        if not messagebox.askyesno(
+                "清空聊天记录",
+                "确定要清空全部聊天记录吗？\n工作目录里的文件不会被删除。"):
+            return
+        app_state.clear_chat()
+        # 消息 id 从 1 重新开始，按 id 键控的展开状态必须一起清掉，否则新消息会继承旧的展开态
+        self._chat_expanded_texts.clear()
+        self._chat_text_widget.clear()
+        self._chat_last_key = None
+        self._unread_chat = 0
+        self._set_nav_badge("chat", 0)
+        self._refresh_chat_ui()
+        logger.append("聊天记录已清空", "INFO")
+        self._chat_set_hint("聊天记录已清空")
+
     def _chat_set_hint(self, text: str):
         """聊天页的一次性结果提示走底部状态栏，不在聊天区新增任何控件。"""
         label = getattr(self, "status_label", None)
@@ -5366,6 +5464,10 @@ class ServerUI:
                 w.configure(cursor="hand2")
             except Exception:
                 pass
+
+    # ============================================================
+    # 纸条页：输入与发送
+    # ============================================================
 
     def _send_chat(self):
         text = self._chat_input.get("1.0", "end").strip()
@@ -5698,6 +5800,10 @@ class ServerUI:
         self._sync_chat_view()
         self._chat_set_hint("已删除文件")
 
+    # ============================================================
+    # 设置页
+    # ============================================================
+
     def create_settings_page(self):
         self._add_nav_item("settings", "设置", "")
         page = ctk.CTkScrollableFrame(self.page_container, fg_color="transparent", corner_radius=0)
@@ -5726,7 +5832,7 @@ class ServerUI:
         id_row = _row(identity_card, first=True)
         self._host_avatar_preview = ctk.CTkLabel(
             id_row, text="", width=56, height=56, fg_color="transparent", cursor="hand2")
-        self._host_avatar_preview.pack(side=tk.LEFT, padx=(0, 12))
+        self._host_avatar_preview.pack(side=tk.LEFT, padx=(0, 8))
         self._host_avatar_preview.bind("<Button-1>", lambda e: self._pick_host_avatar())
         self._bind_tooltip(self._host_avatar_preview, "点击更换头像")
         self.host_avatar_reset_btn = ctk.CTkButton(
@@ -5759,7 +5865,7 @@ class ServerUI:
                         command=self._on_port_changed, width=24,
                         checkbox_width=18, checkbox_height=18).pack(side=tk.LEFT)
         self.port_entry = ctk.CTkEntry(net_row, width=76, height=28, corner_radius=4, font=_entry_font)
-        self.port_entry.pack(side=tk.LEFT, padx=(6, 24))
+        self.port_entry.pack(side=tk.LEFT, padx=(6, 8))
         self.port_entry.insert(0, str(app_state.config.fixed_port))
         self.port_entry.bind("<KeyRelease>", lambda e: self._debounce("port", self._on_port_changed))
         self.port_entry.bind("<FocusOut>", lambda e: self._flush_debounce("port", self._on_port_changed))
@@ -5786,7 +5892,7 @@ class ServerUI:
         self.hotspot_ssid_entry = ctk.CTkEntry(
             hs_row, width=130, height=28, corner_radius=4,
             textvariable=self.hotspot_ssid_var, font=_entry_font)
-        self.hotspot_ssid_entry.pack(side=tk.LEFT, padx=(0, 12))
+        self.hotspot_ssid_entry.pack(side=tk.LEFT, padx=(0, 8))
         self.hotspot_ssid_entry.bind("<KeyRelease>", lambda e: self._debounce("hotspot", self._on_hotspot_credentials_changed))
         self.hotspot_ssid_entry.bind("<FocusOut>", lambda e: self._flush_debounce("hotspot", self._on_hotspot_credentials_changed))
 
@@ -5821,7 +5927,7 @@ class ServerUI:
 
         # 缓存上限：0 表示不自动清理
         cache_label = _label(behavior_row, "缓存上限", width=64)
-        cache_label.pack(side=tk.LEFT, padx=(24, 4))
+        cache_label.pack(side=tk.LEFT, padx=(8, 4))
         self.cache_limit_var = tk.StringVar(value=str(app_state.config.cache_limit_value))
         self.cache_limit_entry = ctk.CTkEntry(
             behavior_row, width=64, height=28, corner_radius=4,
@@ -5849,7 +5955,7 @@ class ServerUI:
         self.auto_start_windows_var = tk.BooleanVar(value=is_auto_start_enabled())
         self._auto_start_windows_cb = _check(boot_row, "开机自启动", self.auto_start_windows_var,
                                              self._on_auto_start_windows_toggle)
-        self._auto_start_windows_cb.pack(side=tk.LEFT, padx=(0, 22))
+        self._auto_start_windows_cb.pack(side=tk.LEFT, padx=(0, 8))
         self._bind_tooltip(self._auto_start_windows_cb, "登录 Windows 后自动运行本程序")
 
         self.hide_main_window_var = tk.BooleanVar(value=app_state.config.hide_main_window_on_start)
@@ -5866,7 +5972,7 @@ class ServerUI:
             variable=self.close_action_var, value=True,
             command=lambda: self._on_close_action_toggle(True),
             font=_label_font, radiobutton_width=18, radiobutton_height=18,
-        ).pack(side=tk.LEFT, padx=(0, 18))
+        ).pack(side=tk.LEFT, padx=(0, 8))
         ctk.CTkRadioButton(
             close_row, text="直接退出程序",
             variable=self.close_action_var, value=False,
@@ -5913,7 +6019,7 @@ class ServerUI:
             values=_available_fonts, height=28, width=180, corner_radius=4,
             font=_entry_font,
         )
-        font_menu.pack(side=tk.LEFT, padx=(0, 14))
+        font_menu.pack(side=tk.LEFT, padx=(0, 8))
 
         ctk.CTkLabel(font_row, text="字号", font=_label_font,
                      text_color=self.TEXT_PRIMARY).pack(side=tk.LEFT)
@@ -5947,7 +6053,7 @@ class ServerUI:
             height=26, corner_radius=4, width=84, font=_entry_font,
             fg_color=self.ACCENT_COLOR, hover_color=self.ACCENT_HOVER,
         )
-        self.check_update_btn.pack(side=tk.LEFT, padx=(14, 0))
+        self.check_update_btn.pack(side=tk.LEFT, padx=(8, 0))
 
         last_check = app_state.config.update_last_check
         last_label_text = f"上次检查: {last_check}" if last_check else "上次检查: 从未"
@@ -5971,7 +6077,7 @@ class ServerUI:
         self.auto_update_var = tk.BooleanVar(value=app_state.config.auto_update_enabled)
         self._auto_update_cb = _check(link_row, "自动检查更新", self.auto_update_var,
                                       self._on_auto_update_toggle)
-        self._auto_update_cb.pack(side=tk.LEFT, padx=(24, 0))
+        self._auto_update_cb.pack(side=tk.LEFT, padx=(8, 0))
         self._bind_tooltip(self._auto_update_cb, "启动时自动检查是否有新版本可用")
 
         repo_link = ctk.CTkLabel(
@@ -6038,6 +6144,10 @@ class ServerUI:
         except Exception:
             pass
         self.root.destroy()
+
+    # ============================================================
+    # 日志页与状态栏
+    # ============================================================
 
     def create_log_area(self):
         self._add_nav_item("log", "日志", "")
@@ -6152,6 +6262,10 @@ class ServerUI:
 
         logger.status_label = self.status_label
     
+    # ============================================================
+    # 窗口与通用工具
+    # ============================================================
+
     def center_window(self):
         self.root.update_idletasks()
         self.root.update()
@@ -6255,6 +6369,10 @@ class ServerUI:
         self.root.clipboard_append(target)
         self.root.update()
         logger.append(f"地址已复制到剪贴板: {target}", "INFO")
+
+    # ============================================================
+    # 热点
+    # ============================================================
 
     def _set_hotspot_status(self, text: str, color):
         if hasattr(self, "hotspot_status_label"):
@@ -6487,6 +6605,10 @@ class ServerUI:
         self._tray.update_menu()
         self._set_hotspot_status("未开启", self.TEXT_SECONDARY)
 
+    # ============================================================
+    # 服务启停
+    # ============================================================
+
     def start_server(self):
         if self.server_running:
             return
@@ -6686,6 +6808,10 @@ class ServerUI:
             local_ips = [ip for ip in local_ips
                          if ip == hotspot_keep or ip not in hidden]
         return local_ips
+
+    # ============================================================
+    # 访问地址卡片与二维码
+    # ============================================================
 
     def _refresh_url_display(self, hotspot_ip: str = ""):
         """服务运行中依据当前配置刷新地址与二维码（不重启服务）。"""
@@ -6890,6 +7016,10 @@ class ServerUI:
             total += max(1, -(-self._text_width(line) // max_px))
         return max(1, total)
 
+    # ============================================================
+    # 网络检测与修复
+    # ============================================================
+
     def _check_net_access_async(self):
         """后台检测网络类别，避免 PowerShell 调用阻塞界面。"""
         if getattr(self, "_net_check_busy", False):
@@ -7077,6 +7207,10 @@ class ServerUI:
     def _on_close_action_toggle(self, value):
         app_state.config.minimize_to_tray_on_close = value
 
+    # ============================================================
+    # 托盘与窗口关闭
+    # ============================================================
+
     def _maybe_start_tray(self):
         self._tray.start()
 
@@ -7126,6 +7260,10 @@ class ServerUI:
             self.root.destroy()
         except Exception:
             pass
+
+    # ============================================================
+    # 更新检查
+    # ============================================================
 
     def _should_check_update(self):
         last_check = app_state.config.update_last_check
@@ -7495,6 +7633,10 @@ class ServerUI:
         except Exception as e:
             messagebox.showerror("更新失败", f"更新过程中出错:\n{e}")
     
+    # ============================================================
+    # 更新下载与替换
+    # ============================================================
+
     def _download_and_replace(self, download_url, file_name, remote_label, asset_type="exe", expected_sha256="", expected_size=0):
         current_exe = self._get_current_executable_path()
         exe_dir = os.path.dirname(os.path.abspath(current_exe)) if current_exe else None

@@ -19,11 +19,13 @@
 ```
 chuanzhitiao.py        Python 全部逻辑（GUI + FastAPI + 托盘 + 网络）
 app_icon.ico           窗口图标 / 打包图标
+app_icon.psd           图标设计源文件，gitignore，不参与打包
 version.txt            版本号唯一来源，打包进 exe
 update.json            发布清单，入库，客户端按 raw URL 拉取
 requirements.txt
 LICENSE  README.md
 release.bat            双击发版入口（调用 tools\release.py）
+.gitee_token           Gitee 私人令牌，gitignore，由 tools\release.py 读写
 static/                网页端静态资源，整体打进 exe 并挂到 /static
   index.html           网页端唯一页面（HTML + CSS + JS 全在里面）
   pdf/                 本地化 pdf.js，禁止改回 CDN
@@ -34,15 +36,20 @@ tools/                 辅助脚本，不参与运行时
   smoke_test.py        冒烟测试
 config.json            运行时配置，gitignore，首次运行生成
 chat_history.json      聊天记录，gitignore，首次运行生成
+devices.json           设备昵称 / 头像标记（按来源 IP 键控），gitignore，首次运行生成
+device_avatar_*.png    手机端上传的设备头像（文件名是 IP 的哈希），gitignore
+host_avatar.png        本机头像，gitignore
+work/                  默认工作目录（传输文件缓存），gitignore，可随时清空
 output/  build/        打包产物与中间缓存，gitignore，可随时删
 ```
 
 - 顶层只放「应用入口 + 随包资源 + 仓库级元数据」。新增脚本进 `tools/`，新增网页资源进 `static/`，新增预览图进 `pic/`。
 - **不要新增顶层目录**（`src/`、`docs/`、`assets/` 之类）：项目小到多一层目录就是净负担。
-- 运行时文件 `config.json` / `chat_history.json` 始终与程序同级（打包后是 exe 目录），不要挪进子目录。
-- **三个 JSON 不要合并**，它们生命周期完全不同：
+- 运行时文件 `config.json` / `chat_history.json` / `devices.json` / 头像 PNG 始终与程序同级（打包后是 exe 目录），不要挪进子目录。
+- **四个 JSON 不要合并**，它们生命周期完全不同：
   - `config.json`：本机设置，每次改设置整体重写，gitignore。
   - `chat_history.json`：聊天数据，每条消息整体重写、可单独清空，gitignore。
+  - `devices.json`：设备昵称与头像标记，按来源 IP 键控，清头像不影响聊天与设置，gitignore。
   - `update.json`：发布清单，必须留在仓库根目录供客户端拉取，只在发版时由 `tools/release.py` 改写。
   合并会把设置写入与聊天写入绑在一起（一次聊天重写整份设置，一次改设置重写整份聊天），还会让「清空聊天」和配置互相拖累。
 - `version.txt` 也不要并入 `update.json`：它是开发期的工作版本号，`tools/release.py` 以它的提交历史判定递增基准；`update.json` 是已发布版本的快照。
@@ -58,7 +65,8 @@ output/  build/        打包产物与中间缓存，gitignore，可随时删
   - 页面里所有 `fetch()` 打到的路由，必须能在 `chuanzhitiao.py` 的 API 路由区找到同名定义。
 - 网页端页面在模块导入时由 `_load_index_html()` 读入内存（`MAIN_HTML`），请求时只做占位符替换；缺失 `static/index.html` 会记 ERROR 日志并返回提示页，不要改成每个请求都读盘。
 - 版本号唯一来源是 `version.txt`，不要在别处硬编码版本号。
-- `config.json` / `chat_history.json` 与程序同级，明文 JSON；改配置项必须走 `ConfigManager`，不要直接改文件。三份 JSON 各司其职，不要合并（理由见「目录结构」）。
+- `config.json` / `chat_history.json` / `devices.json` 与程序同级，明文 JSON；改配置项必须走 `ConfigManager`，不要直接改文件。四份 JSON 各司其职，不要合并（理由见「目录结构」）。
+- **运行时 JSON 一律用 `_atomic_write_json()` 落盘**（写 `.tmp` 再 `os.replace`），不要直接 `open(path, 'w')` 覆盖：写一半崩溃会留下半截文件，下次加载失败只能回退成默认值或空数据。加载失败时 `_backup_corrupt_file()` 会把原文件改名为 `*.corrupt.json` 留档，不要改成静默丢弃。
 - 新增设置项的标准动作：`_default_config()` 加默认值 → 加 property（getter+setter，setter 里 `save()`）→ 设置页加控件。
 - 单实例由 `_acquire_single_instance()`（Windows 命名互斥体）保证；第二次启动会调 `_activate_existing_window()` 把已有窗口拉回前台后退出。不要删除这段，否则两个实例会抢同一个端口和同一个工作目录。
 
@@ -112,6 +120,8 @@ output/  build/        打包产物与中间缓存，gitignore，可随时删
 - 后台线程禁止直接操作 Tk 控件，一律 `self.root.after(0, ...)`。
 - 托盘菜单由 `TrayIcon._make_menu` 统一生成，改完调用 `update_menu()`。
 - 日志统一走 `logger.append(msg, level)`，不要 `print`。
+- **聊天页里纯布局容器一律用 `_LayoutFrame`（原生 `tk.Frame` 子类），不要用 `fg_color="transparent"` 的 `CTkFrame`**：CTkFrame 单个创建约 1.6ms、原生 0.05ms，几百条消息时首屏与滚动重绘成本差一个数量级。`_LayoutFrame` 传的是主题色元组（`self.CHAT_BG` / `self.BG_CARD`），它自己注册了 `AppearanceModeTracker` 会跟住深浅色切换，不要手动 `configure(bg=...)`。真正需要圆角、边框、hover 的容器仍用 `CTkFrame`。
+- `wm attributes -alpha` 只要执行过一次，窗口就永久带上 `WS_EX_LAYERED`（设回 `1.0` 也不摘），分层窗口拖动/滚动会留下拖影。任何把 `alpha` 设回 `1.0` 的地方（`_reveal_main_window`、`TrayIcon._restore_window`）后面都必须紧跟 `_clear_layered_style(root)`，新增显示窗口的入口同样要补。
 
 ## 依赖
 
@@ -127,8 +137,8 @@ output/  build/        打包产物与中间缓存，gitignore，可随时删
 .\.venv\Scripts\python.exe tools\smoke_test.py
 ```
 
-- `smoke_test.py` 会真实起 uvicorn 并跑：首页与「不依赖外网」、网页轮询间隔注入、本地 pdf.js 资源、状态、两条上传路径、同名改名、下载、预览、缩略图、视图、纸条、删除、路径穿越、超限拒绝、打包下载、原子落盘、中断上传清理、并发同名上传、端口顺延、外部 socket 交给 uvicorn、关闭服务。
-- 它全程使用临时目录，不会改动仓库里的 `config.json` / `chat_history.json`。
+- `smoke_test.py` 会真实起 uvicorn 并跑：首页与「不依赖外网」、网页轮询间隔注入、本地 pdf.js 资源、状态、两条上传路径、同名改名、下载、预览、缩略图、视图、纸条、删除、路径穿越、超限拒绝、打包下载、原子落盘、中断上传清理、并发同名上传、端口顺延、外部 socket 交给 uvicorn、配置/聊天原子写、损坏 JSON 备份、关闭服务。
+- 它全程使用临时目录，不会改动仓库里的 `config.json` / `chat_history.json` / `devices.json`。
 - 目前没有 `[KNOWN]` 项；若以后发现新的已知问题，用 `known_issue=True` 标记，修好后必须改成硬断言。
 - **改动了 GUI 时必须额外自查 UI 原则**：新增控件是否可合并/降级/省略、间距是否沿用基准值、`760x680` 下是否被撑出滚动条。这类问题脚本查不出来，只能人工看。
 

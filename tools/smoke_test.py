@@ -350,6 +350,8 @@ class SmokeTest:
         self.czt.app_state.clear_chat()
         status, payload, _ = self.jreq("GET", f"/api/chat?since_id={max_id}")
         assert payload["reset"] is True, f"清空聊天后未返回 reset 标记: {payload}"
+        assert payload["messages"] == [], f"清空后不应再返回历史消息: {payload}"
+        assert payload["max_id"] == 0, f"清空后 id 未从 0 重新开始: {payload}"
 
     def t_cache_clean(self):
         """超容量上限时从最旧的文件开始删并标记引用失效；上限为 0 时一个都不删"""
@@ -465,6 +467,42 @@ class SmokeTest:
         cfg = self.czt.ConfigManager(str(legacy))
         assert cfg.cache_limit_value == 0, f"关闭自动清理应折算为 0: {cfg.cache_limit_value}"
         assert cfg.cache_limit_bytes == 0, "上限为 0 时字节数应为 0（不清理）"
+
+    def t_json_atomic_write(self):
+        """配置与聊天记录整体覆盖写必须原子：成功落盘后不留 .tmp 残留，内容可正常解析"""
+        cfg = self.czt.ConfigManager(str(self.tmp / "atomic_config.json"))
+        cfg.save()
+        path = self.tmp / "atomic_config.json"
+        assert path.exists(), "配置未落盘"
+        assert not path.with_name(path.name + ".tmp").exists(), "配置写盘留下了 .tmp 残留"
+        assert isinstance(json.loads(path.read_text(encoding="utf-8")), dict), "配置落盘内容损坏"
+
+        st = self.czt.app_state
+        st.chat_messages.clear()
+        st.send_outgoing_chat("原子写测试")
+        chat_file = st._chat_file()
+        assert chat_file.exists(), "聊天记录未落盘"
+        assert not chat_file.with_name(chat_file.name + ".tmp").exists(), "聊天写盘留下了 .tmp 残留"
+        assert isinstance(json.loads(chat_file.read_text(encoding="utf-8")), list), "聊天落盘内容损坏"
+        st.chat_messages.clear()
+        st._save_chat()
+
+    def t_corrupt_json_backup(self):
+        """JSON 解析失败时原文件改名留档，否则下一次保存会把它静默覆盖成默认值"""
+        bad_cfg = self.tmp / "corrupt_config.json"
+        bad_cfg.write_text("{ 这不是 JSON", encoding="utf-8")
+        self.czt.ConfigManager(str(bad_cfg))
+        assert (self.tmp / "corrupt_config.corrupt.json").exists(), "损坏的配置文件未被备份"
+        assert not bad_cfg.exists(), "损坏的配置文件未被移走"
+
+        st = self.czt.app_state
+        st.chat_messages.clear()
+        chat_file = st._chat_file()
+        chat_file.write_text("{ 半截数据", encoding="utf-8")
+        st._load_chat()
+        assert chat_file.with_name("chat_history.corrupt.json").exists(), "损坏的聊天记录未被备份"
+        assert st.chat_messages == [], "损坏的聊天记录应回退为空"
+        assert st._next_chat_id == 1, "损坏的聊天记录回退后消息 id 未重置"
 
     def t_traversal(self):
         status, _, _ = self.jreq("DELETE", "/files/..%2Fconfig.json")
@@ -838,6 +876,8 @@ class SmokeTest:
             self.check("失败卡片持久化与重试改写", self.t_chat_failure_record)
             self.check("旧工作目录配置迁移", self.t_config_migrate)
             self.check("旧缓存清理配置迁移", self.t_config_migrate_cache_limit)
+            self.check("配置与聊天记录原子写", self.t_json_atomic_write)
+            self.check("损坏 JSON 备份留档", self.t_corrupt_json_backup)
             self.check("单文件上限跟随缓存上限", self.t_max_file_follows_cache)
             self.check("关闭服务接口", self.t_shutdown)
         finally:
