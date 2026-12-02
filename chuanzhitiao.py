@@ -3245,25 +3245,51 @@ def _text_cells(text: str) -> int:
     return sum(2 if ord(c) > 0x2E7F or 0x1100 <= ord(c) <= 0x115F else 1 for c in text)
 
 
-def _chat_display_name(name: str, wraplength: int) -> str:
-    """文件名限单行：按显示宽度折叠中间、保留扩展名，超长加省略号，保证所有文件卡片等宽。
-    wraplength 是像素值，12px Segoe UI 下单格约 7px，据此换算出单行的字符预算。"""
-    budget = max(10, int(wraplength / 7))
-    if _text_cells(name) <= budget:
+_CHAT_NAME_BREAK_CHARS = set(" -_·.,，。、：；（）()《》【】[]")
+
+
+def _chat_wrap_name(name: str, line_budget: int) -> str:
+    """按显示宽度硬断成两行，优先断在空格/标点处，避免把英文单词从中间劈开。
+    自己插入换行而不是交给 Tk，否则 Tk 按词换行可能把长文件名挤到第三行。"""
+    total = _text_cells(name)
+    if total <= line_budget:
         return name
-    ext = Path(name).suffix
-    head_budget = budget - _text_cells(ext) - 1
-    if head_budget < 4:
-        return name[:max(1, budget - 1)] + "…"
-    kept = []
-    cells = 0
-    for ch in name:
-        w = _text_cells(ch)
-        if cells + w > head_budget:
-            break
-        kept.append(ch)
-        cells += w
-    return "".join(kept) + "…" + ext
+    prefix = 0
+    hard_break = 1
+    best_break = None
+    for i, ch in enumerate(name):
+        if i and prefix <= line_budget and total - prefix <= line_budget:
+            if ch in _CHAT_NAME_BREAK_CHARS or name[i - 1] in _CHAT_NAME_BREAK_CHARS:
+                best_break = i
+        prefix += _text_cells(ch)
+        if prefix <= line_budget:
+            hard_break = i + 1
+    cut = best_break or hard_break
+    return name[:cut].rstrip() + "\n" + name[cut:].lstrip()
+
+
+def _chat_display_name(name: str, wraplength: int) -> str:
+    """文件名最多占两行：超出时截断尾部并保留扩展名，保证所有文件卡片等宽。
+    wraplength 是像素值，12px Segoe UI 下单格约 7px，据此换算出每行的字符预算。"""
+    line_budget = max(10, int(wraplength / 7))
+    if _text_cells(name) <= line_budget:
+        return name
+    budget = line_budget * 2
+    if _text_cells(name) > budget:
+        ext = Path(name).suffix
+        head_budget = budget - _text_cells(ext) - 1
+        if head_budget < 4:
+            ext, head_budget = "", budget - 1
+        kept = []
+        cells = 0
+        for ch in name:
+            w = _text_cells(ch)
+            if cells + w > head_budget:
+                break
+            kept.append(ch)
+            cells += w
+        name = "".join(kept) + "…" + ext
+    return _chat_wrap_name(name, line_budget)
 
 
 _CHAT_INLINE_W = 240
@@ -5058,13 +5084,20 @@ class ServerUI:
     def _on_chat_return(self, event=None):
         if event is not None and (event.state & 0x0001):
             return None
-        if not self._chat_input.get("1.0", "end").strip():
-            return "break"
-        self._send_chat()
+        # 必须始终返回 "break"：_send_chat 一旦抛异常，绑定就算作没处理，
+        # Tk 的 Text 类绑定会继续插入换行，输入框随即被撑成两行。
+        try:
+            if self._chat_input.get("1.0", "end").strip():
+                self._send_chat()
+        except Exception as e:
+            logger.append(f"发送聊天消息失败: {e}", "ERROR")
         return "break"
 
     def _on_chat_ctrl_return(self, event=None):
-        self._send_chat()
+        try:
+            self._send_chat()
+        except Exception as e:
+            logger.append(f"发送聊天消息失败: {e}", "ERROR")
         return "break"
 
     def _on_chat_input_key(self, event=None):
@@ -5104,6 +5137,16 @@ class ServerUI:
         self._chat_send_mode = mode
         try:
             btn.configure(text=_CHAT_SEND_FILE_LABEL if empty else _CHAT_SEND_TEXT_LABEL)
+        except Exception:
+            pass
+
+    def _chat_set_hint(self, text: str):
+        """聊天页的一次性结果提示走底部状态栏，不在聊天区新增任何控件。"""
+        label = getattr(self, "status_label", None)
+        if label is None:
+            return
+        try:
+            label.configure(text=text[:60])
         except Exception:
             pass
 
