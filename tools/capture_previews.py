@@ -9,17 +9,20 @@ release.py 在发布前会自动调用；也可单独运行：
 from __future__ import annotations
 
 import ctypes
+import http.server
+import io
 import os
 import re
 import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from ctypes import wintypes
 from pathlib import Path
 
-from PIL import Image, ImageGrab
+from PIL import Image, ImageDraw, ImageGrab
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO_ROOT))
@@ -191,14 +194,53 @@ def _find_browser() -> str:
     return ""
 
 
+def _serve_wrapper(html: str) -> tuple[http.server.ThreadingHTTPServer, int]:
+    """把外壳页挂到 127.0.0.1 上，让 iframe 与被截图页面同站。
+
+    外壳页放在 file:// 上时，iframe 指向 http://127.0.0.1 就属于跨站，Chromium 会把它放进
+    独立渲染进程，--virtual-time-budget 推不动它：截图时内页 JS 还没跑完，聊天记录和文件
+    列表全是空的、#files 也不会生效。同站 iframe 共用一个进程，虚拟时间才会一起推进。
+    """
+    body = html.encode("utf-8")
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *args) -> None:
+            pass
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    return server, server.server_address[1]
+
+
 def _capture_web_page(url: str, target: Path, viewport: tuple[int, int]) -> tuple[int, int]:
-    """用无头浏览器截网页端；virtual-time-budget 让页面把消息和缩略图都拉完再拍。"""
+    """用无头浏览器截网页端；virtual-time-budget 让页面把消息和缩略图都拉完再拍。
+
+    Windows 上新无头窗口有最小宽度（约 500px）：--window-size 小于它时页面按最小宽度排版、
+    截图却按请求尺寸裁，右侧头像和昵称会被切掉。所以套一层固定宽度的 iframe——iframe 的
+    视口就是请求尺寸，媒体查询跟着它走，截图后再按 iframe 尺寸裁回来。
+    """
     browser = _find_browser()
     if not browser:
         raise RuntimeError("未找到 Edge/Chrome")
-    if target.exists():
-        target.unlink()
     target.parent.mkdir(parents=True, exist_ok=True)
+    width, height = viewport
+    stage = TMP_DIR / ("web_" + target.stem + ".png")
+    html = (
+        "<!doctype html><html><head><meta charset='utf-8'>"
+        "<style>html,body{margin:0;padding:0;background:#fff;overflow:hidden}</style>"
+        "</head><body>"
+        f"<iframe src='{url}' style='border:0;display:block;"
+        f"width:{width}px;height:{height}px'></iframe>"
+        "</body></html>"
+    )
+    server, wrapper_port = _serve_wrapper(html)
     profile = TMP_DIR / ("browser_" + target.stem)
     args = [
         browser,
@@ -210,21 +252,28 @@ def _capture_web_page(url: str, target: Path, viewport: tuple[int, int]) -> tupl
         "--disable-extensions",
         "--disable-sync",
         f"--user-data-dir={profile}",
-        f"--window-size={viewport[0]},{viewport[1]}",
+        f"--window-size={width + 60},{height + 60}",
         "--virtual-time-budget=5000",
-        f"--screenshot={target}",
-        url,
+        f"--screenshot={stage}",
+        f"http://127.0.0.1:{wrapper_port}/",
     ]
-    subprocess.run(
-        args, timeout=90, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
-    )
-    if not target.is_file():
+    try:
+        subprocess.run(
+            args, timeout=90, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
+        )
+    finally:
+        server.shutdown()
+        server.server_close()
+    if not stage.is_file():
         raise RuntimeError("浏览器没有生成截图文件")
-    with Image.open(target) as img:
-        size = img.size
+    with Image.open(stage) as img:
         if _looks_blank(img):
             raise RuntimeError("截图内容为空")
-    return size
+        shot = img.convert("RGB").crop((0, 0, width, height))
+    if _looks_blank(shot):
+        raise RuntimeError("截图内容为空")
+    shot.save(target, "PNG", optimize=True)
+    return shot.size
 
 
 def _capture_web(stage: Path) -> list[tuple[str, tuple[int, int]]]:
@@ -233,7 +282,6 @@ def _capture_web(stage: Path) -> list[tuple[str, tuple[int, int]]]:
     桌面截图要在 Tk 主循环里跑，而无头浏览器从 Tk 回调里拉起来会让整个进程被系统
     直接杀掉（退出码 0xCFFFFFFF），所以网页端挪到建窗之前单独完成。
     """
-    import threading
     import uvicorn
 
     shots: list[tuple[str, tuple[int, int]]] = []
@@ -363,6 +411,20 @@ class _CaptureJob:
         print(f"[OK] pic/{name} {label} {size[0]}x{size[1]}")
 
 
+def _seed_web_device() -> None:
+    """网页端顶栏的昵称与头像读自 devices.json；不种一份预览图里就只有裸 IP + 默认图案。"""
+    ip = "127.0.0.1"
+    app.app_state.devices.set_name(ip, "小王的手机")
+    art = Image.new("RGB", (256, 256), (58, 156, 172))
+    draw = ImageDraw.Draw(art)
+    draw.ellipse((52, 58, 100, 106), fill=(255, 255, 255))
+    draw.ellipse((156, 58, 204, 106), fill=(255, 255, 255))
+    draw.arc((60, 100, 196, 206), 25, 155, fill=(255, 255, 255), width=14)
+    buf = io.BytesIO()
+    art.save(buf, "PNG")
+    app.app_state.devices.set_avatar(ip, buf.getvalue())
+
+
 def main() -> int:
     tmp_dir = TMP_DIR
     ui = None
@@ -374,8 +436,7 @@ def main() -> int:
         work_dir.mkdir(parents=True, exist_ok=True)
         config.save_directory = str(work_dir)
         app.app_state.config = config
-
-        from PIL import ImageDraw
+        _seed_web_device()
 
         batch = "preview-batch"
         demo_files = []
