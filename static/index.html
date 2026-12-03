@@ -1273,7 +1273,6 @@
                     <button class="btn" id="chatSendBtn" data-mode="file" onclick="onSendBtnClick()"
                             title="发送文件到主机">＋</button>
                 </div>
-                <span id="chatSendStatus" style="color:var(--text-secondary);font-size:12px;margin-top:4px;"></span>
             </div>
 
             <div id="download" class="tab-content">
@@ -1346,6 +1345,7 @@
         let _chatMessages = [];
         let _chatMaxId = 0;
         let _chatStateRevision = -1;
+        let _chatPending = [];
         let _chatProfileAt = 0;
 
         // 昵称/头像变更很低频，没必要每轮轮询都拉两份 profile：按时间门控，
@@ -1439,26 +1439,12 @@
             });
         }
 
-        function showChatStatus(text, ok) {
-            const status = document.getElementById('chatSendStatus');
-            if (!status) return;
-            status.textContent = text;
-            status.style.color = ok ? '#27ae60' : '#e74c3c';
-            if (showChatStatus._timer) clearTimeout(showChatStatus._timer);
-            showChatStatus._timer = setTimeout(function () { status.textContent = ''; }, 2000);
-        }
-
         function copyChatText(text, btn) {
             copyTextToClipboard(text).then(function (ok) {
-                if (ok) {
-                    showChatStatus('已复制到剪贴板', true);
-                    if (btn) {
-                        const old = btn.textContent;
-                        btn.textContent = '已复制';
-                        setTimeout(function () { btn.textContent = old; }, 1200);
-                    }
-                } else {
-                    showChatStatus('复制失败，请长按或拖选文字后手动复制', false);
+                if (ok && btn) {
+                    const old = btn.textContent;
+                    btn.textContent = '已复制';
+                    setTimeout(function () { btn.textContent = old; }, 1200);
                 }
             });
         }
@@ -1540,7 +1526,7 @@
             col.appendChild(meta);
             const name = (m.file && m.file.name) || '';
             const ext = name.split('.').pop().toLowerCase();
-            const broken = !!(m.file && (m.file.deleted || m.file.error));
+            const broken = !!(m.file && (m.file.deleted || m.file.error || m.file.pending));
             if (name && !broken && _CHAT_THUMB_EXTS.includes(ext)) {
                 const img = document.createElement('img');
                 img.className = 'chat-inline-img';
@@ -1624,12 +1610,13 @@
             const name = m.file.name;
             const deleted = !!m.file.deleted;
             const error = m.file.error || '';
+            const pending = !!m.file.pending;'';
             const row = document.createElement('div');
             row.className = 'chat-file-row';
             const thumb = document.createElement('div');
             thumb.className = 'chat-file-thumb';
             const ext = name.split('.').pop().toLowerCase();
-            if (!deleted && !error && _CHAT_THUMB_EXTS.includes(ext)) {
+            if (!pending && !deleted && !error && _CHAT_THUMB_EXTS.includes(ext)) {
                 const img = document.createElement('img');
                 img.src = '/thumbnail/' + encodeURIComponent(name);
                 img.loading = 'lazy';
@@ -1648,11 +1635,17 @@
             nameEl.textContent = name;
             const sizeEl = document.createElement('div');
             sizeEl.className = 'chat-file-size';
-            sizeEl.textContent = formatFileSize(m.file.size || 0)
-                + (error ? ' 失败：' + error : (deleted ? ' 已删除' : ''));
+            if (pending) {
+                sizeEl.dataset.pendingPid = m.pid;
+                sizeEl.textContent = formatFileSize(m.file.size || 0)
+                    + ' 发送中 ' + (m.file.progress || 0) + '%';
+            } else {
+                sizeEl.textContent = formatFileSize(m.file.size || 0)
+                    + (error ? ' 失败：' + error : (deleted ? ' 已删除' : ''));
+            }
             info.appendChild(nameEl);
             info.appendChild(sizeEl);
-            if (!deleted && !error && _CHAT_PREVIEW_EXTS.includes(ext)) {
+            if (!pending && !deleted && !error && _CHAT_PREVIEW_EXTS.includes(ext)) {
                 thumb.style.cursor = 'pointer';
                 thumb.addEventListener('click', function () {
                     previewFile(name, '/preview/' + encodeURIComponent(name));
@@ -1674,7 +1667,7 @@
                     });
                     row.appendChild(retry);
                 }
-            } else if (!deleted) {
+            } else if (!pending && !deleted) {
                 const dl = document.createElement('a');
                 dl.className = 'chat-file-dl';
                 dl.href = '/download/' + encodeURIComponent(name);
@@ -1712,7 +1705,11 @@
                 const batch = f.batch || '';
                 const fkey = chatSenderKey(m);
                 const last = groups[groups.length - 1];
+                const lastMsg = last && last.msgs.length ? last.msgs[last.msgs.length - 1] : null;
+                const lastPending = !!(lastMsg && lastMsg.file && lastMsg.file.pending);
+                // 上传中的卡片不与已落库的卡片合并，否则 pending 消失时会牵动整张卡片重建
                 if (last && last.kind === 'files' && last.sender === fkey
+                    && lastPending === !!f.pending
                     && ts !== null && last.lastTs !== null
                     && ts >= last.lastTs && ts - last.lastTs <= _CHAT_GROUP_GAP) {
                     last.msgs.push(m);
@@ -1740,7 +1737,8 @@
 
                 if (g.kind === 'files' && g.msgs.length > 1) {
                     g.batchKey = 'g' + g.msgs[0].id;
-                    g.expanded = _expandedBatches.has(g.batchKey) || g.msgs.length <= 3;
+                    const anyPending = g.msgs.some(function (m) { return m.file && m.file.pending; });
+                    g.expanded = _expandedBatches.has(g.batchKey) || g.msgs.length <= 3 || anyPending;
                     const deleted = g.msgs.filter(function (m) { return m.file && m.file.deleted; }).length;
                     const errored = g.msgs.filter(function (m) { return m.file && m.file.error; }).length;
                     g.domKey = 'f:' + g.batchKey + ':' + g.msgs.length + ':' + (g.expanded ? 1 : 0)
@@ -1797,6 +1795,7 @@
             const expanded = !!g.expanded;
             const total = g.msgs.reduce(function (s, m) { return s + (m.file.size || 0); }, 0);
             const batches = g.msgs.map(function (m) { return m.file.batch || ''; });
+            const anyPending = g.msgs.some(function (m) { return m.file && m.file.pending; });
             const oneBatch = batches[0] && batches.every(function (b) { return b === batches[0]; });
             if (g.msgs.length > 3) {
                 const head = document.createElement('div');
@@ -1805,7 +1804,7 @@
                 title.className = 'chat-batch-title';
                 title.textContent = (expanded ? '▾ ' : '▸ ') + g.msgs.length + ' 个文件 · ' + formatFileSize(total);
                 head.appendChild(title);
-                if (oneBatch) {
+                if (oneBatch && !anyPending) {
                     const dl = document.createElement('a');
                     dl.className = 'chat-file-dl';
                     dl.href = '/download_all?batch=' + encodeURIComponent(batches[0]);
@@ -1873,9 +1872,32 @@
             box.scrollTop = box.scrollHeight - prevH + prevTop;
         }
 
+        function chatNowStr() {
+            const d = new Date();
+            const p = function (n) { return (n < 10 ? '0' : '') + n; };
+            return d.getFullYear() + '-' + p(d.getMonth() + 1) + '-' + p(d.getDate()) + ' '
+                + p(d.getHours()) + ':' + p(d.getMinutes()) + ':' + p(d.getSeconds());
+        }
+
+        // 上传中的文件只活在内存里：卡片先出现并带进度，落库后由服务端返回的真实卡片接管。
+        // 与主程序端一致，pending 只属于本机，其它设备看不到。
+        function chatPendingMsgs() {
+            return _chatPending.map(function (p) {
+                return {
+                    id: 'p:' + p.pid, pid: p.pid, direction: 'in',
+                    sender: (DEVICE_PROFILE.self_ip || ''),
+                    time: p.time,
+                    file: { name: p.name, size: p.size, batch: p.batch,
+                            pending: true, progress: p.progress || 0 },
+                };
+            });
+        }
+
         function renderChat(messages) {
             const box = document.getElementById('chatBox');
-            if (!messages || !messages.length) {
+            const pendingMsgs = chatPendingMsgs();
+            const source = (messages || []).concat(pendingMsgs);
+            if (!source.length) {
                 if (!box.querySelector('.chat-empty')) {
                     box.innerHTML = '<div class="chat-empty">还没有消息，发送一条试试吧</div>';
                 }
@@ -1887,7 +1909,7 @@
             if (emptyEl) emptyEl.remove();
 
             // 只渲染最近若干条，更早的按需补渲染：500 条一次性铺满 DOM 在手机上明显卡顿
-            const visible = chatSliceFromEnd(messages, _chatRenderLimit);
+            const visible = chatSliceFromEnd(source, _chatRenderLimit);
             const entries = chatRenderEntries(visible);
             const keySet = new Set(entries.map(function (en) { return en.domKey || en.key; }));
             Array.prototype.slice.call(box.querySelectorAll('[data-chat-key]')).forEach(function (row) {
@@ -1911,12 +1933,12 @@
 
             const more = box.querySelector('.chat-more');
             if (more) more.remove();
-            if (messages.length > visible.length) {
+            if (source.length > visible.length) {
                 const wrap = document.createElement('div');
                 wrap.className = 'chat-more';
                 const btn = document.createElement('button');
                 btn.type = 'button';
-                btn.textContent = '加载更早的 ' + (messages.length - visible.length) + ' 条';
+                btn.textContent = '加载更早的 ' + (source.length - visible.length) + ' 条';
                 btn.addEventListener('click', loadOlderChat);
                 wrap.appendChild(btn);
                 box.insertBefore(wrap, box.firstChild);
@@ -2021,35 +2043,22 @@
 
         async function sendChatMessage() {
             const input = document.getElementById('chatInput');
-            const status = document.getElementById('chatSendStatus');
             const text = input.value;
             if (!text.trim()) return;
-            status.textContent = '发送中…';
-            status.style.color = 'var(--text-secondary)';
             try {
                 const resp = await fetch('/api/chat', {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json' },
                     body: JSON.stringify({ text: text })
                 });
-                const data = await resp.json();
                 if (resp.ok) {
                     input.value = '';
                     onChatInputChanged();
-                    status.textContent = '已发送';
-                    status.style.color = '#27ae60';
                     await loadChat();
                     const box = document.getElementById('chatBox');
                     box.scrollTop = box.scrollHeight;
-                    setTimeout(() => { status.textContent = ''; }, 2500);
-                } else {
-                    status.textContent = '发送失败: ' + (data.detail || resp.status);
-                    status.style.color = '#e74c3c';
                 }
-            } catch (e) {
-                status.textContent = '网络错误';
-                status.style.color = '#e74c3c';
-            }
+            } catch (e) {}
         }
 
         const CHAT_POLL_MS = __CHAT_POLL_MS__;
@@ -2364,16 +2373,27 @@
         async function handleFiles(files, retryId) {
             if (!files || files.length === 0) return;
             const list = Array.from(files);
-            const status = document.getElementById('chatSendStatus');
             const batch = newBatchId();
+            const now = chatNowStr();
+            const stamp = Date.now();
+            const pids = list.map(function (f, i) {
+                const pid = 'u' + stamp + '-' + i;
+                _chatPending.push({
+                    pid: pid, name: f.name, size: f.size,
+                    batch: batch, time: now, progress: 0,
+                });
+                return pid;
+            });
+            renderChat(_chatMessages);
+            const startBox = document.getElementById('chatBox');
+            startBox.scrollTop = startBox.scrollHeight;
             let okCount = 0;
             let failCount = 0;
 
             for (let i = 0; i < list.length; i++) {
                 const file = list[i];
                 const rid = (retryId && i === 0) ? retryId : 0;
-                status.style.color = 'var(--text-secondary)';
-                status.textContent = `上传中 ${i + 1}/${list.length}：${file.name} 0%`;
+                const pid = pids[i];
 
                 const ok = await new Promise((resolve) => {
                     const xhr = new XMLHttpRequest();
@@ -2381,10 +2401,15 @@
                         + (rid ? `&replace_id=${rid}` : ''));
                     xhr.setRequestHeader('Content-Type', 'application/octet-stream');
 
+                    // 进度直接写进卡片文字，不重渲染整份列表，否则高频 progress 事件会卡
                     xhr.upload.addEventListener('progress', (e) => {
-                        if (e.lengthComputable) {
-                            const percent = Math.round((e.loaded / e.total) * 100);
-                            status.textContent = `上传中 ${i + 1}/${list.length}：${file.name} ${percent}%`;
+                        if (!e.lengthComputable) return;
+                        const percent = Math.round((e.loaded / e.total) * 100);
+                        const item = _chatPending.find(function (p) { return p.pid === pid; });
+                        if (item) item.progress = percent;
+                        const el = document.querySelector('[data-pending-pid="' + pid + '"]');
+                        if (el) {
+                            el.textContent = formatFileSize(file.size || 0) + ' 发送中 ' + percent + '%';
                         }
                     });
 
@@ -2396,18 +2421,11 @@
                             resolve(true);
                             return;
                         }
-                        const detail = (payload && payload.detail) || '传输失败';
                         if (payload && payload.chat_id) _chatRetryFiles.set(payload.chat_id, file);
-                        status.textContent = `${file.name}：${detail}`;
-                        status.style.color = '#e74c3c';
                         resolve(false);
                     });
 
-                    xhr.addEventListener('error', () => {
-                        status.textContent = `${file.name}：网络错误`;
-                        status.style.color = '#e74c3c';
-                        resolve(false);
-                    });
+                    xhr.addEventListener('error', () => { resolve(false); });
 
                     xhr.send(file);
                 });
@@ -2415,18 +2433,11 @@
                 else failCount++;
             }
 
-            if (okCount) {
-                status.style.color = '#27ae60';
-                status.textContent = `已发送 ${okCount} 个文件`;
-            }
-            if (okCount || failCount) {
-                await loadChat();
-                const box = document.getElementById('chatBox');
-                box.scrollTop = box.scrollHeight;
-            }
-            if (okCount) {
-                setTimeout(() => { status.textContent = ''; }, 2500);
-            }
+            await loadChat();
+            _chatPending = _chatPending.filter(function (p) { return pids.indexOf(p.pid) < 0; });
+            renderChat(_chatMessages);
+            const box = document.getElementById('chatBox');
+            box.scrollTop = box.scrollHeight;
         }
 
         let currentView = 'large';
