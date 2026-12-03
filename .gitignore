@@ -34,6 +34,7 @@ host_avatar.png
 
 # Release
 .gitee_token
+gitee_token
 
 # Build
 build/
