@@ -6,7 +6,7 @@
 版本号由脚本自动决定，无需手动指定：读取 version.txt 的当前版本，再根据上次发布以来的
 提交记录判定递增类型（不兼容变更 → major，新功能 → minor，其余 → patch）。
 
-用法（在项目根目录执行，或直接双击根目录的 release.bat）：
+用法（在项目根目录执行）：
   python tools\release.py                    # 全自动：判定版本 + 打包 + 发布（最常用）
   python tools\release.py --pack-only        # 只打包，不上传（产物在 output 目录）
   python tools\release.py --bump minor       # 强制按指定类型递增（覆盖自动判定）

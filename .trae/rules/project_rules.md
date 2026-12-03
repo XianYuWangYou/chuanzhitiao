@@ -63,7 +63,6 @@ version.txt            版本号唯一来源，打包进 exe
 update.json            发布清单，入库，客户端按 raw URL 拉取
 requirements.txt
 LICENSE  README.md
-release.bat            双击发版入口（调用 tools\release.py）
 .gitee_token           Gitee 私人令牌，gitignore，由 tools\release.py 读写
 static/                网页端静态资源，整体打进 exe 并挂到 /static
   index.html           网页端唯一页面（HTML + CSS + JS 全在里面）

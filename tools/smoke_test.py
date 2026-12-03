@@ -6,7 +6,7 @@
 
 设计原则:
   * 只用标准库 + 项目已有依赖，不引入 pytest / httpx
-  * 全程使用临时目录，跑完后仓库里的 config.json / chat.db 保持原样
+  * 全程使用临时目录，跑完后仓库里的 data/ 保持原样
   * 标为「已知问题」的检查失败不会让退出码非 0，只做提示（修好后请改成硬断言）
 """
 
@@ -81,7 +81,7 @@ class SmokeTest:
 
         # 导入 chuanzhitiao 会立刻创建 AppState 并建工作目录。
         # 用 CZT_CONFIG_DIR 把配置目录整体挪进临时目录，导入过程就不会碰仓库里的
-        # config.json / chat.db，也不会在仓库根建 work/。
+        # data/，也不会在仓库根建 work/。
         os.environ["CZT_CONFIG_DIR"] = str(self.tmp)
 
         import chuanzhitiao as czt
@@ -516,6 +516,47 @@ class SmokeTest:
         assert cfg.cache_limit_value == 0, f"关闭自动清理应折算为 0: {cfg.cache_limit_value}"
         assert cfg.cache_limit_bytes == 0, "上限为 0 时字节数应为 0（不清理）"
 
+    def t_data_layout_migration(self):
+        """旧布局（程序同级散落 config/chat.db/头像/work）应搬进 data/，
+        work 里的文件必须物理搬走，重复执行不能二次搬运"""
+        base = self.tmp / "legacy_base"
+        data = base / "data"
+        (base / "work").mkdir(parents=True)
+        (base / "work" / "old.bin").write_bytes(b"legacy")
+        (base / "config.json").write_text(
+            json.dumps({"save_directory": str(base / "work")}, ensure_ascii=False),
+            encoding="utf-8")
+        (base / "devices.json").write_text("{}", encoding="utf-8")
+        (base / "host_avatar.png").write_bytes(b"png")
+        (base / "device_avatar_abc.png").write_bytes(b"png")
+        (base / "chat.db").write_bytes(b"db")
+
+        self.czt._migrate_legacy_layout(base, data)
+        assert (data / "work" / "old.bin").exists(), "work 文件未物理搬进 data/work"
+        assert (data / "config.json").exists() and not (base / "config.json").exists(), \
+            "config.json 未迁移"
+        assert (data / "devices.json").exists() and (data / "chat.db").exists(), \
+            "设备或聊天数据未迁移"
+        assert (data / "avatars" / "host_avatar.png").exists(), "本机头像未迁进 data/avatars"
+        assert (data / "avatars" / "device_avatar_abc.png").exists(), \
+            "设备头像未迁进 data/avatars"
+
+        self.czt._migrate_legacy_layout(base, data)
+        assert (data / "work" / "old.bin").exists(), "重复迁移改动了已迁移数据"
+
+    def t_host_avatar_path_migration(self):
+        """host_avatar 存绝对路径，图片搬进 data/avatars 后必须重写配置，否则设置页头像变空"""
+        d = self.tmp / "avatar_migrate"
+        (d / "avatars").mkdir(parents=True)
+        (d / "avatars" / "host_avatar.png").write_bytes(b"png")
+        cfg_path = d / "config.json"
+        cfg_path.write_text(json.dumps(
+            {"host_avatar": str(self.tmp / "gone" / "host_avatar.png")}), encoding="utf-8")
+        cfg = self.czt.ConfigManager(str(cfg_path))
+        assert Path(cfg.host_avatar) == d / "avatars" / "host_avatar.png", \
+            f"头像路径未迁移: {cfg.host_avatar}"
+        assert cfg.host_avatar_path() is not None, "迁移后头像文件应可读"
+
     def t_json_atomic_write(self):
         """配置整体覆盖写必须原子；聊天改为逐行落库，不再整份重写 chat_history.json"""
         cfg = self.czt.ConfigManager(str(self.tmp / "atomic_config.json"))
@@ -890,6 +931,9 @@ class SmokeTest:
         profile = json.loads(raw)["profile"]["self"]
         assert profile["avatar"] is True and profile["avatar_url"].startswith("/api/device_avatar/"), \
             f"头像地址异常: {profile}"
+        avatar_file = self.czt.app_state.devices.avatar_path(HOST)
+        assert avatar_file is not None and avatar_file.parent.name == "avatars", \
+            f"设备头像未落在 avatars/ 子目录: {avatar_file}"
         status, hdrs, data = self.req("GET", profile["avatar_url"])
         assert status == 200 and hdrs.get("content-type", "").startswith("image/png"), \
             f"头像读取失败: {status} {hdrs.get('content-type')}"
@@ -979,6 +1023,8 @@ class SmokeTest:
             self.check("失败卡片持久化与重试改写", self.t_chat_failure_record)
             self.check("旧工作目录配置迁移", self.t_config_migrate)
             self.check("旧缓存清理配置迁移", self.t_config_migrate_cache_limit)
+            self.check("运行时数据迁移到 data/", self.t_data_layout_migration)
+            self.check("本机头像路径迁移", self.t_host_avatar_path_migration)
             self.check("配置原子写与聊天落库", self.t_json_atomic_write)
             self.check("旧聊天记录迁移到 SQLite", self.t_chat_json_migration)
             self.check("损坏的聊天库自动重建", self.t_chat_db_corrupt_recovery)

@@ -22,19 +22,9 @@ env/
 Thumbs.db
 
 # Config & Data
-config.json
-chat_history.json
-chat_history.imported.json
-chat.db
-chat.db-wal
-chat.db-shm
-*.corrupt.json
-*.corrupt.db
-devices.json
-device_avatar_*.png
-host_avatar.png
+# 运行时数据（config.json / chat.db / devices.json / avatars / work 全在里面）
+/data/
 /output/
-/work/
 *.log
 
 # Release

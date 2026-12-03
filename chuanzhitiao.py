@@ -93,12 +93,112 @@ def _user_data_dir() -> Path:
     return Path(local) / APP_NAME if local else Path.home() / APP_NAME
 
 
+def _probe_writable(dir_path: Path) -> bool:
+    """真的写一次再删。只判断 mkdir 不够：目录已存在但只读时它照样返回成功。"""
+    try:
+        dir_path.mkdir(parents=True, exist_ok=True)
+        probe = dir_path / ".write_test"
+        probe.write_text("test", encoding="utf-8")
+        probe.unlink()
+        return True
+    except Exception:
+        return False
+
+
+_DATA_DIR: Path | None = None
+
+
 def _config_dir() -> Path:
-    """配置、聊天记录、缓存目录的落点，默认与程序同级。
-    CZT_CONFIG_DIR 只给 tools/capture_previews.py 用：截图要在临时目录里跑，
-    否则 import 模块时模块级 app_state 就会拿真实配置建目录、写日志。"""
+    """运行时数据统一落在程序同级的 data/（打包后是 exe 同级，开发时是仓库根）。
+    data/ 建不出来（装在 Program Files 这类不可写位置）就回退到用户目录；
+    结果必须缓存，否则每次调用都会试写一次盘。
+    CZT_CONFIG_DIR 只给 tools/capture_previews.py / smoke_test.py 用：直接指定落点，
+    不再套一层 data/，截图与测试才不会碰仓库里的真实数据。"""
+    global _DATA_DIR
     override = os.environ.get("CZT_CONFIG_DIR")
-    return Path(override) if override else _app_base_dir()
+    if override:
+        return Path(override)
+    if _DATA_DIR is None:
+        primary = _app_base_dir() / "data"
+        _DATA_DIR = primary if _probe_writable(primary) else _user_data_dir() / "data"
+    return _DATA_DIR
+
+
+_LEGACY_LAYOUT_FILES = (
+    "config.json", "devices.json", "chat_history.json", "chat_history.imported.json",
+    "chat.db", "chat.db-wal", "chat.db-shm", "host_avatar.png",
+)
+
+
+def _migrate_legacy_layout(base=None, data=None):
+    """把散落在程序同级的旧运行时数据搬进 data/，只执行一次。
+
+    work/ 里的文件必须物理搬走：_migrate_save_directory 只改配置指向、不搬文件，
+    光改路径会让历史文件在软件里「消失」而磁盘上还在。config.json 最后搬，
+    中途中断时它还没过去，下次启动会重试整个迁移。新位置已有 config.json
+    就视为迁移完成，避免把用户后来产生的新数据覆盖回旧文件。"""
+    if base is None and data is None and os.environ.get("CZT_CONFIG_DIR"):
+        return
+    base = Path(base) if base is not None else _app_base_dir()
+    data = Path(data) if data is not None else _config_dir()
+    try:
+        if data.resolve() == base.resolve():
+            return
+    except OSError:
+        return
+    if (data / "config.json").exists():
+        return
+    legacy_files = [base / name for name in _LEGACY_LAYOUT_FILES]
+    legacy_avatars = sorted(base.glob("device_avatar_*.png"))
+    legacy_work = base / "work"
+    if not any(p.exists() for p in legacy_files) and not legacy_avatars \
+            and not legacy_work.is_dir():
+        return
+
+    avatars_dir = data / "avatars"
+    try:
+        avatars_dir.mkdir(parents=True, exist_ok=True)
+    except Exception as e:
+        logger.append(f"创建 {avatars_dir} 失败，暂不迁移: {e}", "ERROR")
+        return
+
+    moved = 0
+    if legacy_work.is_dir():
+        target = data / "work"
+        try:
+            target.mkdir(parents=True, exist_ok=True)
+        except Exception as e:
+            logger.append(f"创建 {target} 失败，暂不迁移: {e}", "ERROR")
+            return
+        for p in legacy_work.iterdir():
+            if not p.is_file():
+                continue
+            try:
+                shutil.move(str(p), str(target / p.name))
+                moved += 1
+            except Exception as e:
+                logger.append(f"迁移缓存文件 {p.name} 失败: {e}", "WARN")
+
+    for p in legacy_avatars:
+        try:
+            shutil.move(str(p), str(avatars_dir / p.name))
+            moved += 1
+        except Exception as e:
+            logger.append(f"迁移头像 {p.name} 失败: {e}", "WARN")
+
+    for p in legacy_files:
+        if not p.exists():
+            continue
+        dest = (avatars_dir if p.name == "host_avatar.png" else data) / p.name
+        if dest.exists():
+            continue
+        try:
+            shutil.move(str(p), str(dest))
+            moved += 1
+        except Exception as e:
+            logger.append(f"迁移 {p.name} 失败: {e}", "WARN")
+
+    logger.append(f"运行时数据已迁移到 {data}（{moved} 个文件）", "INFO")
 
 
 def _derive_app_version() -> str:
@@ -382,14 +482,16 @@ class ConfigManager:
         self._migrate_save_directory(config)
         self._migrate_cache_limit(config)
         self._migrate_legacy_keys(config)
+        self._migrate_host_avatar_path(config)
         return config
 
     def _migrate_save_directory(self, config: dict):
-        """旧版允许自定义工作目录，新版固定为 work/。只改配置指向，不搬文件：
-        旧值可能是 E:\\图片 这类通用目录，动它的内容才是事故。
+        """旧版允许自定义工作目录，新版固定为 data/work。只改配置指向，不搬文件：
+        旧值可能是 E:\\图片 这类通用目录，动它的内容才是事故（旧布局的 work/
+        由 _migrate_legacy_layout 在配置加载前物理搬走）。
         用户目录回退值要放行，否则每次启动都会「迁移 → 不可写 → 回退」来回写盘。"""
         default_dir = str(_config_dir() / "work")
-        allowed = (default_dir, str(_user_data_dir() / "work"))
+        allowed = (default_dir, str(_user_data_dir() / "data" / "work"))
         current = config.get("save_directory") or ""
         try:
             same = os.path.normcase(os.path.abspath(current)) in {
@@ -427,6 +529,22 @@ class ConfigManager:
         for legacy in ("max_file_size_mb", "save_text_as_file"):
             if config.pop(legacy, None) is not None:
                 self._migrated = True
+
+    def _migrate_host_avatar_path(self, config: dict):
+        """host_avatar 存的是绝对路径。旧布局把图片放在程序同级，迁进 data/avatars
+        后旧路径失效，不重写配置的话设置页头像会突然变空。"""
+        value = (config.get("host_avatar") or "").strip()
+        if not value:
+            return
+        try:
+            if Path(value).is_file():
+                return
+        except Exception:
+            return
+        target = Path(self.config_file).parent / "avatars" / "host_avatar.png"
+        if target.is_file():
+            config["host_avatar"] = str(target)
+            self._migrated = True
 
     def _default_config(self) -> dict:
         return {
@@ -767,6 +885,7 @@ class DeviceStore:
     def __init__(self, config_dir):
         self._dir = Path(config_dir)
         self._path = self._dir / "devices.json"
+        self._avatars_dir = self._dir / "avatars"
         self._lock = threading.Lock()
         self._devices: dict = {}
         self._load()
@@ -792,9 +911,10 @@ class DeviceStore:
         _atomic_write_json(self._path, self._devices, indent=2)
 
     def _avatar_file(self, ip: str) -> Path:
-        """IP 可能是 IPv6（带冒号），且会出现在 URL 里，直接用哈希当文件名最省事。"""
+        """IP 可能是 IPv6（带冒号），且会出现在 URL 里，直接用哈希当文件名最省事。
+        头像数量无界，统一收进 data/avatars/，不在 data/ 根上散落。"""
         digest = hashlib.sha1((ip or "").encode("utf-8")).hexdigest()[:16]
-        return self._dir / ("device_avatar_%s.png" % digest)
+        return self._avatars_dir / ("device_avatar_%s.png" % digest)
 
     def name(self, ip: str) -> str:
         info = self._devices.get(ip or "")
@@ -824,7 +944,7 @@ class DeviceStore:
                            mode="RGBA", crop=True)
         target = self._avatar_file(ip)
         tmp = target.with_name(target.name + ".tmp")
-        self._dir.mkdir(parents=True, exist_ok=True)
+        self._avatars_dir.mkdir(parents=True, exist_ok=True)
         im.save(tmp, "PNG")
         os.replace(tmp, target)
         with self._lock:
@@ -1429,7 +1549,7 @@ class AppState:
             logger.append(f"工作目录已就绪: {save_dir}", "INFO")
         except Exception as e:
             logger.append(f"工作目录 {save_dir} 不可写（{e}），改用用户目录", "WARN")
-            fallback_dir = str(_user_data_dir() / "work")
+            fallback_dir = str(_user_data_dir() / "data" / "work")
             self.config.save_directory = fallback_dir
             os.makedirs(fallback_dir, exist_ok=True)
         self._check_cache_drive()
@@ -1447,6 +1567,7 @@ class AppState:
 # FastAPI 应用
 # ============================================================
 
+_migrate_legacy_layout()
 app_state = AppState()
 
 def _patch_ctkfont():
@@ -4992,7 +5113,9 @@ class ServerUI:
             return
         try:
             im = _decode_image(path, (256, 256), mode="RGBA", crop=True)
-            target = _config_dir() / "host_avatar.png"
+            target_dir = _config_dir() / "avatars"
+            target_dir.mkdir(parents=True, exist_ok=True)
+            target = target_dir / "host_avatar.png"
             im.save(target, "PNG")
             app_state.config.host_avatar = str(target)
         except Exception as e:

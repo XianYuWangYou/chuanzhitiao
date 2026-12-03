@@ -1263,7 +1263,7 @@
 
             <div id="chat" class="tab-content active">
                 <div class="chat-box" id="chatBox">
-                    <div class="chat-empty">还没有消息，发送一条试试吧</div>
+                    <div class="chat-empty">同一 Wi-Fi 下的设备都能看到这里，发消息或选文件即可互传</div>
                 </div>
 
                 <div class="chat-input-bar">
@@ -1899,7 +1899,7 @@
             const source = (messages || []).concat(pendingMsgs);
             if (!source.length) {
                 if (!box.querySelector('.chat-empty')) {
-                    box.innerHTML = '<div class="chat-empty">还没有消息，发送一条试试吧</div>';
+                    box.innerHTML = '<div class="chat-empty">同一 Wi-Fi 下的设备都能看到这里，发消息或选文件即可互传</div>';
                 }
                 _chatMessages = [];
                 return;
