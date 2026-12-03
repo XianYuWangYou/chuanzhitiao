@@ -860,6 +860,9 @@ class DeviceStore:
                 with self._lock:
                     if ip in self._devices:
                         self._devices[ip]["avatar"] = False
+                        if not self._devices[ip]["name"]:
+                            self._devices.pop(ip, None)
+                        self._save()
                 info["avatar"] = False
             url = ""
             if path is not None:
@@ -879,6 +882,9 @@ class DeviceStore:
 class AppState:
 
     CHAT_LIMIT = 500
+    # 条数上限之外再给文本总量设一道闸：500 条 × 32 KB 最坏能到 16MB，而每条消息
+    # 都要重写整份 chat_history.json，一次写入就能让事件循环和 GUI 卡上百毫秒。
+    CHAT_TEXT_BUDGET_CHARS = 4 * 1024 * 1024
 
     def __init__(self):
         self.config = ConfigManager()
@@ -986,8 +992,27 @@ class AppState:
         self.chat_revision += 1
         _atomic_write_json(self._chat_file(), self.chat_messages)
 
+    def chat_snapshot(self) -> list[dict]:
+        """返回消息的浅层副本（含 file 子字典）。路由拿到列表后是在锁外做 JSON
+        编码的，若此时清理线程正给 file 加 deleted 键，编码器会撞上
+        「dictionary changed size during iteration」直接 500。"""
+        with self._chat_lock:
+            out = []
+            for m in self.chat_messages:
+                item = dict(m)
+                f = m.get("file")
+                if isinstance(f, dict):
+                    item["file"] = dict(f)
+                out.append(item)
+            return out
+
     def _append_chat(self, direction: str, text: str, file: dict | None = None,
                      sender: str = "", time: str = "") -> dict:
+        # 兜底截断：网页端已在入口按 _TEXT_MAX_CHARS 拒绝，桌面端直接粘贴的超长文本
+        # 走这里；每条消息都会重写整份 chat_history.json，不能放任 MB 级文本。
+        if text and len(text) > _TEXT_MAX_CHARS:
+            logger.append(f"消息过长（{len(text)} 字符），已截断到 {_TEXT_MAX_CHARS}", "WARN")
+            text = text[:_TEXT_MAX_CHARS]
         entry = {
             "id": self._next_chat_id,
             "direction": direction,
@@ -1001,12 +1026,19 @@ class AppState:
             entry["file"] = file
         self._next_chat_id += 1
         self.chat_messages.append(entry)
+        dropped = 0
         if len(self.chat_messages) > self.CHAT_LIMIT:
-            dropped = len(self.chat_messages) - self.CHAT_LIMIT
+            dropped += len(self.chat_messages) - self.CHAT_LIMIT
             del self.chat_messages[:dropped]
+        total_chars = sum(len(m.get("text") or "") for m in self.chat_messages)
+        while total_chars > self.CHAT_TEXT_BUDGET_CHARS and self.chat_messages:
+            head = self.chat_messages.pop(0)
+            total_chars -= len(head.get("text") or "")
+            dropped += 1
+        if dropped:
             # 静默截断会让用户以为记录丢了却找不到原因，至少留一条日志。
             logger.append(
-                f"聊天记录超过 {self.CHAT_LIMIT} 条上限，已丢弃最早的 {dropped} 条", "WARN")
+                f"聊天记录超出上限，已丢弃最早的 {dropped} 条", "WARN")
         self._save_chat()
         return entry
 
@@ -1621,7 +1653,8 @@ async def upload_file(request: Request, files: list[UploadFile] = File(...)):
 @app.get("/api/files")
 async def get_files():
     save_dir = app_state.save_directory
-    files = list_save_directory_files(save_dir)
+    # 每个文件一次 isfile + stat，目录大时是几毫秒到几十毫秒的阻塞；网页端每 2 秒拉一次
+    files = await run_in_threadpool(list_save_directory_files, save_dir)
     batches = app_state.file_batches()
     for f in files:
         f["batch"] = batches.get(f["name"], "")
@@ -1853,13 +1886,17 @@ async def set_view_mode(request: Request):
     logger.append(f"视图模式已更改为: {view}", "INFO")
     return {"status": "ok", "view": app_state.config.view_mode}
 
-_TEXT_MAX_CHARS = 1024 * 1024
+_TEXT_MAX_CHARS = 32 * 1024
 
 
 async def _handle_incoming_text(text: str, sender: str = "") -> dict:
     """设备 → 主机：记入聊天并通知桌面端。文本本身已由 chat_history.json 持久化，
-    工作目录只当缓存，再落一份 .txt 只会在文件列表里制造噪音。"""
-    text = text[:_TEXT_MAX_CHARS]
+    工作目录只当缓存，再落一份 .txt 只会在文件列表里制造噪音。
+    单条上限 32 KB：每条消息都要重写整份 chat_history.json，MB 级文本会让发一条
+    消息卡好几秒，超限直接拒绝比静默截断更容易让用户发现。"""
+    if len(text) > _TEXT_MAX_CHARS:
+        raise HTTPException(
+            status_code=413, detail=f"消息过长，单条上限 {_TEXT_MAX_CHARS // 1024} KB")
 
     entry = app_state.record_incoming_chat(text, sender=sender)
     preview = text if len(text) <= 40 else text[:40] + "…"
@@ -1894,8 +1931,9 @@ async def get_chat(since_id: int = 0):
     客户端重建卡片；每 3 次轮询做一次自愈，把外部删除的文件标记为已删除。"""
     app_state.chat_poll_tick += 1
     if app_state.chat_poll_tick % 3 == 0:
-        app_state._heal_chat_file_refs()
-    msgs = app_state.chat_messages
+        # 自愈要扫一遍工作目录，不能占着事件循环；轮询一多就会把其它请求一起拖慢
+        await run_in_threadpool(app_state._heal_chat_file_refs)
+    msgs = app_state.chat_snapshot()
     max_id = msgs[-1]["id"] if msgs else 0
     rev = app_state.chat_revision
     srev = app_state.chat_state_revision
@@ -1908,6 +1946,17 @@ async def get_chat(since_id: int = 0):
         "reset": max_id < since_id,
         "revision": rev,
         "state_revision": srev,
+    }
+
+@app.get("/api/chat/head")
+async def get_chat_head():
+    """只返回最新 id，供网页端在文件列表页轻量判断是否有新纸条（未读小红点），
+    避免为了一个数字把整份聊天记录拉下来。"""
+    msgs = app_state.chat_messages
+    return {
+        "max_id": msgs[-1]["id"] if msgs else 0,
+        "revision": app_state.chat_revision,
+        "state_revision": app_state.chat_state_revision,
     }
 
 # ============================================================
@@ -2044,7 +2093,11 @@ def list_save_directory_files(save_dir: str) -> list[dict]:
     for filename in os.listdir(save_dir):
         filepath = os.path.join(save_dir, filename)
         if os.path.isfile(filepath) and not filename.startswith('.'):
-            stat = os.stat(filepath)
+            try:
+                stat = os.stat(filepath)
+            except OSError:
+                # isfile 与 stat 之间文件可能被缓存清理线程删掉，跳过即可
+                continue
             ext = os.path.splitext(filename)[1].lower()
             entry = {
                 "name": filename,
@@ -3789,6 +3842,7 @@ class ServerUI:
         self._chat_pending: dict[str, dict] = {}
         self._chat_pending_seq = 0
         self._chat_heal_tick = 0
+        self._chat_heal_busy = False
         self._chat_menu = None
         self._chat_open_guard = None
         self._chat_input_height = _CHAT_INPUT_MIN_H
@@ -4188,10 +4242,27 @@ class ServerUI:
             self._retry_chat_inline()
             self._chat_heal_tick += 1
             if self._chat_heal_tick % 3 == 0:
-                app_state._heal_chat_file_refs()
+                self._heal_chat_async()
             self._refresh_chat_ui()
         finally:
             self.root.after(1500, self._chat_tick)
+
+    def _heal_chat_async(self):
+        """自愈要 os.listdir 工作目录，缺文件时还会整份重写聊天记录。放在 Tk 主线程
+        上跑，文件一多就会周期性顿一下；丢到后台线程，结果只改数据不碰控件。"""
+        if self._chat_heal_busy:
+            return
+        self._chat_heal_busy = True
+
+        def _worker():
+            try:
+                app_state._heal_chat_file_refs()
+            except Exception as e:
+                logger.append(f"聊天文件自愈异常: {e}", "WARN")
+            finally:
+                self._chat_heal_busy = False
+
+        threading.Thread(target=_worker, daemon=True).start()
 
     def _refresh_chat_ui(self):
         msgs = app_state.chat_messages

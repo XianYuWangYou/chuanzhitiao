@@ -221,7 +221,9 @@ class SmokeTest:
         for marker in ("chat-time-sep", "chat-text-toggle", "chat-inline-img",
                        "chatRenderEntries", "_chatExpandedTexts", "toggleChatBatch",
                        "chatSendBtn", "autoGrowChatInput",
-                       "retryChatFile", "state_revision"):
+                       "retryChatFile", "state_revision",
+                       "refreshChatProfiles", "pollChatUnread", "loadOlderChat",
+                       "chatSliceFromEnd", "seedChatMaxId", "chatMerge"):
             assert marker in text, f"首页缺少聊天交互实现: {marker}"
 
     def t_static_pdfjs(self):
@@ -313,6 +315,9 @@ class SmokeTest:
         status, _, _ = self.jreq("POST", "/api/chat", {"text": "   "})
         assert status == 400, f"空白纸条应返回 400，实际 {status}"
 
+        status, payload, _ = self.jreq("POST", "/api/chat", {"text": "x" * (33 * 1024)})
+        assert status == 413, f"超长纸条应返回 413，实际 {status}: {payload}"
+
     def t_delete(self):
         status, payload, _ = self.jreq("DELETE", "/files/notes.txt")
         assert status == 200, f"删除返回 {status}: {payload}"
@@ -338,6 +343,11 @@ class SmokeTest:
         assert isinstance(payload.get("state_revision"), int), \
             f"聊天接口缺少 state_revision 字段，网页端无法感知删除/重试改写: {payload}"
 
+        status, head, _ = self.jreq("GET", "/api/chat/head")
+        assert status == 200, f"未读轻量接口返回 {status}"
+        assert head.get("max_id") == max_id, f"未读轻量接口 max_id 不一致: {head} vs {max_id}"
+        assert isinstance(head.get("state_revision"), int), f"未读轻量接口缺少 state_revision: {head}"
+
         status, payload, _ = self.jreq("GET", f"/api/chat?since_id={max_id}")
         assert payload["messages"] == [], f"无新消息时增量拉取应为空: {payload}"
 
@@ -352,6 +362,19 @@ class SmokeTest:
         assert payload["reset"] is True, f"清空聊天后未返回 reset 标记: {payload}"
         assert payload["messages"] == [], f"清空后不应再返回历史消息: {payload}"
         assert payload["max_id"] == 0, f"清空后 id 未从 0 重新开始: {payload}"
+
+    def t_chat_snapshot_isolated(self):
+        """接口拿到的是快照：清理线程事后给 file 加 deleted，不能污染已返回的数据"""
+        st = self.czt.app_state
+        with st._chat_lock:
+            entry = st._append_chat("in", "快照测试", {"name": "snap.bin", "size": 1})
+        # chat_snapshot() 内部自己会加 _chat_lock，不能套在外层锁里调用
+        snap = st.chat_snapshot()
+        target = next(m for m in snap if m["id"] == entry["id"])
+        with st._chat_lock:
+            entry["file"]["deleted"] = True
+        assert target["file"].get("deleted") is None, "快照与原始消息共享了 file 字典"
+        st.clear_chat()
 
     def t_cache_clean(self):
         """超容量上限时从最旧的文件开始删并标记引用失效；上限为 0 时一个都不删"""
@@ -861,6 +884,7 @@ class SmokeTest:
             self.check("删除文件", self.t_delete)
             self.check("聊天附件消息", self.t_chat_file_message)
             self.check("聊天增量拉取", self.t_chat_incremental)
+            self.check("聊天快照与原始数据隔离", self.t_chat_snapshot_isolated)
             self.check("路径穿越防护", self.t_traversal)
             self.check("流式上传超限拒绝", self.t_too_large_stream)
             self.check("multipart 上传超限拒绝", self.t_too_large_multipart)

@@ -263,12 +263,24 @@
             margin-bottom: 8px;
         }
         .tab {
+            position: relative;
             padding: 10px 16px;
             cursor: pointer;
             font-size: 13px;
             color: var(--text-secondary);
             border-bottom: 2px solid transparent;
             transition: all 0.15s;
+        }
+        .tab-dot {
+            display: none;
+            position: absolute;
+            top: 7px;
+            right: 7px;
+            width: 6px;
+            height: 6px;
+            border-radius: 50%;
+            background: #e5484d;
+            pointer-events: none;
         }
         .tab:hover {
             color: var(--text-primary);
@@ -1092,6 +1104,20 @@
             -webkit-user-select: none;
             user-select: none;
         }
+        .chat-more {
+            display: flex;
+            justify-content: center;
+        }
+        .chat-more button {
+            padding: 2px 10px;
+            border-radius: 8px;
+            border: none;
+            background: var(--chat-pill);
+            color: var(--text-secondary);
+            font-size: 11px;
+            cursor: pointer;
+        }
+        .chat-more button:hover { color: var(--text-primary); }
         .chat-inline-img {
             display: block;
             max-width: 220px;
@@ -1231,7 +1257,7 @@
         
         <div class="card">
             <div class="tabs">
-                <div class="tab active" onclick="switchTab('chat', event)">聊天</div>
+                <div class="tab active" onclick="switchTab('chat', event)">聊天<span class="tab-dot" id="chatTabDot"></span></div>
                 <div class="tab" onclick="switchTab('download', event)">文件列表</div>
             </div>
 
@@ -1305,19 +1331,58 @@
                 document.querySelector(`.tab[onclick*="${tabName}"]`).classList.add('active');
             }
             document.getElementById(tabName).classList.add('active');
+
+            if (tabName === 'chat') setChatUnread(false);
             
             if (tabName === 'download') {
                 loadFileList();
             } else if (tabName === 'chat') {
                 loadChat();
+                refreshChatProfiles(true);
                 onChatInputChanged();
             }
         }
 
         let _chatMessages = [];
         let _chatMaxId = 0;
-        let _chatRevision = -1;
         let _chatStateRevision = -1;
+        let _chatProfileAt = 0;
+
+        // 昵称/头像变更很低频，没必要每轮轮询都拉两份 profile：按时间门控，
+        // 稳态下聊天页请求数从 3 个降到约 1.4 个。用时间而不是次数是因为
+        // 轮询间隔可配（1~30 秒），按次数计在长间隔下会变成几分钟才刷一次。
+        const CHAT_PROFILE_INTERVAL_MS = 10000;
+
+        function refreshChatProfiles(force) {
+            const now = Date.now();
+            if (!force && now - _chatProfileAt < CHAT_PROFILE_INTERVAL_MS) return;
+            _chatProfileAt = now;
+            refreshHostProfile();
+            refreshDeviceProfile();
+        }
+
+        function setChatUnread(show) {
+            const dot = document.getElementById('chatTabDot');
+            if (dot) dot.style.display = show ? 'block' : 'none';
+        }
+
+        async function pollChatUnread() {
+            try {
+                const resp = await fetch('/api/chat/head');
+                const data = await resp.json();
+                if ((data.max_id || 0) > _chatMaxId) setChatUnread(true);
+            } catch (e) {}
+        }
+
+        // 直接以 #files 打开时不会走 loadChat，_chatMaxId 还是 0；不先对齐基准的话
+        // 首次轮询会把历史消息全当成新消息，一进文件页就亮红点。
+        async function seedChatMaxId() {
+            try {
+                const resp = await fetch('/api/chat/head');
+                const data = await resp.json();
+                if ((data.max_id || 0) > _chatMaxId) _chatMaxId = data.max_id;
+            } catch (e) {}
+        }
 
         function fallbackCopy(text) {
             let holder = null;
@@ -1399,7 +1464,7 @@
         }
 
         function createChatTextGroup(g) {
-            const out = g.msgs[0].direction === 'in';
+            const out = chatIsMine(g.msgs[0]);
             const row = document.createElement('div');
             row.className = 'chat-msg ' + (out ? 'out' : 'in');
             row.dataset.chatKey = g.domKey;
@@ -1462,7 +1527,7 @@
         }
 
         function createChatFileMsg(m) {
-            const out = m.direction === 'in';
+            const out = chatIsMine(m);
             const row = document.createElement('div');
             row.className = 'chat-msg ' + (out ? 'out' : 'in');
             row.dataset.chatKey = m.domKey;
@@ -1714,7 +1779,7 @@
         }
 
         function createChatFilesCard(g) {
-            const out = g.msgs[0].direction === 'in';
+            const out = chatIsMine(g.msgs[0]);
             const row = document.createElement('div');
             row.className = 'chat-msg ' + (out ? 'out' : 'in');
             row.dataset.chatKey = g.domKey;
@@ -1778,6 +1843,36 @@
             return box.scrollHeight - box.scrollTop - box.clientHeight < 80;
         }
 
+        const _CHAT_RENDER_STEP = 60;
+        let _chatRenderLimit = _CHAT_RENDER_STEP;
+
+        // 按条数切窗口会把连续发送的同一组消息从中间截断，顶部凭空多出一组头像和时间条。
+        // 所以从切片起点向前回溯到该分组的首条；允许略微超过渲染上限，组不能被劈开。
+        function chatSliceFromEnd(messages, limit) {
+            let start = Math.max(0, messages.length - limit);
+            if (start === 0) return messages;
+            const groups = groupChat(messages);
+            let idx = 0;
+            for (let i = 0; i < groups.length; i++) {
+                const len = groups[i].msgs.length;
+                if (start < idx + len) return messages.slice(idx);
+                idx += len;
+            }
+            return messages.slice(start);
+        }
+
+        function loadOlderChat() {
+            const box = document.getElementById('chatBox');
+            if (!_chatMessages.length) return;
+            if (chatSliceFromEnd(_chatMessages, _chatRenderLimit).length >= _chatMessages.length) return;
+            const prevH = box.scrollHeight;
+            const prevTop = box.scrollTop;
+            _chatRenderLimit += _CHAT_RENDER_STEP;
+            renderChat(_chatMessages);
+            // 补渲染后保持视口停留在原来那条消息上，否则会突然跳回顶部
+            box.scrollTop = box.scrollHeight - prevH + prevTop;
+        }
+
         function renderChat(messages) {
             const box = document.getElementById('chatBox');
             if (!messages || !messages.length) {
@@ -1791,7 +1886,9 @@
             const emptyEl = box.querySelector('.chat-empty');
             if (emptyEl) emptyEl.remove();
 
-            const entries = chatRenderEntries(messages);
+            // 只渲染最近若干条，更早的按需补渲染：500 条一次性铺满 DOM 在手机上明显卡顿
+            const visible = chatSliceFromEnd(messages, _chatRenderLimit);
+            const entries = chatRenderEntries(visible);
             const keySet = new Set(entries.map(function (en) { return en.domKey || en.key; }));
             Array.prototype.slice.call(box.querySelectorAll('[data-chat-key]')).forEach(function (row) {
                 if (!keySet.has(row.dataset.chatKey)) row.remove();
@@ -1811,8 +1908,37 @@
                 remaining.splice(cursor, 0, row);
                 cursor++;
             });
+
+            const more = box.querySelector('.chat-more');
+            if (more) more.remove();
+            if (messages.length > visible.length) {
+                const wrap = document.createElement('div');
+                wrap.className = 'chat-more';
+                const btn = document.createElement('button');
+                btn.type = 'button';
+                btn.textContent = '加载更早的 ' + (messages.length - visible.length) + ' 条';
+                btn.addEventListener('click', loadOlderChat);
+                wrap.appendChild(btn);
+                box.insertBefore(wrap, box.firstChild);
+            }
+
             _chatMessages = messages;
             if (stick) box.scrollTop = box.scrollHeight;
+        }
+
+        // 轮询可能重叠：请求慢于间隔时，两次响应会用同一个 since_id 拿到同一批消息，
+        // 直接 concat 会让同一条消息渲染成两行。按 id 去重，顺带让 max_id 只增不减。
+        function chatMerge(base, incoming) {
+            const seen = new Set(base.map((m) => m.id));
+            const add = [];
+            for (const m of incoming) {
+                if (!seen.has(m.id)) {
+                    seen.add(m.id);
+                    add.push(m);
+                }
+            }
+            if (!add.length) return base;
+            return base.concat(add).slice(-500);
         }
 
         async function loadChat(forceFull) {
@@ -1831,18 +1957,19 @@
                     && data.state_revision !== _chatStateRevision;
                 if (data.state_revision !== undefined) _chatStateRevision = data.state_revision;
                 if (since > 0) {
-                    if (incoming.length) {
-                        _chatMessages = _chatMessages.concat(incoming).slice(-500);
+                    const merged = chatMerge(_chatMessages, incoming);
+                    if (merged !== _chatMessages) {
+                        _chatMessages = merged;
                         renderChat(_chatMessages);
                     }
                     if (stateChanged) {
                         return loadChat(true);
                     }
                 } else {
+                    _chatMessages = incoming;
                     renderChat(incoming);
                 }
-                _chatMaxId = data.max_id || 0;
-                if (data.revision !== undefined) _chatRevision = data.revision;
+                _chatMaxId = Math.max(_chatMaxId, data.max_id || 0);
             } catch (e) {}
         }
 
@@ -1944,6 +2071,14 @@
         function chatSenderKey(m) {
             if (m.direction === 'out') return 'host';
             return (m.sender || '').trim() || 'unknown';
+        }
+        // 网页端只代表「当前这台设备」：direction 为 in 的消息是各设备发给主机的，
+        // 只有 sender 等于本机 IP 才是自己发的，别的设备的要留在左侧。
+        function chatIsMine(m) {
+            if (m.direction !== 'in') return false;
+            const ip = (m.sender || '').trim();
+            const self = (DEVICE_PROFILE.self_ip || '').trim();
+            return !!ip && !!self && ip === self;
         }
         function deviceEntry(ip) {
             return (DEVICE_PROFILE.devices || {})[ip || ''] || null;
@@ -2196,10 +2331,10 @@
             if (document.hidden) return;
             if (document.getElementById('chat').classList.contains('active')) {
                 loadChat();
-                refreshHostProfile();
-                refreshDeviceProfile();
+                refreshChatProfiles(false);
             } else if (document.getElementById('download').classList.contains('active')) {
                 loadFileList();
+                pollChatUnread();
             }
         }, CHAT_POLL_MS);
 
@@ -2219,6 +2354,11 @@
             e.preventDefault();
             chatBoxEl.classList.remove('dragover');
             handleFiles(e.dataTransfer.files);
+        });
+
+        // 滚到顶自动补渲染更早的消息，顶部的「加载更早」按钮作为兜底保留
+        chatBoxEl.addEventListener('scroll', () => {
+            if (chatBoxEl.scrollTop <= 40) loadOlderChat();
         });
 
         async function handleFiles(files, retryId) {
@@ -2856,6 +2996,7 @@
             switchView(currentView);
             onChatInputChanged();
             if (location.hash === "#files") {
+                seedChatMaxId();
                 switchTab("download");
             } else {
                 loadFileList();
