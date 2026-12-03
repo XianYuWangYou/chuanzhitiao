@@ -1,12 +1,12 @@
 {
-  "version": "1.10.0",
-  "tag": "v1.10.0",
-  "title": "v1.10.0",
-  "file": "chuanzhitiao-v1.10.0.exe",
-  "url": "https://gitee.com/xianyuwangyou/chuanzhitiao/releases/download/v1.10.0/chuanzhitiao-v1.10.0.exe",
-  "size": 28307249,
-  "sha256": "a3cffb391448e6e8795c3c92818ca6a1136ee7fd63b6ddeb93517f886e33cdbf",
-  "notes": "- feat: 聊天消息支持删除，右键删除收进二级菜单",
+  "version": "1.11.0",
+  "tag": "v1.11.0",
+  "title": "v1.11.0",
+  "file": "chuanzhitiao-v1.11.0.exe",
+  "url": "https://gitee.com/xianyuwangyou/chuanzhitiao/releases/download/v1.11.0/chuanzhitiao-v1.11.0.exe",
+  "size": 28562296,
+  "sha256": "40936c7a71d4c5f9f035b4d95b0d662e7429837a77dc09b6fa6add558023afd2",
+  "notes": "- feat: 自定义头像支持裁切选区，默认头像改用动物素材",
   "published_at": "2026-12-03",
-  "release_url": "https://gitee.com/xianyuwangyou/chuanzhitiao/releases/tag/v1.10.0"
+  "release_url": "https://gitee.com/xianyuwangyou/chuanzhitiao/releases/tag/v1.11.0"
 }
