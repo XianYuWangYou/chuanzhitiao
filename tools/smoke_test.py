@@ -570,9 +570,21 @@ class SmokeTest:
         assert (data / "avatars" / "host_avatar.png").exists(), "本机头像未迁进 data/avatars"
         assert (data / "avatars" / "device_avatar_abc.png").exists(), \
             "设备头像未迁进 data/avatars"
+        assert not (base / "work").exists(), "迁移后空的旧 work 目录应删除"
 
         self.czt._migrate_legacy_layout(base, data)
         assert (data / "work" / "old.bin").exists(), "重复迁移改动了已迁移数据"
+
+        # 迁移已完成（data/config.json 存在）时，残留的空 work/ 也应被清理
+        (base / "work").mkdir()
+        self.czt._migrate_legacy_layout(base, data)
+        assert not (base / "work").exists(), "迁移完成后残留的空 work 目录未被清理"
+
+        # 非空 work/（例如迁移时文件被占用没搬走）不能删，避免误删用户文件
+        (base / "work").mkdir()
+        (base / "work" / "keep.bin").write_bytes(b"keep")
+        self.czt._migrate_legacy_layout(base, data)
+        assert (base / "work" / "keep.bin").exists(), "非空旧 work 目录被误删"
 
     def t_host_avatar_path_migration(self):
         """host_avatar 存绝对路径，图片搬进 data/avatars 后必须重写配置，否则设置页头像变空"""
@@ -939,8 +951,10 @@ class SmokeTest:
         status, payload, _ = self.jreq("GET", "/api/device_profile")
         assert status == 200, f"GET /api/device_profile 返回 {status}"
         assert payload["self_ip"] == HOST, f"self_ip 异常: {payload}"
-        assert payload["self"] == {"name": "", "avatar": False, "avatar_url": ""}, \
+        assert payload["self"]["avatar"] is False and not payload["self"]["avatar_url"], \
             f"初始资料应为空: {payload}"
+        default_avatar = payload["self"]["default_avatar"]
+        assert default_avatar.startswith("/static/avatars/"), f"默认头像地址异常: {payload}"
 
         status, payload, _ = self.jreq("POST", "/api/device_profile", {"name": "昵" * 30})
         assert status == 200, f"保存昵称返回 {status}: {payload}"
@@ -969,6 +983,12 @@ class SmokeTest:
             f"头像读取失败: {status} {hdrs.get('content-type')}"
         with Image.open(io.BytesIO(data)) as im:
             assert im.size == (256, 256), f"头像未归一化到 256×256: {im.size}"
+
+        status, hdrs, data = self.req("GET", default_avatar)
+        assert status == 200 and hdrs.get("content-type", "").startswith("image/png"), \
+            f"默认头像素材不可读: {status} {hdrs.get('content-type')}"
+        with Image.open(io.BytesIO(data)) as im:
+            assert im.size == (128, 128), f"默认头像素材尺寸异常: {im.size}"
 
         status, _, _ = self.req("POST", "/api/device_avatar", b"not an image",
                                 {"Content-Type": "application/octet-stream"})

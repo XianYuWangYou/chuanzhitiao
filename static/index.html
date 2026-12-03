@@ -249,6 +249,60 @@
         .profile-actions .spacer {
             margin-right: auto;
         }
+        .crop-modal {
+            display: none;
+            position: fixed;
+            inset: 0;
+            background: rgba(0,0,0,0.62);
+            z-index: 9999;
+            align-items: center;
+            justify-content: center;
+            padding: 16px;
+        }
+        .crop-modal.active {
+            display: flex;
+        }
+        .crop-panel {
+            background: var(--bg-card);
+            border: 1px solid var(--border);
+            border-radius: var(--radius);
+            box-shadow: var(--shadow);
+            padding: 14px;
+        }
+        .crop-stage {
+            position: relative;
+            overflow: hidden;
+            margin-top: 10px;
+            background: #111;
+            border-radius: 6px;
+            touch-action: none;
+            cursor: grab;
+            user-select: none;
+            -webkit-user-select: none;
+            -webkit-touch-callout: none;
+        }
+        .crop-stage img {
+            position: absolute;
+            left: 0;
+            top: 0;
+            transform-origin: 0 0;
+            pointer-events: none;
+            -webkit-user-drag: none;
+            user-select: none;
+        }
+        .crop-zoom {
+            display: flex;
+            align-items: center;
+            gap: 8px;
+            margin-top: 12px;
+            font-size: 11px;
+            color: var(--text-secondary);
+        }
+        .crop-zoom input[type="range"] {
+            flex: 1;
+            height: 18px;
+            accent-color: var(--accent);
+        }
         .card {
             background: var(--bg-card);
             border: 1px solid var(--border);
@@ -1168,10 +1222,23 @@
             justify-content: center;
         }
         @media (max-width: 768px), (pointer: coarse) {
+            html {
+                height: 100%;
+                overflow: hidden;
+            }
+            /* 键盘弹出时 iOS 不认 interactive-widget，只在布局视口内把可视区下移
+               （visualViewport.offsetTop）。页面若留在布局视口顶部，就会被整块顶出屏幕，
+               只剩底部一条露在顶上。所以 body 固定住，再用 offsetTop 平移回可视区，
+               高度取可视区高度，键盘收起后两者一起归零。 */
             body {
+                position: fixed;
+                top: 0;
+                left: 0;
+                right: 0;
                 height: 100vh;
                 height: 100dvh;
                 height: var(--app-height, 100svh);
+                transform: translateY(var(--app-offset, 0px));
                 min-height: 0;
                 overflow: hidden;
                 display: flex;
@@ -1201,21 +1268,52 @@
             #chat.tab-content.active { height: auto; }
             #download { overflow-y: auto; }
         }
+        /* iOS Safari 聚焦字号小于 16px 的输入框会自动放大整页，键盘收起后往往不复位，
+           页面就显得偏大、底部被裁。@supports 只命中 WebKit，不影响安卓。 */
+        @supports (-webkit-touch-callout: none) {
+            .chat-input-bar textarea,
+            .profile-fields input[type="text"] {
+                font-size: 16px;
+            }
+        }
     </style>
     <script>
         (function () {
-            function syncAppHeight() {
+            function applyAppHeight() {
                 var vv = window.visualViewport;
                 if (vv && vv.scale > 1.01) return;
                 var h = Math.round((vv ? vv.height : window.innerHeight) || 0);
-                if (h > 0) document.documentElement.style.setProperty('--app-height', h + 'px');
+                if (h <= 0) return;
+                // 键盘弹出时聊天区被压矮，原本停在底部就继续贴住底部，否则最新消息会被挤出可视区
+                var box = document.getElementById('chatBox');
+                var stick = box && typeof chatNearBottom === 'function' && chatNearBottom(box);
+                var offset = Math.round((vv ? vv.offsetTop : 0) || 0);
+                document.documentElement.style.setProperty('--app-height', h + 'px');
+                document.documentElement.style.setProperty('--app-offset', offset + 'px');
+                if (stick) box.scrollTop = box.scrollHeight;
+            }
+            // iOS Safari 在键盘收起动画期间会短暂返回键盘高度，动画结束后又未必再发
+            // resize，只算一次会让 --app-height 停在错误值上，所以补两次延迟重算。
+            function syncAppHeight() {
+                applyAppHeight();
+                setTimeout(applyAppHeight, 150);
+                setTimeout(applyAppHeight, 450);
             }
             syncAppHeight();
-            window.addEventListener('resize', syncAppHeight);
+            window.addEventListener('resize', applyAppHeight);
             window.addEventListener('orientationchange', syncAppHeight);
             window.addEventListener('load', syncAppHeight);
+            window.addEventListener('pageshow', syncAppHeight);
+            document.addEventListener('focusout', function () {
+                // 键盘收起后 Safari 可能仍把可视区停在滚动过的位置，归零再重算高度
+                if (window.matchMedia('(max-width: 768px), (pointer: coarse)').matches) {
+                    window.scrollTo(0, 0);
+                }
+                syncAppHeight();
+            });
             if (window.visualViewport) {
                 window.visualViewport.addEventListener('resize', syncAppHeight);
+                window.visualViewport.addEventListener('scroll', applyAppHeight);
             }
         })();
     </script>
@@ -1243,7 +1341,7 @@
                     <div class="profile-avatar" id="profileAvatar" title="点击选择图片">?</div>
                     <div class="profile-fields">
                         <input type="text" id="profileName" maxlength="20" placeholder="昵称，留空则显示 IP">
-                        <div class="profile-hint" id="profileHint">点击左侧方块选择头像图片（自动压缩）</div>
+                        <div class="profile-hint" id="profileHint">点击左侧方块选择头像图片（可裁切）</div>
                     </div>
                 </div>
                 <div class="profile-actions">
@@ -1254,6 +1352,21 @@
             </div>
         </div>
         <input type="file" id="profileFile" accept="image/*" style="display:none;">
+
+        <div class="crop-modal" id="cropModal">
+            <div class="crop-panel">
+                <div class="profile-title">调整头像</div>
+                <div class="crop-stage" id="cropStage"><img id="cropImage" alt=""></div>
+                <div class="crop-zoom">
+                    <span>缩放</span>
+                    <input type="range" id="cropZoom" min="0" max="100" step="1" value="0">
+                </div>
+                <div class="profile-actions">
+                    <button type="button" id="cropCancel">取消</button>
+                    <button type="button" id="cropApply" class="primary">确定</button>
+                </div>
+            </div>
+        </div>
         
         <div class="card">
             <div class="tabs">
@@ -1270,7 +1383,8 @@
                     <input type="file" id="fileInput" multiple onchange="handleFiles(this.files); this.value='';" style="display:none;">
                     <textarea id="chatInput" rows="1" placeholder="输入消息，回车发送"
                               onkeydown="onChatInputKey(event)" oninput="onChatInputChanged()"></textarea>
-                    <button class="btn" id="chatSendBtn" data-mode="file" onclick="onSendBtnClick()"
+                    <button class="btn" id="chatSendBtn" data-mode="file"
+                            onclick="onSendBtnClick()" onpointerdown="onSendBtnPointerDown(event)"
                             title="发送文件到主机">＋</button>
                 </div>
             </div>
@@ -1406,7 +1520,8 @@
                     holder = document.createElement('textarea');
                     holder.value = text;
                     holder.setAttribute('readonly', 'readonly');
-                    holder.style.cssText = 'position:fixed;top:0;left:-9999px;width:1px;height:1px;opacity:0;';
+                    // 字号必须 ≥16px，否则 iOS Safari 聚焦这个隐藏 textarea 时也会放大整页
+                    holder.style.cssText = 'position:fixed;top:0;left:-9999px;width:1px;height:1px;opacity:0;font-size:16px;';
                     document.body.appendChild(holder);
                     holder.focus();
                     holder.select();
@@ -2037,12 +2152,34 @@
             autoGrowChatInput();
         }
 
+        // iOS 键盘打开时，点输入框外的按钮，第一次触摸只会收起键盘，click 派发不到按钮上，
+        // 于是要再点一次才发送。所以在 pointerdown（键盘收起、布局重排之前）就把动作做掉，
+        // 并记录时间戳，吞掉随后可能补发的那次 click，避免重复发送。
+        let _sendBtnPointerAt = 0;
+
+        function onSendBtnPointerDown(e) {
+            if (e.pointerType === 'mouse') return;
+            const input = document.getElementById('chatInput');
+            if (!input || document.activeElement !== input) return;
+            _sendBtnPointerAt = Date.now();
+            doSendAction();
+        }
+
         function onSendBtnClick() {
+            if (Date.now() - _sendBtnPointerAt < 600) return;
+            doSendAction();
+        }
+
+        function doSendAction() {
             if (chatInputEmpty()) {
                 document.getElementById('fileInput').click();
-            } else {
-                sendChatMessage();
+                return;
             }
+            // 发送后主动失焦收起键盘：iOS 键盘打开时点外部按钮本来就会收键盘，
+            // 不 blur 的话这次点击会变成「消息发了、键盘还杵着」。
+            const input = document.getElementById('chatInput');
+            if (input) input.blur();
+            sendChatMessage();
         }
 
         async function sendChatMessage() {
@@ -2101,7 +2238,7 @@
             return (e && e.name) || ip || '';
         }
         function selfEntry() {
-            return DEVICE_PROFILE.self || { name: '', avatar: false, avatar_url: '' };
+            return DEVICE_PROFILE.self || { name: '', avatar: false, avatar_url: '', default_avatar: '' };
         }
         function chatSenderName(m) {
             if (m.direction === 'out') return (HOST_PROFILE.name || '').trim() || '主机';
@@ -2131,11 +2268,32 @@
             }
             return wrap;
         }
+        function defaultAvatarUrl(key) {
+            if (key === 'host') return HOST_PROFILE.default_avatar || '';
+            const e = deviceEntry(key);
+            return (e && e.default_avatar) || '';
+        }
+        function appendAvatarArt(box, url, onFail) {
+            const img = document.createElement('img');
+            img.src = url;
+            img.alt = '';
+            img.loading = 'lazy';
+            img.style.cssText = 'width:78%;height:78%;object-fit:contain;display:block';
+            img.onerror = onFail;
+            box.appendChild(img);
+            return img;
+        }
         function renderDefaultAvatar(wrap, m) {
             const name = chatSenderName(m);
             const key = m.direction === 'out' ? 'host' : ((m.sender || '').trim() || '?');
             wrap.style.background = _avatarColor(key);
-            wrap.textContent = (name || '?').trim().slice(0, 1).toUpperCase() || '?';
+            const letter = (name || '?').trim().slice(0, 1).toUpperCase() || '?';
+            const url = defaultAvatarUrl(key);
+            if (!url) { wrap.textContent = letter; return; }
+            appendAvatarArt(wrap, url, function () {
+                wrap.innerHTML = '';
+                wrap.textContent = letter;
+            });
         }
 
         async function refreshHostProfile() {
@@ -2177,14 +2335,20 @@
             const box = document.getElementById('headerAvatar');
             box.innerHTML = '';
             box.style.background = _avatarColor(ip || label);
+            const letter = label.slice(0, 1).toUpperCase() || '?';
             if (e.avatar && e.avatar_url) {
                 const img = document.createElement('img');
                 img.src = e.avatar_url;
                 img.alt = '';
-                img.onerror = function () { box.textContent = label.slice(0, 1).toUpperCase() || '?'; };
+                img.onerror = function () { box.textContent = letter; };
                 box.appendChild(img);
+            } else if (e.default_avatar) {
+                appendAvatarArt(box, e.default_avatar, function () {
+                    box.innerHTML = '';
+                    box.textContent = letter;
+                });
             } else {
-                box.textContent = label.slice(0, 1).toUpperCase() || '?';
+                box.textContent = letter;
             }
         }
 
@@ -2192,44 +2356,198 @@
 
         const AVATAR_SIDE = 256;
 
-        function compressAvatarImage(file) {
-            return new Promise(function (resolve) {
-                const url = URL.createObjectURL(file);
-                const img = new Image();
-                const fail = function () { URL.revokeObjectURL(url); resolve(null); };
-                img.onerror = fail;
-                img.onload = function () {
-                    try {
-                        const w = img.naturalWidth || img.width;
-                        const h = img.naturalHeight || img.height;
-                        if (!w || !h) { fail(); return; }
-                        const side = Math.min(w, h);
-                        const canvas = document.createElement('canvas');
-                        canvas.width = canvas.height = AVATAR_SIDE;
-                        canvas.getContext('2d').drawImage(
-                            img, (w - side) / 2, (h - side) / 2, side, side,
-                            0, 0, AVATAR_SIDE, AVATAR_SIDE);
-                        canvas.toBlob(function (blob) {
-                            URL.revokeObjectURL(url);
-                            resolve(blob);
-                        }, 'image/png');
-                    } catch (e) { fail(); }
-                };
-                img.src = url;
-            });
+        let _cropState = null;
+        const _cropPointers = new Map();
+        let _cropPinch = null;
+
+        function cropHint(text) {
+            document.getElementById('profileHint').textContent = text;
         }
+
+        function startAvatarCrop(file) {
+            const url = URL.createObjectURL(file);
+            const el = document.getElementById('cropImage');
+            el.onload = function () {
+                const w = el.naturalWidth || el.width;
+                const h = el.naturalHeight || el.height;
+                if (!w || !h) {
+                    URL.revokeObjectURL(url);
+                    cropHint('无法读取这张图片，请换一张');
+                    return;
+                }
+                _cropState = {
+                    url: url, img: el, w: w, h: h, name: file.name || '头像',
+                    side: 0, min: 1, max: 4, scale: 1, ox: 0, oy: 0
+                };
+                document.getElementById('cropModal').classList.add('active');
+                layoutCropStage();
+            };
+            el.onerror = function () {
+                URL.revokeObjectURL(url);
+                cropHint('无法读取这张图片，请换一张');
+            };
+            el.src = url;
+        }
+
+        function layoutCropStage() {
+            const st = _cropState;
+            if (!st) return;
+            const stage = document.getElementById('cropStage');
+            const side = Math.max(140, Math.min(300, window.innerWidth - 88, window.innerHeight - 220));
+            st.side = side;
+            stage.style.width = side + 'px';
+            stage.style.height = side + 'px';
+            st.min = Math.max(side / st.w, side / st.h);
+            st.max = st.min * 4;
+            st.scale = st.min;
+            st.ox = (side - st.w * st.scale) / 2;
+            st.oy = (side - st.h * st.scale) / 2;
+            syncCrop();
+        }
+
+        function syncCrop() {
+            const st = _cropState;
+            if (!st) return;
+            const dw = st.w * st.scale;
+            const dh = st.h * st.scale;
+            st.ox = Math.min(0, Math.max(st.side - dw, st.ox));
+            st.oy = Math.min(0, Math.max(st.side - dh, st.oy));
+            const el = document.getElementById('cropImage');
+            el.style.width = dw + 'px';
+            el.style.height = dh + 'px';
+            el.style.transform = 'translate(' + st.ox + 'px,' + st.oy + 'px)';
+            const zoom = document.getElementById('cropZoom');
+            const pct = Math.round((st.scale / st.min - 1) / 3 * 100);
+            if (zoom.value !== String(pct)) zoom.value = String(pct);
+        }
+
+        function applyCropZoom(pct) {
+            const st = _cropState;
+            if (!st) return;
+            const next = st.min * (1 + 3 * Math.max(0, Math.min(100, Number(pct) || 0)) / 100);
+            const old = st.scale;
+            if (Math.abs(next - old) < 0.0001) return;
+            const cx = st.side / 2 - st.ox;
+            const cy = st.side / 2 - st.oy;
+            st.scale = next;
+            st.ox = st.side / 2 - cx * (next / old);
+            st.oy = st.side / 2 - cy * (next / old);
+            syncCrop();
+        }
+
+        function closeCropModal() {
+            document.getElementById('cropModal').classList.remove('active');
+            const st = _cropState;
+            _cropState = null;
+            _cropPointers.clear();
+            _cropPinch = null;
+            if (st) URL.revokeObjectURL(st.url);
+            const el = document.getElementById('cropImage');
+            el.onload = null;
+            el.onerror = null;
+            el.removeAttribute('src');
+            el.removeAttribute('style');
+        }
+
+        function applyCrop() {
+            const st = _cropState;
+            if (!st) return;
+            const s = st.scale;
+            const canvas = document.createElement('canvas');
+            canvas.width = canvas.height = AVATAR_SIDE;
+            canvas.getContext('2d').drawImage(
+                st.img, -st.ox / s, -st.oy / s, st.side / s, st.side / s,
+                0, 0, AVATAR_SIDE, AVATAR_SIDE);
+            const name = st.name;
+            canvas.toBlob(function (blob) {
+                if (!blob) { cropHint('图片处理失败，请换一张'); return; }
+                if (_profileDraft.url) URL.revokeObjectURL(_profileDraft.url);
+                _profileDraft.file = blob;
+                _profileDraft.clear = false;
+                _profileDraft.url = URL.createObjectURL(blob);
+                cropHint('已选择：' + name);
+                closeCropModal();
+                renderProfilePreview();
+            }, 'image/png');
+        }
+
+        function cropLocal(e) {
+            const r = document.getElementById('cropStage').getBoundingClientRect();
+            return { x: e.clientX - r.left, y: e.clientY - r.top };
+        }
+
+        document.getElementById('cropStage').addEventListener('pointerdown', function (e) {
+            if (!_cropState) return;
+            e.preventDefault();
+            try { this.setPointerCapture(e.pointerId); } catch (err) { /* 指针捕获不可用时退化为普通拖动 */ }
+            _cropPointers.set(e.pointerId, cropLocal(e));
+            _cropPinch = null;
+        });
+        document.getElementById('cropStage').addEventListener('pointermove', function (e) {
+            const st = _cropState;
+            if (!st || !_cropPointers.has(e.pointerId)) return;
+            const prev = _cropPointers.get(e.pointerId);
+            const cur = cropLocal(e);
+            _cropPointers.set(e.pointerId, cur);
+            if (_cropPointers.size === 1) {
+                st.ox += cur.x - prev.x;
+                st.oy += cur.y - prev.y;
+                syncCrop();
+                return;
+            }
+            if (_cropPointers.size !== 2) return;
+            const pts = Array.from(_cropPointers.values());
+            const dist = Math.hypot(pts[0].x - pts[1].x, pts[0].y - pts[1].y);
+            const mid = { x: (pts[0].x + pts[1].x) / 2, y: (pts[0].y + pts[1].y) / 2 };
+            if (_cropPinch && _cropPinch.dist > 1 && dist > 1) {
+                const next = Math.max(st.min, Math.min(st.max, st.scale * dist / _cropPinch.dist));
+                const cx = (_cropPinch.x - st.ox) / st.scale;
+                const cy = (_cropPinch.y - st.oy) / st.scale;
+                st.scale = next;
+                st.ox = mid.x - cx * next;
+                st.oy = mid.y - cy * next;
+                syncCrop();
+            }
+            _cropPinch = { dist: dist, x: mid.x, y: mid.y };
+        });
+        ['pointerup', 'pointercancel'].forEach(function (type) {
+            document.getElementById('cropStage').addEventListener(type, function (e) {
+                _cropPointers.delete(e.pointerId);
+                if (_cropPointers.size < 2) _cropPinch = null;
+            });
+        });
+        document.getElementById('cropStage').addEventListener('wheel', function (e) {
+            if (!_cropState) return;
+            e.preventDefault();
+            const zoom = document.getElementById('cropZoom');
+            const pct = Number(zoom.value) + (e.deltaY < 0 ? 8 : -8);
+            zoom.value = String(Math.max(0, Math.min(100, pct)));
+            applyCropZoom(zoom.value);
+        }, { passive: false });
+        document.getElementById('cropZoom').addEventListener('input', function () {
+            applyCropZoom(this.value);
+        });
+        document.getElementById('cropApply').addEventListener('click', applyCrop);
+        document.getElementById('cropCancel').addEventListener('click', closeCropModal);
+        document.getElementById('cropModal').addEventListener('click', function (e) {
+            if (e.target === this) closeCropModal();
+        });
+        window.addEventListener('resize', function () {
+            if (_cropState) layoutCropStage();
+        });
 
         function openProfileModal() {
             const e = selfEntry();
             _profileDraft = { file: null, clear: false, url: null };
             document.getElementById('profileName').value = e.name || '';
             document.getElementById('profileClear').style.display = e.avatar ? '' : 'none';
-            document.getElementById('profileHint').textContent = '点击左侧方块选择头像图片（自动压缩）';
+            document.getElementById('profileHint').textContent = '点击左侧方块选择头像图片（可裁切）';
             renderProfilePreview();
             document.getElementById('profileModal').classList.add('active');
         }
 
         function closeProfileModal() {
+            if (_cropState) closeCropModal();
             if (_profileDraft.url) URL.revokeObjectURL(_profileDraft.url);
             _profileDraft = { file: null, clear: false, url: null };
             document.getElementById('profileModal').classList.remove('active');
@@ -2250,17 +2568,31 @@
                     img.onerror = function () { box.innerHTML = ''; box.dataset.url = ''; };
                     box.appendChild(img);
                     box.dataset.url = url;
+                    box.dataset.art = '';
                 }
                 return;
             }
             if (box.dataset.url) {
                 box.innerHTML = '';
                 box.dataset.url = '';
+                box.dataset.art = '';
             }
             const label = (document.getElementById('profileName').value || '').trim()
                 || DEVICE_PROFILE.self_ip || '本机';
             box.style.background = _avatarColor(DEVICE_PROFILE.self_ip || 'self');
-            box.textContent = label.slice(0, 1).toUpperCase() || '?';
+            const letter = label.slice(0, 1).toUpperCase() || '?';
+            const art = defaultAvatarUrl(DEVICE_PROFILE.self_ip || '');
+            if (art && box.dataset.art !== art) {
+                box.innerHTML = '';
+                box.dataset.art = art;
+                appendAvatarArt(box, art, function () {
+                    box.innerHTML = '';
+                    box.dataset.art = '';
+                    box.textContent = letter;
+                });
+                return;
+            }
+            if (!art) box.textContent = letter;
         }
 
         async function saveProfile() {
@@ -2316,27 +2648,15 @@
         document.getElementById('profileModal').addEventListener('click', function (e) {
             if (e.target === this) closeProfileModal();
         });
-        document.getElementById('profileFile').addEventListener('change', async function () {
+        document.getElementById('profileFile').addEventListener('change', function () {
             const f = this.files && this.files[0];
             this.value = '';
             if (!f) return;
-            const hint = document.getElementById('profileHint');
             if (f.type && !f.type.startsWith('image/')) {
-                hint.textContent = '请选择图片文件';
+                cropHint('请选择图片文件');
                 return;
             }
-            hint.textContent = '正在处理图片…';
-            const blob = await compressAvatarImage(f);
-            if (!blob) {
-                hint.textContent = '无法读取这张图片，请换一张';
-                return;
-            }
-            if (_profileDraft.url) URL.revokeObjectURL(_profileDraft.url);
-            _profileDraft.file = blob;
-            _profileDraft.clear = false;
-            _profileDraft.url = URL.createObjectURL(blob);
-            hint.textContent = '已选择：' + f.name;
-            renderProfilePreview();
+            startAvatarCrop(f);
         });
         renderHeaderUser();
 

@@ -130,6 +130,14 @@ _LEGACY_LAYOUT_FILES = (
 )
 
 
+def _remove_empty_dir(path: Path):
+    """只删空目录。非空或文件被占用时保留，避免误删用户仍在使用的内容。"""
+    try:
+        path.rmdir()
+    except OSError:
+        pass
+
+
 def _migrate_legacy_layout(base=None, data=None):
     """把散落在程序同级的旧运行时数据搬进 data/，只执行一次。
 
@@ -146,11 +154,14 @@ def _migrate_legacy_layout(base=None, data=None):
             return
     except OSError:
         return
+    legacy_work = base / "work"
+    # 迁移早已完成（data/config.json 已存在）时也要走到这里：旧 work/ 若已空，
+    # 不删就会一直留在 exe / 仓库旁边，用户会以为那是软件该有的目录。
+    _remove_empty_dir(legacy_work)
     if (data / "config.json").exists():
         return
     legacy_files = [base / name for name in _LEGACY_LAYOUT_FILES]
     legacy_avatars = sorted(base.glob("device_avatar_*.png"))
-    legacy_work = base / "work"
     if not any(p.exists() for p in legacy_files) and not legacy_avatars \
             and not legacy_work.is_dir():
         return
@@ -178,6 +189,7 @@ def _migrate_legacy_layout(base=None, data=None):
                 moved += 1
             except Exception as e:
                 logger.append(f"迁移缓存文件 {p.name} 失败: {e}", "WARN")
+        _remove_empty_dir(legacy_work)
 
     for p in legacy_avatars:
         try:
@@ -971,7 +983,7 @@ class DeviceStore:
                 self._save()
 
     def entries(self) -> dict:
-        """IP → {name, avatar, avatar_url}，顺带自愈：头像文件被手工删掉时清掉标记。"""
+        """IP → {name, avatar, avatar_url, default_avatar}，顺带自愈：头像文件被手工删掉时清掉标记。"""
         result = {}
         with self._lock:
             snapshot = {ip: dict(info) for ip, info in self._devices.items()}
@@ -992,7 +1004,8 @@ class DeviceStore:
                         quote(ip, safe=""), int(os.stat(path).st_mtime))
                 except OSError:
                     url = "/api/device_avatar/%s" % quote(ip, safe="")
-            result[ip] = {"name": info["name"], "avatar": bool(url), "avatar_url": url}
+            result[ip] = {"name": info["name"], "avatar": bool(url), "avatar_url": url,
+                          "default_avatar": _default_avatar_url(ip)}
         return result
 
 
@@ -1935,6 +1948,7 @@ def _host_profile_payload() -> dict:
         "name": app_state.config.host_display_name,
         "avatar": path is not None,
         "avatar_url": avatar_url,
+        "default_avatar": _default_avatar_url("host"),
     }
 
 def _json_for_html(obj) -> str:
@@ -1951,7 +1965,8 @@ def _device_profiles_payload(ip: str) -> dict:
     devices = app_state.devices.entries()
     return {
         "self_ip": ip,
-        "self": devices.get(ip) or {"name": "", "avatar": False, "avatar_url": ""},
+        "self": devices.get(ip) or {"name": "", "avatar": False, "avatar_url": "",
+                                    "default_avatar": _default_avatar_url(ip)},
         "devices": devices,
     }
 
@@ -4002,17 +4017,58 @@ def _avatar_color(key: str) -> str:
     return _CHAT_AVATAR_COLORS[h % len(_CHAT_AVATAR_COLORS)]
 
 
+_DEFAULT_AVATAR_FILES = (
+    "bear.png", "buffalo.png", "chick.png", "chicken.png", "cow.png",
+    "crocodile.png", "dog.png", "duck.png", "elephant.png", "frog.png",
+    "giraffe.png", "goat.png", "gorilla.png", "hippo.png", "horse.png",
+    "monkey.png", "moose.png", "narwhal.png", "owl.png", "panda.png",
+    "parrot.png", "penguin.png", "pig.png", "rabbit.png", "rhino.png",
+    "sloth.png", "snake.png", "walrus.png", "whale.png", "zebra.png",
+)
+_DEFAULT_AVATAR_SCALE = 0.78
+
+
+def _default_avatar_file(key: str) -> str:
+    """默认头像按设备 key 稳定取一张动物。这里用 animal| 前缀单独算一次哈希，
+    避免与 _avatar_color 同源导致「配色和动物被绑死」（组合数 60 → 360）。"""
+    h = int(hashlib.md5(("animal|" + (key or "?")).encode("utf-8")).hexdigest(), 16)
+    return _DEFAULT_AVATAR_FILES[h % len(_DEFAULT_AVATAR_FILES)]
+
+
+def _default_avatar_url(key: str) -> str:
+    return "/static/avatars/" + _default_avatar_file(key)
+
+
+def _default_avatar_path(key: str):
+    if not STATIC_DIR:
+        return None
+    path = Path(STATIC_DIR) / "avatars" / _default_avatar_file(key)
+    return path if path.is_file() else None
+
+
 def _chat_avatar_radius(size: int) -> int:
     """头像用圆角方块，圆角比例对齐网页端 border-radius:6px / 36px"""
     return max(2, round(size * _CHAT_AVATAR_RADIUS / _CHAT_AVATAR_SIZE))
 
 
 def _make_default_avatar_pil(name: str, key: str, size: int = 72) -> Image.Image:
+    """默认头像 = 调色板色圆角方块 + static/avatars 里的动物图形。
+    素材缺失时退回首字母，避免 static 被裁剪或漏打包时头像变成空白块。"""
     from PIL import ImageDraw, ImageFont
     img = Image.new("RGBA", (size, size), (0, 0, 0, 0))
     draw = ImageDraw.Draw(img)
     draw.rounded_rectangle((0, 0, size - 1, size - 1),
                            radius=_chat_avatar_radius(size), fill=_avatar_color(key))
+    art_path = _default_avatar_path(key)
+    if art_path is not None:
+        try:
+            art = Image.open(art_path).convert("RGBA")
+            side = max(1, round(size * _DEFAULT_AVATAR_SCALE))
+            art = art.resize((side, side), Image.LANCZOS)
+            img.paste(art, ((size - side) // 2, (size - side) // 2), art)
+            return img
+        except Exception:
+            pass
     letter = (name or "?").strip()[:1].upper() or "?"
     try:
         font = ImageFont.truetype("arial.ttf", int(size * 0.5))
@@ -4060,6 +4116,21 @@ def _decode_image(source, size=None, mode="RGB", radius=0, crop=False) -> Image.
 def _make_photo_avatar_pil(path, size: int = 72) -> Image.Image:
     return _decode_image(path, (size, size), mode="RGBA",
                          radius=_chat_avatar_radius(size), crop=True)
+
+
+def _crop_square_pil(img, left: float, top: float, side: float,
+                     out: int = 256) -> Image.Image:
+    """按裁切框（原图坐标，允许小数）裁出正方形并缩到 out×out。
+
+    裁切框先夹回图片边界，避免浮点误差让 crop 落到图外；夹完仍保证是正方形，
+    这样保存下来的头像不会被拉伸变形。
+    """
+    w, h = img.size
+    left = max(0.0, min(left, w - 1))
+    top = max(0.0, min(top, h - 1))
+    side = max(1.0, min(side, w - left, h - top))
+    box = (round(left), round(top), round(left + side), round(top + side))
+    return img.crop(box).resize((out, out), Image.LANCZOS)
 
 
 _WM_DROPFILES = 0x0233
@@ -5109,11 +5180,12 @@ class ServerUI:
                 return cached
             except Exception:
                 pass
-        key = ("default", "host" if kind == "host" else name, name[:1])
+        id_key = "host" if kind == "host" else ((m.get("sender") or "").strip() or "?")
+        key = ("default", id_key)
         cached = self._chat_avatar_cache.get(key)
         if cached is None:
             cached = self._remember_chat_avatar(
-                key, self._make_chat_avatar(_make_default_avatar_pil(name, key[1])))
+                key, self._make_chat_avatar(_make_default_avatar_pil(name, id_key)))
         return cached
 
     def _pack_chat_avatar(self, row, m: dict, out: bool, head: bool):
@@ -5187,8 +5259,10 @@ class ServerUI:
                        ("所有文件", "*.*")])
         if not path:
             return
+        im = self._crop_avatar_dialog(path)
+        if im is None:
+            return
         try:
-            im = _decode_image(path, (256, 256), mode="RGBA", crop=True)
             target_dir = _config_dir() / "avatars"
             target_dir.mkdir(parents=True, exist_ok=True)
             target = target_dir / "host_avatar.png"
@@ -5203,6 +5277,155 @@ class ServerUI:
             return
         self._refresh_host_avatar_preview()
         self._force_rebuild_chat()
+
+    def _crop_avatar_dialog(self, path):
+        """头像裁切：画布本身就是裁切框，拖动平移、滑块/滚轮缩放。
+
+        返回裁好的 256×256 图；用户取消或读图失败返回 None。
+        """
+        from PIL import ImageTk
+        try:
+            src = _decode_image(path, (1600, 1600), mode="RGBA")
+        except Exception as e:
+            logger.append(f"读取头像失败: {e}", "ERROR")
+            try:
+                messagebox.showerror("设置头像失败", str(e))
+            except Exception:
+                pass
+            return None
+
+        side = 340
+        st = {"img": src, "w": src.width, "h": src.height,
+              "scale": 1.0, "min": 1.0, "max": 1.0,
+              "ox": 0.0, "oy": 0.0, "photo": None, "item": None}
+        result = {"im": None}
+
+        win = ctk.CTkToplevel(self.root)
+        win.title("调整头像")
+        win.resizable(False, False)
+        win.transient(self.root)
+        win.grab_set()
+
+        wrap = ctk.CTkFrame(win, fg_color="transparent")
+        wrap.pack(fill="both", expand=True, padx=14, pady=14)
+        ctk.CTkLabel(
+            wrap, text="调整头像", anchor="w",
+            font=ctk.CTkFont(family="Segoe UI", size=13, weight="bold"),
+            text_color=self.TEXT_PRIMARY,
+        ).pack(fill="x")
+
+        canvas = tk.Canvas(wrap, width=side, height=side, highlightthickness=0,
+                           bg="#111111", cursor="hand2")
+        canvas.pack(pady=(10, 0))
+
+        ctk.CTkLabel(
+            wrap, text="拖动图片选择区域，滚轮或滑块缩放", anchor="w",
+            font=ctk.CTkFont(family="Segoe UI", size=11),
+            text_color=self.TEXT_SECONDARY,
+        ).pack(fill="x", pady=(8, 0))
+
+        slider = ctk.CTkSlider(wrap, from_=0, to=100, height=16)
+        slider.pack(fill="x", pady=(8, 0))
+
+        def render(rebuild=False):
+            s = st["scale"]
+            if rebuild or st["photo"] is None:
+                disp = st["img"].resize(
+                    (max(1, round(st["w"] * s)), max(1, round(st["h"] * s))),
+                    Image.LANCZOS)
+                st["photo"] = ImageTk.PhotoImage(disp)
+                if st["item"] is None:
+                    st["item"] = canvas.create_image(0, 0, anchor="nw", image=st["photo"])
+                else:
+                    canvas.itemconfigure(st["item"], image=st["photo"])
+            st["ox"] = min(0.0, max(side - st["w"] * s, st["ox"]))
+            st["oy"] = min(0.0, max(side - st["h"] * s, st["oy"]))
+            canvas.coords(st["item"], st["ox"], st["oy"])
+
+        def set_zoom(pct):
+            try:
+                pct = float(pct)
+            except Exception:
+                return
+            target = st["min"] * (1 + 3 * pct / 100)
+            old = st["scale"]
+            if abs(target - old) < 1e-6:
+                return
+            cx = side / 2 - st["ox"]
+            cy = side / 2 - st["oy"]
+            st["scale"] = target
+            st["ox"] = side / 2 - cx * (target / old)
+            st["oy"] = side / 2 - cy * (target / old)
+            render(rebuild=True)
+
+        def nudge(step):
+            value = max(0.0, min(100.0, float(slider.get()) + step))
+            slider.set(value)
+            set_zoom(value)
+
+        def on_wheel(event):
+            nudge(6 if getattr(event, "delta", 0) > 0 else -6)
+
+        drag = {"x": 0, "y": 0}
+
+        def on_press(event):
+            drag["x"], drag["y"] = event.x, event.y
+
+        def on_move(event):
+            st["ox"] += event.x - drag["x"]
+            st["oy"] += event.y - drag["y"]
+            drag["x"], drag["y"] = event.x, event.y
+            render()
+
+        def on_ok():
+            s = st["scale"]
+            result["im"] = _crop_square_pil(
+                st["img"], -st["ox"] / s, -st["oy"] / s, side / s)
+            win.destroy()
+
+        def on_cancel():
+            win.destroy()
+
+        slider.configure(command=set_zoom)
+        canvas.bind("<ButtonPress-1>", on_press)
+        canvas.bind("<B1-Motion>", on_move)
+        canvas.bind("<MouseWheel>", on_wheel)
+        canvas.bind("<Button-4>", lambda e: nudge(6))
+        canvas.bind("<Button-5>", lambda e: nudge(-6))
+        win.protocol("WM_DELETE_WINDOW", on_cancel)
+
+        btn_row = ctk.CTkFrame(wrap, fg_color="transparent")
+        btn_row.pack(fill="x", pady=(12, 0))
+        ctk.CTkButton(
+            btn_row, text="确定", width=72, height=28, corner_radius=4,
+            font=ctk.CTkFont(family="Segoe UI", size=12),
+            fg_color=self.ACCENT_COLOR, hover_color=self.ACCENT_HOVER,
+            text_color="#ffffff", command=on_ok,
+        ).pack(side="right")
+        ctk.CTkButton(
+            btn_row, text="取消", width=72, height=28, corner_radius=4,
+            font=ctk.CTkFont(family="Segoe UI", size=12),
+            fg_color=("#f0f0f0", "#333333"), hover_color=("#e0e0e0", "#444444"),
+            text_color=self.TEXT_PRIMARY, command=on_cancel,
+        ).pack(side="right", padx=(0, 8))
+
+        st["min"] = max(side / st["w"], side / st["h"])
+        st["max"] = st["min"] * 4
+        st["scale"] = st["min"]
+        st["ox"] = (side - st["w"] * st["scale"]) / 2
+        st["oy"] = (side - st["h"] * st["scale"]) / 2
+        render(rebuild=True)
+
+        win.update_idletasks()
+        w = win.winfo_reqwidth()
+        h = win.winfo_reqheight()
+        x = self.root.winfo_rootx() + max(0, (self.root.winfo_width() - w) // 2)
+        y = self.root.winfo_rooty() + max(0, (self.root.winfo_height() - h) // 2)
+        win.geometry(f"+{x}+{y}")
+        win.lift()
+        win.focus_force()
+        win.wait_window()
+        return result["im"]
 
     def _clear_host_avatar(self):
         old = app_state.config.host_avatar_path()
