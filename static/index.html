@@ -1990,6 +1990,10 @@
                 } else {
                     _chatMessages = incoming;
                     renderChat(incoming);
+                    // 全量重拉时直接采信服务端 max_id：删掉最后一条消息后它会变小，
+                    // 沿用 Math.max 留着旧值会让下一轮增量请求立刻多触发一次 reset。
+                    _chatMaxId = data.max_id || 0;
+                    return;
                 }
                 _chatMaxId = Math.max(_chatMaxId, data.max_id || 0);
             } catch (e) {}

@@ -389,6 +389,36 @@ class SmokeTest:
         assert payload["messages"] == [], f"清空后不应再返回历史消息: {payload}"
         assert payload["max_id"] == 0, f"清空后 id 未从 0 重新开始: {payload}"
 
+    def t_chat_delete_message(self):
+        """聊天记录可按 id 删除：内存与库里都不留，state_revision 递增让网页端重拉"""
+        st = self.czt.app_state
+        with st._chat_lock:
+            first = st._append_chat("in", "组里第一条")
+            second = st._append_chat("in", "组里第二条")
+            middle = st._append_chat("out", "待删的中间消息")
+            a = st._append_chat("out", "批次删除 A")
+            b = st._append_chat("out", "批次删除 B")
+        assert second["id"] > first["id"], "消息 id 未自增"
+
+        rev_before = st.chat_state_revision
+        assert st.delete_chat_message(middle["id"]) is True, "单条删除失败"
+        assert st.chat_state_revision > rev_before, "删除后 state_revision 未递增"
+        assert st.delete_chat_message(middle["id"]) is False, "重复删除应返回 False"
+
+        status, payload, _ = self.jreq("GET", "/api/chat")
+        assert status == 200, f"拉取聊天返回 {status}"
+        assert all(m["id"] != middle["id"] for m in payload["messages"]), \
+            "接口仍返回已删除的消息"
+        assert any(m["id"] == first["id"] for m in payload["messages"]), "误删了其它消息"
+        assert all(m["id"] != middle["id"] for m in st.chat_store.load_recent(200)), \
+            "聊天库里仍残留已删除的消息"
+
+        removed = st.delete_chat_messages([a["id"], b["id"]])
+        assert removed == 2, f"整批删除返回 {removed}"
+        assert all(m["id"] not in (a["id"], b["id"])
+                   for m in st.chat_store.load_recent(200)), "整批删除后聊天库仍有残留"
+        st.clear_chat()
+
     def t_chat_snapshot_isolated(self):
         """接口拿到的是快照：清理线程事后给 file 加 deleted，不能污染已返回的数据"""
         st = self.czt.app_state
@@ -1007,6 +1037,7 @@ class SmokeTest:
             self.check("删除文件", self.t_delete)
             self.check("聊天附件消息", self.t_chat_file_message)
             self.check("聊天增量拉取", self.t_chat_incremental)
+            self.check("聊天消息删除", self.t_chat_delete_message)
             self.check("聊天快照与原始数据隔离", self.t_chat_snapshot_isolated)
             self.check("路径穿越防护", self.t_traversal)
             self.check("流式上传超限拒绝", self.t_too_large_stream)
