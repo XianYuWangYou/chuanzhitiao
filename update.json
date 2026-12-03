@@ -1,12 +1,12 @@
 {
-  "version": "1.12.0",
-  "tag": "v1.12.0",
-  "title": "v1.12.0",
-  "file": "chuanzhitiao-v1.12.0.exe",
-  "url": "https://gitee.com/xianyuwangyou/chuanzhitiao/releases/download/v1.12.0/chuanzhitiao-v1.12.0.exe",
-  "size": 28668161,
-  "sha256": "80fca8bd969e51eb3100bb6aba63acb21ea18c72a6a96e19d763f058c305ab5d",
-  "notes": "- feat: 聊天新消息浮标，上翻历史时提示未读数并一键回到最新",
-  "published_at": "2026-12-03",
-  "release_url": "https://gitee.com/xianyuwangyou/chuanzhitiao/releases/tag/v1.12.0"
+  "version": "1.12.1",
+  "tag": "v1.12.1",
+  "title": "v1.12.1",
+  "file": "chuanzhitiao-v1.12.1.exe",
+  "url": "https://gitee.com/xianyuwangyou/chuanzhitiao/releases/download/v1.12.1/chuanzhitiao-v1.12.1.exe",
+  "size": 28668292,
+  "sha256": "eb75f94d25fff56936d3ee887dc1095372eef5fc61fec5f9f320b8ff8067c1be",
+  "notes": "- 修复网页端预览图右侧被裁切，README 精简\n- 调整版本号判定：minor 只认独立完整模块，其余一律 patch",
+  "published_at": "2026-12-04",
+  "release_url": "https://gitee.com/xianyuwangyou/chuanzhitiao/releases/tag/v1.12.1"
 }
