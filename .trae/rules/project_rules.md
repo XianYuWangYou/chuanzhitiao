@@ -10,9 +10,48 @@
 
 ## 项目定位
 
-- 个人自用的局域网文件快传小工具：Windows 桌面端（CustomTkinter）+ 内嵌网页端（手机浏览器）。
-- 使用者只有作者本人，设备都在同一局域网且可信。**不要**主动加鉴权、访问口令、HTTPS、CSP、限流等安全加固——投入产出比不成立。
-- 只跑 Windows。代码里的 `darwin` / `linux` / `ifconfig` / `xdg-open` 分支属于历史残留，不要基于它们做跨平台设计。
+- **阶段一（已完成）**：个人自用的局域网文件快传工具，Windows 桌面端（CustomTkinter）+ 内嵌网页端（手机浏览器），设备同网段且可信，无鉴权。
+- **阶段二（目标，尚未开始）**：把软件**分发给网友，各自在自己的局域网里运行**。这不是把服务托管出去——每个用户跑的都是自己的实例，数据只留在自己电脑上，作者不运营任何公共服务。因此「对外开放」= 开源分发 + 陌生用户可用，**不等于** 公网部署、多租户、SaaS。
+- 阶段一的「设备都在同一局域网且可信」在阶段二**依然成立**（每个实例只服务自己的网段），但「可信」要打个折：宿舍、办公室、咖啡馆、公共 WiFi 里同网段的不一定是熟人。鉴权、HTTPS、配额、限流这些**仍然不做**——它们是给公网托管准备的，与本产品形态不符。
+- **只跑 Windows 已在阶段二确认**（Linux 是远期可选项，当前不做）。代码深度绑定 Windows：`winreg`（开机自启）、`ctypes.windll` / `user32` / `shell32`（剪贴板、拖放、窗口样式）、`powershell` / `netsh`（热点、网络修复）、Windows 命名互斥体（单实例）。这些**继续保留**，不要为了「将来可能跨平台」做抽象层。
+
+## 阶段二决策（已定 / 未定）
+
+已由作者拍板，不要反复征求意见，也不要私自推翻：
+
+- **聊天可见性**：维持**公共频道**——一个实例内的所有设备共享同一份记录。这本来就是产品设计（同一局域网的人互相传话），不是新增多租户能力。不要引入分设备会话、登录、用户表。
+- **存储**：**已迁移到 SQLite**（`sqlite3` 是标准库，不新增第三方依赖）。理由不是「多用户写放大」，而是**数据量增长**：消息与传输历史变多后，`chat_history.json` 每次全量重写会越来越慢，也无法分页/增量查询。聊天与传输历史进 `chat.db`，`config.json` 继续留作本机设置。
+- **统计**：设备数、累计打开次数、传输容量汇总可以做，但**必须纯本地、只存在本机数据库**。禁止上报、禁止埋点、禁止任何联网回传（更新检查除外）。
+- **平台范围**：**只发 Windows**。Linux 是「以后可能」，不是当前目标——发行版差异大、打包与托盘/热点适配工作量远超收益，**不要为 Linux 做任何提前重构**，也不要顺手加「为了跨平台」的抽象层。等作者明确说要做时再单独立项评估。
+
+## 分发与平台
+
+「分发给网友」的门槛不在服务器，而在下面这些现实问题。当前只发 Windows：
+
+- **平台范围**：Windows-only。macOS 需要 `.app` + Gatekeeper 公证（$99/年），Linux 发行版碎片化，两者都需要重写托盘 / 热点 / 单实例 / 自启（现有实现全是 Windows API，见「项目定位」）。这些**不在当前计划内**。代码里的 `darwin` / `linux` / `ifconfig` / `xdg-open` 分支仍按历史残留处理，不要基于它们做设计。
+- **不要加深平台绑定，但也不要提前抽象**：新功能能用 `os` / `pathlib` 等跨平台 API 就顺手用，但不要为了「将来可能跨平台」把现有 Windows 逻辑改造成适配层——那是纯浪费。真有 Linux 需求时再统一处理。
+- **杀软误报**：PyInstaller 单文件 exe 未签名，被 Windows Defender / 国产杀软报毒是常态。缓解手段按成本排序：不加壳、避免敏感 API 组合、提供源码构建说明、申请代码签名证书。**不要为了「看起来干净」引入壳或加密工具**，那只会让误报更严重。
+- **首次运行体验**：陌生用户会遇到防火墙弹窗、端口占用、不知道手机怎么连。这些必须在 UI 里有一句话解释，不能指望读 README。
+- **更新清单**：`update.json` 目前只指向一个 Windows exe，**保持单平台结构**，不要提前加平台字段。
+- **作者不承担内容责任**：每个实例的数据留在用户自己机器上，作者既不运营也不存储。README 要写清这一点，避免被当成「作者的网盘」。
+
+## 同网段安全与健壮性底线
+
+**明确不做**（都是公网托管才需要的东西，本项目形态不适用，不要以「开放给网友了」为理由重新引入）：
+
+- 访问口令 / 邀请码 / 登录 / 用户表
+- HTTPS、证书、CSP、反代头解析、可信代理校验
+- 单设备配额、全局磁盘水位（GB 级）、上传并发限制、每 IP 限流
+- 内容审核、举报入口、上传类型白名单
+
+**必须做**（成本低、风险真实，属于「别让用户因为用了这个软件而中招」）：
+
+- **设备身份继续用来源 IP**：每个实例只服务自己网段，IP 是最自然的标识，现有 [`_client_ip()`](file:///c:/typecode/chuanzhitiao/chuanzhitiao.py#L1472-L1473)、`devices.json` 按 IP 键控、头像文件名按 IP 哈希，全部保持现状。**不要**引入 cookie 令牌或设备注册——DHCP 换 IP 会显示成新设备，这是可接受的已知行为。接入反代才需要换标识，而本项目不接反代。
+- **`/preview` 的 XSS 必须收口**：同网段里可能有不可信的设备（宿舍、办公室、公共 WiFi），一个恶意用户上传 `.html` / `.svg`，就能在所有人的浏览器里同源执行脚本，读取聊天、下载他人文件。所以：可执行类型（`text/html`、`image/svg+xml`、`application/xhtml+xml`、`text/xml` 等）一律强制 `Content-Disposition: attachment`，并对所有响应加 `X-Content-Type-Options: nosniff`。这是唯一需要认真对待的安全项。
+- **路径与文件名**：`_sanitize_filename` / `_resolve_safe_path` / `_unique_filepath` 的现有防护不得削弱，这是防止用户误操作把文件写到别处，比防攻击更实际。
+- **原子落盘与损坏备份**：`_atomic_write_json` / `_backup_corrupt_file` 对陌生用户更重要——他们的机器可能随时休眠、断电、被强杀，半截文件不能变成「软件坏了」。
+- **隐私**：数据只在本机，不上传任何遥测。「复制诊断信息」之类的功能必须对 IP 做脱敏，因为用户会把它贴到公开的 issue 里。
+- **日志**：仍按 `logger.append` 写本地日志文件即可，不需要为「事后追查」额外记录设备标识——作者不运营，没有追查这回事。
 
 ## 目录结构
 
@@ -34,24 +73,29 @@ tools/                 辅助脚本，不参与运行时
   release.py           打包 + 发布
   capture_previews.py  自动截图
   smoke_test.py        冒烟测试
-config.json            运行时配置，gitignore，首次运行生成
-chat_history.json      聊天记录，gitignore，首次运行生成
-devices.json           设备昵称 / 头像标记（按来源 IP 键控），gitignore，首次运行生成
-device_avatar_*.png    手机端上传的设备头像（文件名是 IP 的哈希），gitignore
-host_avatar.png        本机头像，gitignore
-work/                  默认工作目录（传输文件缓存），gitignore，可随时清空
+data/                  全部运行时数据，gitignore；打包后在 exe 同级，开发时在仓库根
+  config.json          运行时配置，首次运行生成
+  chat.db              聊天与传输历史（SQLite，含 -wal/-shm），首次运行生成
+  chat_history.json    旧版聊天记录，只在迁移时读取，导入成功后改名 chat_history.imported.json
+  devices.json         设备昵称 / 头像 / 用量（按来源 IP 键控，见「同网段安全与健壮性底线」）
+  avatars/             设备头像与本机头像 PNG（device_avatar_<IP哈希>.png、host_avatar.png）
+  work/                默认工作目录（传输文件缓存），可随时清空
 output/  build/        打包产物与中间缓存，gitignore，可随时删
 ```
 
-- 顶层只放「应用入口 + 随包资源 + 仓库级元数据」。新增脚本进 `tools/`，新增网页资源进 `static/`，新增预览图进 `pic/`。
-- **不要新增顶层目录**（`src/`、`docs/`、`assets/` 之类）：项目小到多一层目录就是净负担。
-- 运行时文件 `config.json` / `chat_history.json` / `devices.json` / 头像 PNG 始终与程序同级（打包后是 exe 目录），不要挪进子目录。
-- **四个 JSON 不要合并**，它们生命周期完全不同：
-  - `config.json`：本机设置，每次改设置整体重写，gitignore。
-  - `chat_history.json`：聊天数据，每条消息整体重写、可单独清空，gitignore。
-  - `devices.json`：设备昵称与头像标记，按来源 IP 键控，清头像不影响聊天与设置，gitignore。
+- 顶层只放「应用入口 + 随包资源 + 仓库级元数据 + 运行时 `data/`」。新增脚本进 `tools/`，新增网页资源进 `static/`，新增预览图进 `pic/`。
+- **源码顶层不要新增目录**（`src/`、`docs/`、`assets/` 之类）：项目小到多一层目录就是净负担。这条只约束源码与仓库结构，**运行时 `data/` 是唯一例外**。
+- **运行时数据统一收进 `data/`**：`config.json`、`chat.db`（含 `-wal`/`-shm`）、`devices.json`、头像 PNG（`data/avatars/`）、传输缓存（`data/work/`）。打包后是 exe 同级的 `data/`，开发时是仓库根的 `data/`。不要让它们散落在程序目录：陌生用户下载单文件 exe 后，旁边一堆散文件会分不清哪些能删，头像按设备 IP 生成、数量无界，最需要收进子目录。所有路径从 `_config_dir()` 推导，不要在别处硬拼 `data/`。
+- **老布局迁移必须一次做对**：`config.json` / `chat.db` / `devices.json` / 头像 PNG 从程序同级搬进 `data/`。迁移前先把 `work/` 里的文件物理搬进 `data/work/`——`_migrate_save_directory` 只改配置指向、不搬文件，光改路径会让历史文件在软件里「消失」而磁盘上还在；`host_avatar` 存的是绝对路径字符串，文件挪位后必须重写配置或让读取端「新位置优先」；旧 `device_avatar_*.png` 搬进 `data/avatars/`（文件名是 IP 哈希、无路径依赖，可直接搬）。迁移只执行一次，成功后不删除旧数据（留档，至少保证可回滚），并用 `smoke_test.py` 断言覆盖「迁移后 work 文件与头像仍可见」。
+- **`data/` 建不出来时不能启动失败**：装在 `C:\Program Files` 这类不可写位置时回退到 `_user_data_dir()`。当前 `_user_data_dir()` 只兜底 work 目录，接入 `data/` 时要把这条回退链路真正补上，不要只靠 `mkdir` 抛异常。
+- `.gitignore` 整个忽略 `data/`，不要逐文件写规则。
+- **`config.json` / `devices.json` 与 `update.json` 不要合并**，它们生命周期完全不同：
+  - `config.json`：本机设置，每次改设置整体重写，位于 `data/`。
+  - `devices.json`：设备身份与昵称 / 头像 / 用量，清头像不影响聊天与设置，位于 `data/`。
   - `update.json`：发布清单，必须留在仓库根目录供客户端拉取，只在发版时由 `tools/release.py` 改写。
-  合并会把设置写入与聊天写入绑在一起（一次聊天重写整份设置，一次改设置重写整份聊天），还会让「清空聊天」和配置互相拖累。
+  合并会把设置写入与设备写入绑在一起（一次改设置重写整份设备资料），还会让「清头像」和配置互相拖累。聊天记录已独立进 `chat.db` 的 `messages` 表，不要塞回 JSON。
+- SQLite 库文件 `data/chat.db` 与其余运行时数据同在 `data/`、gitignore；「清空聊天」只 `DELETE FROM messages` 并复位自增序号，不要 `DROP` 整库。
+- 旧版 `data/chat_history.json` 读到即导入 `data/chat.db`，导入成功后改名 `data/chat_history.imported.json` 留档（不要删除，回滚靠改回文件名）；解析失败按损坏文件备份为 `data/chat_history.corrupt.json`。导入只发生在 `messages` 表为空时，避免重复导入。
 - `version.txt` 也不要并入 `update.json`：它是开发期的工作版本号，`tools/release.py` 以它的提交历史判定递增基准；`update.json` 是已发布版本的快照。
 
 ## 代码结构约定
@@ -65,9 +109,10 @@ output/  build/        打包产物与中间缓存，gitignore，可随时删
   - 页面里所有 `fetch()` 打到的路由，必须能在 `chuanzhitiao.py` 的 API 路由区找到同名定义。
 - 网页端页面在模块导入时由 `_load_index_html()` 读入内存（`MAIN_HTML`），请求时只做占位符替换；缺失 `static/index.html` 会记 ERROR 日志并返回提示页，不要改成每个请求都读盘。
 - 版本号唯一来源是 `version.txt`，不要在别处硬编码版本号。
-- `config.json` / `chat_history.json` / `devices.json` 与程序同级，明文 JSON；改配置项必须走 `ConfigManager`，不要直接改文件。四份 JSON 各司其职，不要合并（理由见「目录结构」）。
+- `data/config.json` / `data/devices.json` 明文 JSON，与其余运行时数据同在 `data/`；改配置项必须走 `ConfigManager`，不要直接改文件。
 - **运行时 JSON 一律用 `_atomic_write_json()` 落盘**（写 `.tmp` 再 `os.replace`），不要直接 `open(path, 'w')` 覆盖：写一半崩溃会留下半截文件，下次加载失败只能回退成默认值或空数据。加载失败时 `_backup_corrupt_file()` 会把原文件改名为 `*.corrupt.json` 留档，不要改成静默丢弃。
 - 新增设置项的标准动作：`_default_config()` 加默认值 → 加 property（getter+setter，setter 里 `save()`）→ 设置页加控件。
+- **聊天与传输历史只走 `ChatStore`（`chat.db`）**：`_append_chat` / `replace_chat_file` / `mark_file_deleted` / `clear_chat` 已全部改为单行 SQL，不要重新引入「整份历史序列化后覆盖」的写法。库文件损坏或目录不可写时 `ChatStore` 自动降级为内存模式（本次运行仍可聊天，只是不落盘），不要因此让程序启动失败。批量改文件名用单条 `UPDATE ... WHERE file_name IN (...)`（按 500 个一批切开，避开 SQLite 变量上限）。不要为它引入 ORM 或第三方驱动（如 SQLAlchemy、aiosqlite），`sqlite3` 标准库够用。
 - 单实例由 `_acquire_single_instance()`（Windows 命名互斥体）保证；第二次启动会调 `_activate_existing_window()` 把已有窗口拉回前台后退出。不要删除这段，否则两个实例会抢同一个端口和同一个工作目录。
 
 ## 注释
@@ -89,6 +134,8 @@ output/  build/        打包产物与中间缓存，gitignore，可随时删
 - 所有文件读写前必须过 `_sanitize_filename` / `_resolve_safe_path`，禁止直接拼路径。
 - 文件名冲突用 `_unique_filepath`；工作目录只允许平铺文件，不支持子目录。
 - **上传必须原子落盘**：先 `_make_part_path()` 写临时文件（隐藏名 `.czt-upload-*.part`，不会出现在文件列表），成功后 `_commit_part_file()` 在锁内取名并 `os.replace` 改名；任何异常路径都要 `_discard_part_file()` 清理。新增上传入口必须复用这套 helper，不要直接 `aiofiles.open(最终路径)`。
+- **新增上传 / 下载入口必须复用上面的原子落盘 helper**，并沿用现有的单文件上限检查（`max_file_size`）。不需要按设备累计配额或限流。
+- `/preview` 的内联渲染必须按「同网段安全与健壮性底线」收口：可执行类型强制 `attachment` + `nosniff`。
 
 ## UI 原则（作者明确要求，优先级高于「美观」）
 
@@ -115,6 +162,13 @@ output/  build/        打包产物与中间缓存，gitignore，可随时删
 
 **验收**：760x680 下主页首屏无横向滚动条、无裁切；每新增一个控件都要能回答「不显示它会丢失什么信息」，答不出来就删掉。本节无法脚本验证，只能靠自查 + 作者肉眼验收。
 
+**网页端面向陌生用户，桌面端面向作者本人。** 上面的信息密度原则对两端都成立，网页端额外要求：
+
+- **首次打开就能用**：陌生用户第一次打开网页，不知道这是干什么的、手机怎么连。首屏要能自解释（一句话说明用途与用法），不靠读 README。
+- 出错必须给一句人话，不要只抛 `413` / `507` / `500`。用户看不懂状态码，只会觉得「软件坏了」。
+- 保持移动优先：现有 430x900 截图是基线，新增内容不得撑出横向滚动。
+- 同网段是共享空间：设备昵称、聊天、文件本来就对同网段所有人可见，这是产品设计，不要为了「隐私」做隐藏。
+
 ## GUI 约定
 
 - 后台线程禁止直接操作 Tk 控件，一律 `self.root.after(0, ...)`。
@@ -137,9 +191,10 @@ output/  build/        打包产物与中间缓存，gitignore，可随时删
 .\.venv\Scripts\python.exe tools\smoke_test.py
 ```
 
-- `smoke_test.py` 会真实起 uvicorn 并跑：首页与「不依赖外网」、网页轮询间隔注入、本地 pdf.js 资源、状态、两条上传路径、同名改名、下载、预览、缩略图、视图、纸条、删除、路径穿越、超限拒绝、打包下载、原子落盘、中断上传清理、并发同名上传、端口顺延、外部 socket 交给 uvicorn、配置/聊天原子写、损坏 JSON 备份、关闭服务。
-- 它全程使用临时目录，不会改动仓库里的 `config.json` / `chat_history.json` / `devices.json`。
+- `smoke_test.py` 会真实起 uvicorn 并跑：首页与「不依赖外网」、网页轮询间隔注入、本地 pdf.js 资源、状态、两条上传路径、同名改名、下载、预览、缩略图、视图、纸条、删除、路径穿越、超限拒绝、打包下载、原子落盘、中断上传清理、并发同名上传、端口顺延、外部 socket 交给 uvicorn、配置原子写与聊天落库、旧聊天记录迁移到 SQLite、损坏 JSON 备份、关闭服务。
+- 它全程使用临时目录，不会改动仓库里的 `data/`。
 - 目前没有 `[KNOWN]` 项；若以后发现新的已知问题，用 `known_issue=True` 标记，修好后必须改成硬断言。
+- 阶段二开始改造后，`smoke_test.py` 必须补一条安全断言：`/preview` 对 `text/html` / `image/svg+xml` 不返回可内联执行的响应（应为 `attachment` + `nosniff`）。**已由「可执行类型预览强制下载」覆盖**，不要退回成内联渲染。其余安全断言（口令、配额、限流、反代头）本项目不做，不要加。
 - **改动了 GUI 时必须额外自查 UI 原则**：新增控件是否可合并/降级/省略、间距是否沿用基准值、`760x680` 下是否被撑出滚动条。这类问题脚本查不出来，只能人工看。
 
 ## 发布
@@ -147,4 +202,5 @@ output/  build/        打包产物与中间缓存，gitignore，可随时删
 - 版本号由 `tools/release.py` 自动判定，不要手改 `version.txt`。
 - 发布前先 `python tools\release.py --dry-run` 看版本号，确认后再执行 `python tools\release.py`（脚本也会在打包前要求回车确认）。
 - `update.json` 与 `version.txt` 由脚本自动维护并推送。
-- README 预览图由脚本自动维护：发布前 `tools/capture_previews.py` 会启动主窗口、切页截图并覆盖 `pic/picN.PNG`（用临时配置目录，不碰仓库里的 `config.json`），随后 `tools/release.py` 按 `pic/` 目录同步 `<!-- preview:start -->` 与 `<!-- preview:end -->` 之间的行。**不要再手动截图或手删旧图**；改了 GUI 只需跑一次发布流程。
+- README 预览图由脚本自动维护：发布前 `tools/capture_previews.py` 会启动主窗口、切页截图并覆盖 `pic/picN.PNG`（用临时配置目录，不碰仓库里的 `data/`），随后 `tools/release.py` 按 `pic/` 目录同步 `<!-- preview:start -->` 与 `<!-- preview:end -->` 之间的行。**不要再手动截图或手删旧图**；改了 GUI 只需跑一次发布流程。
+- 发布产物面向陌生用户，README 与 Release 说明要写清：Windows only（若未扩平台）、首次运行会有防火墙提示、数据只在本机。
