@@ -4591,8 +4591,13 @@ class ServerUI:
         if key == "chat" and not self._chat_initial_scrolled:
             self.root.after_idle(self._chat_scroll_to_bottom)
         if key == "chat" and self._unread_chat:
+            # 离开期间累积的未读，切回时若仍停在历史位置就转成浮标计数，
+            # 否则用户只看到角标消失、内容却没跟上。
+            if not self._chat_is_at_bottom():
+                self._chat_pin_count += self._unread_chat
             self._unread_chat = 0
             self._set_nav_badge("chat", 0)
+        self._chat_update_pin()
 
     def _make_card(self, parent, title=None):
         card = ctk.CTkFrame(parent, fg_color=self.BG_CARD, corner_radius=6, border_width=1, border_color=("#e5e5e5", "#404040"))
@@ -4767,6 +4772,8 @@ class ServerUI:
         self._pages["chat"] = page
         self._chat_last_key = None
         self._chat_initial_scrolled = False
+        self._chat_pin_count = 0
+        self._chat_pin_shown = False
 
         wrap = ctk.CTkFrame(page, fg_color=self.CHAT_BG, corner_radius=6,
                             border_width=1, border_color=("#e5e5e5", "#404040"))
@@ -4774,6 +4781,9 @@ class ServerUI:
         self._chat_scroll = ctk.CTkScrollableFrame(wrap, fg_color="transparent", corner_radius=0)
         self._chat_scroll.pack(fill=tk.BOTH, expand=True, padx=8, pady=8)
         self._chat_scroll._parent_canvas.bind("<Configure>", self._chat_scroll_to_bottom, add="+")
+        # 滚轮、拖滚动条、yview_moveto 都会经过 yscrollcommand，包一层才能统一同步
+        # 「N 条新消息」浮标的显隐，而不是只在收到消息那一刻判断一次。
+        self._chat_scroll._parent_canvas.configure(yscrollcommand=self._chat_on_yscroll)
         # 聊天区空白处右键直接给「清空记录」入口，不为此新增任何可见控件
         for _blank in (self._chat_scroll, self._chat_scroll._parent_canvas):
             _blank.bind("<Button-3>", lambda e: self._show_chat_menu(
@@ -4814,6 +4824,13 @@ class ServerUI:
         self._bind_tooltip(
             self._chat_send_btn,
             "输入框为空时点这里选文件；有文字就变成发送按钮。文件也可直接拖进窗口或按 Ctrl+V 粘贴")
+
+        # 用户上翻看历史时新消息会静默插入，浮标是唯一提示；贴底即自动消失，
+        # 不常驻、不占聊天区空间。x 留出 24px 避开右侧滚动条。
+        self._chat_pin_btn = ctk.CTkButton(
+            wrap, text="", width=112, height=26, corner_radius=4,
+            font=ctk.CTkFont(family="Segoe UI", size=12),
+            command=self._chat_jump_latest)
 
         self._refresh_chat_ui()
 
@@ -5010,6 +5027,56 @@ class ServerUI:
             self._chat_initial_scrolled = True
         except Exception:
             pass
+
+    def _chat_on_yscroll(self, first, last):
+        try:
+            self._chat_scroll._scrollbar.set(first, last)
+        except Exception:
+            pass
+        try:
+            # 贴底时清掉计数：用户手动滚到底，或点浮标跳转，都走这里统一收口。
+            if float(last) >= 0.999 and self._chat_pin_count:
+                self._chat_pin_count = 0
+            self._chat_update_pin()
+        except Exception:
+            pass
+
+    def _chat_is_at_bottom(self):
+        try:
+            _first, last = self._chat_scroll._parent_canvas.yview()
+            return last >= 0.999
+        except Exception:
+            return True
+
+    def _chat_update_pin(self):
+        btn = getattr(self, "_chat_pin_btn", None)
+        if btn is None:
+            return
+        show = self._chat_pin_count > 0 and getattr(self, "_current_page", None) == "chat"
+        text = f"{self._chat_pin_count} 条新消息 ↓" if show else ""
+        # 滚动时 yscrollcommand 每帧都回调，状态没变就直接返回，避免重复重绘按钮。
+        if show == getattr(self, "_chat_pin_shown", False) and \
+                text == getattr(self, "_chat_pin_text", ""):
+            return
+        self._chat_pin_shown = show
+        self._chat_pin_text = text
+        try:
+            if show:
+                btn.configure(text=text, width=max(96, 14 * len(text)))
+                btn.place(relx=1.0, rely=1.0, anchor="se", x=-24, y=-10)
+                btn.lift()
+            else:
+                btn.place_forget()
+        except Exception:
+            pass
+
+    def _chat_jump_latest(self):
+        try:
+            self._chat_scroll._parent_canvas.yview_moveto(1.0)
+        except Exception:
+            pass
+        self._chat_pin_count = 0
+        self._chat_update_pin()
 
     def _create_chat_item(self, item):
         if item["kind"] == "sep":
@@ -5297,7 +5364,9 @@ class ServerUI:
         side = 340
         st = {"img": src, "w": src.width, "h": src.height,
               "scale": 1.0, "min": 1.0, "max": 1.0,
-              "ox": 0.0, "oy": 0.0, "photo": None, "item": None}
+              "ox": 0.0, "oy": 0.0, "vx": 0.0, "vy": 0.0,
+              "prev": None, "pkx": 1.0, "pky": 1.0,
+              "photo": None, "item": None}
         result = {"im": None}
 
         win = ctk.CTkToplevel(self.root)
@@ -5327,20 +5396,64 @@ class ServerUI:
         slider = ctk.CTkSlider(wrap, from_=0, to=100, height=16)
         slider.pack(fill="x", pady=(8, 0))
 
-        def render(rebuild=False):
+        pending = {"job": None}
+
+        def render():
             s = st["scale"]
-            if rebuild or st["photo"] is None:
-                disp = st["img"].resize(
-                    (max(1, round(st["w"] * s)), max(1, round(st["h"] * s))),
-                    Image.LANCZOS)
-                st["photo"] = ImageTk.PhotoImage(disp)
-                if st["item"] is None:
-                    st["item"] = canvas.create_image(0, 0, anchor="nw", image=st["photo"])
-                else:
-                    canvas.itemconfigure(st["item"], image=st["photo"])
             st["ox"] = min(0.0, max(side - st["w"] * s, st["ox"]))
             st["oy"] = min(0.0, max(side - st["h"] * s, st["oy"]))
-            canvas.coords(st["item"], st["ox"], st["oy"])
+            # 只渲染裁切框内的可见区域：整图在 4 倍放大时有上千万像素，
+            # 每帧整图重采样再建 PhotoImage 要几十毫秒，拖动必卡。
+            x0 = max(0.0, -st["ox"] / s)
+            y0 = max(0.0, -st["oy"] / s)
+            x1 = min(float(st["w"]), (side - st["ox"]) / s)
+            y1 = min(float(st["h"]), (side - st["oy"]) / s)
+            # 缩小到 2 倍显示尺寸以上时改用预缩图采样：1600px 原图缩到 340px
+            # 单帧要 30~45ms，从 680px 预缩图取样只要 9ms 左右。
+            img = st["img"]
+            kx = ky = 1.0
+            if st["prev"] is not None and s <= st["min"] * 2:
+                img = st["prev"]
+                kx, ky = st["pkx"], st["pky"]
+            bx0 = max(0, int(x0 * kx) - 1)
+            by0 = max(0, int(y0 * ky) - 1)
+            bx1 = min(img.width, int(x1 * kx) + 2)
+            by1 = min(img.height, int(y1 * ky) + 2)
+            st["vx"], st["vy"] = bx0 / kx, by0 / ky
+            src_w = (bx1 - bx0) / kx
+            src_h = (by1 - by0) / ky
+            out_w = max(1, round(src_w * s))
+            out_h = max(1, round(src_h * s))
+            shrink = max(src_w / out_w, src_h / out_h)
+            # 大幅缩小时 BOX 的均值采样比 BILINEAR 更干净且更快；放大时用 BILINEAR。
+            method = Image.BOX if shrink > 1.8 else Image.BILINEAR
+            disp = img.crop((bx0, by0, bx1, by1)).resize((out_w, out_h), method)
+            st["photo"] = ImageTk.PhotoImage(disp)
+            if st["item"] is None:
+                st["item"] = canvas.create_image(0, 0, anchor="nw", image=st["photo"])
+            else:
+                canvas.itemconfigure(st["item"], image=st["photo"])
+            canvas.coords(st["item"], st["ox"] + st["vx"] * s, st["oy"] + st["vy"] * s)
+
+        def flush_render():
+            pending["job"] = None
+            try:
+                render()
+            except tk.TclError:
+                pass
+
+        def schedule_render():
+            # 滑块 command 与滚轮会连发多次，合并成 16ms 一帧的重渲染。
+            if pending["job"] is None:
+                pending["job"] = win.after(16, flush_render)
+
+        def stop_pending():
+            if pending["job"] is not None:
+                try:
+                    win.after_cancel(pending["job"])
+                except Exception:
+                    pass
+                pending["job"] = None
 
         def set_zoom(pct):
             try:
@@ -5356,7 +5469,7 @@ class ServerUI:
             st["scale"] = target
             st["ox"] = side / 2 - cx * (target / old)
             st["oy"] = side / 2 - cy * (target / old)
-            render(rebuild=True)
+            schedule_render()
 
         def nudge(step):
             value = max(0.0, min(100.0, float(slider.get()) + step))
@@ -5375,15 +5488,21 @@ class ServerUI:
             st["ox"] += event.x - drag["x"]
             st["oy"] += event.y - drag["y"]
             drag["x"], drag["y"] = event.x, event.y
-            render()
+            schedule_render()
 
         def on_ok():
+            stop_pending()
             s = st["scale"]
+            # 拖动后立刻点确定时，节流的最后一帧可能还没执行，ox/oy 仍是未夹紧的原始值；
+            # 这里按 render 同样的规则夹一次，保证导出与预览一致。
+            st["ox"] = min(0.0, max(side - st["w"] * s, st["ox"]))
+            st["oy"] = min(0.0, max(side - st["h"] * s, st["oy"]))
             result["im"] = _crop_square_pil(
                 st["img"], -st["ox"] / s, -st["oy"] / s, side / s)
             win.destroy()
 
         def on_cancel():
+            stop_pending()
             win.destroy()
 
         slider.configure(command=set_zoom)
@@ -5414,7 +5533,16 @@ class ServerUI:
         st["scale"] = st["min"]
         st["ox"] = (side - st["w"] * st["scale"]) / 2
         st["oy"] = (side - st["h"] * st["scale"]) / 2
-        render(rebuild=True)
+        # CTkSlider 默认 value=50，会把滑块画在中间；初始 scale 对应 0%，必须显式归零。
+        slider.set(0)
+        # 预缩一张 2 倍显示尺寸的采样源：最小缩放时可见区覆盖整张原图，
+        # 每帧重采样 1600px 原图要 30ms 以上，从 680px 预缩图取样只要 9ms。
+        pw = min(st["w"], max(1, round(st["w"] * st["min"] * 2)))
+        ph = min(st["h"], max(1, round(st["h"] * st["min"] * 2)))
+        if pw < st["w"] or ph < st["h"]:
+            st["prev"] = st["img"].resize((pw, ph), Image.BOX)
+            st["pkx"], st["pky"] = pw / st["w"], ph / st["h"]
+        render()
 
         win.update_idletasks()
         w = win.winfo_reqwidth()
@@ -6291,7 +6419,9 @@ class ServerUI:
         self._chat_text_widget.clear()
         self._chat_last_key = None
         self._unread_chat = 0
+        self._chat_pin_count = 0
         self._set_nav_badge("chat", 0)
+        self._chat_update_pin()
         self._refresh_chat_ui()
         logger.append("聊天记录已清空", "INFO")
         self._chat_set_hint("聊天记录已清空")
@@ -8146,10 +8276,15 @@ class ServerUI:
             self.cache_limit_var.set(str(app_state.config.cache_limit_value))
 
     def _on_chat_received(self, entry: dict):
+        was_at_bottom = self._chat_is_at_bottom()
         self._refresh_chat_ui()
         if self._current_page != "chat":
             self._unread_chat += 1
             self._set_nav_badge("chat", self._unread_chat)
+        elif not was_at_bottom:
+            # 正在聊天页但往上翻了：不强制滚动，用浮标提示，点击才跳。
+            self._chat_pin_count += 1
+            self._chat_update_pin()
 
     def _show_net_warning(self, text: str):
         self._net_warn_label.configure(text=text)

@@ -286,6 +286,7 @@
             left: 0;
             top: 0;
             transform-origin: 0 0;
+            will-change: transform;
             pointer-events: none;
             -webkit-user-drag: none;
             user-select: none;
@@ -915,6 +916,28 @@
             flex-direction: column;
             height: 70vh;
         }
+        .chat-wrap {
+            position: relative;
+            flex: 1;
+            min-height: 0;
+            display: flex;
+            flex-direction: column;
+        }
+        .chat-pin {
+            position: absolute;
+            right: 12px;
+            bottom: 12px;
+            z-index: 2;
+            padding: 6px 12px;
+            border: none;
+            border-radius: var(--radius);
+            background: var(--accent);
+            color: #fff;
+            font-size: 12px;
+            line-height: 1;
+            cursor: pointer;
+            box-shadow: 0 2px 8px rgba(0, 0, 0, 0.18);
+        }
         .chat-box {
             flex: 1;
             overflow-y: auto;
@@ -1375,8 +1398,12 @@
             </div>
 
             <div id="chat" class="tab-content active">
-                <div class="chat-box" id="chatBox">
-                    <div class="chat-empty">同一 Wi-Fi 下的设备都能看到这里，发消息或选文件即可互传</div>
+                <div class="chat-wrap">
+                    <div class="chat-box" id="chatBox">
+                        <div class="chat-empty">同一 Wi-Fi 下的设备都能看到这里，发消息或选文件即可互传</div>
+                    </div>
+                    <button class="chat-pin" id="chatPin" type="button"
+                            onclick="jumpChatLatest()" style="display:none;"></button>
                 </div>
 
                 <div class="chat-input-bar">
@@ -1957,6 +1984,26 @@
             return box.scrollHeight - box.scrollTop - box.clientHeight < 80;
         }
 
+        let _chatPinCount = 0;
+
+        function setChatPin(n) {
+            _chatPinCount = Math.max(0, n);
+            const el = document.getElementById('chatPin');
+            if (!el) return;
+            if (_chatPinCount > 0) {
+                el.textContent = _chatPinCount + ' 条新消息 ↓';
+                el.style.display = '';
+            } else {
+                el.style.display = 'none';
+            }
+        }
+
+        function jumpChatLatest() {
+            const box = document.getElementById('chatBox');
+            box.scrollTop = box.scrollHeight;
+            setChatPin(0);
+        }
+
         const _CHAT_RENDER_STEP = 60;
         let _chatRenderLimit = _CHAT_RENDER_STEP;
 
@@ -2008,7 +2055,7 @@
             });
         }
 
-        function renderChat(messages) {
+        function renderChat(messages, newCount) {
             const box = document.getElementById('chatBox');
             const pendingMsgs = chatPendingMsgs();
             const source = (messages || []).concat(pendingMsgs);
@@ -2017,6 +2064,7 @@
                     box.innerHTML = '<div class="chat-empty">同一 Wi-Fi 下的设备都能看到这里，发消息或选文件即可互传</div>';
                 }
                 _chatMessages = [];
+                setChatPin(0);
                 return;
             }
             const stick = chatNearBottom(box);
@@ -2060,7 +2108,12 @@
             }
 
             _chatMessages = messages;
-            if (stick) box.scrollTop = box.scrollHeight;
+            if (stick) {
+                box.scrollTop = box.scrollHeight;
+                if (_chatPinCount) setChatPin(0);
+            } else if (newCount > 0) {
+                setChatPin(_chatPinCount + newCount);
+            }
         }
 
         // 轮询可能重叠：请求慢于间隔时，两次响应会用同一个 since_id 拿到同一批消息，
@@ -2094,10 +2147,11 @@
                     && data.state_revision !== _chatStateRevision;
                 if (data.state_revision !== undefined) _chatStateRevision = data.state_revision;
                 if (since > 0) {
+                    const before = _chatMessages.length;
                     const merged = chatMerge(_chatMessages, incoming);
                     if (merged !== _chatMessages) {
                         _chatMessages = merged;
-                        renderChat(_chatMessages);
+                        renderChat(_chatMessages, Math.max(0, merged.length - before));
                     }
                     if (stateChanged) {
                         return loadChat(true);
@@ -2359,6 +2413,7 @@
         let _cropState = null;
         const _cropPointers = new Map();
         let _cropPinch = null;
+        let _cropFrame = 0;
 
         function cropHint(text) {
             document.getElementById('profileHint').textContent = text;
@@ -2379,6 +2434,10 @@
                     url: url, img: el, w: w, h: h, name: file.name || '头像',
                     side: 0, min: 1, max: 4, scale: 1, ox: 0, oy: 0
                 };
+                // 图片按原始像素只设一次尺寸，之后平移缩放全部走 transform：
+                // 每帧改 width/height 会强制重排整张大图，这是拖动掉帧的根因。
+                el.style.width = w + 'px';
+                el.style.height = h + 'px';
                 document.getElementById('cropModal').classList.add('active');
                 layoutCropStage();
             };
@@ -2413,12 +2472,26 @@
             st.ox = Math.min(0, Math.max(st.side - dw, st.ox));
             st.oy = Math.min(0, Math.max(st.side - dh, st.oy));
             const el = document.getElementById('cropImage');
-            el.style.width = dw + 'px';
-            el.style.height = dh + 'px';
-            el.style.transform = 'translate(' + st.ox + 'px,' + st.oy + 'px)';
+            el.style.transform = 'translate3d(' + st.ox + 'px,' + st.oy + 'px,0) scale(' + st.scale + ')';
             const zoom = document.getElementById('cropZoom');
             const pct = Math.round((st.scale / st.min - 1) / 3 * 100);
             if (zoom.value !== String(pct)) zoom.value = String(pct);
+        }
+
+        // 触屏 pointermove 能到 120Hz，一帧内可能写两三次样式；合并到一次 rAF 里只渲染一帧。
+        function scheduleCropRender() {
+            if (_cropFrame) return;
+            _cropFrame = requestAnimationFrame(function () {
+                _cropFrame = 0;
+                syncCrop();
+            });
+        }
+
+        function cancelCropRender() {
+            if (_cropFrame) {
+                cancelAnimationFrame(_cropFrame);
+                _cropFrame = 0;
+            }
         }
 
         function applyCropZoom(pct) {
@@ -2432,10 +2505,11 @@
             st.scale = next;
             st.ox = st.side / 2 - cx * (next / old);
             st.oy = st.side / 2 - cy * (next / old);
-            syncCrop();
+            scheduleCropRender();
         }
 
         function closeCropModal() {
+            cancelCropRender();
             document.getElementById('cropModal').classList.remove('active');
             const st = _cropState;
             _cropState = null;
@@ -2492,7 +2566,7 @@
             if (_cropPointers.size === 1) {
                 st.ox += cur.x - prev.x;
                 st.oy += cur.y - prev.y;
-                syncCrop();
+                scheduleCropRender();
                 return;
             }
             if (_cropPointers.size !== 2) return;
@@ -2506,7 +2580,7 @@
                 st.scale = next;
                 st.ox = mid.x - cx * next;
                 st.oy = mid.y - cy * next;
-                syncCrop();
+                scheduleCropRender();
             }
             _cropPinch = { dist: dist, x: mid.x, y: mid.y };
         });
@@ -2692,6 +2766,8 @@
         // 滚到顶自动补渲染更早的消息，顶部的「加载更早」按钮作为兜底保留
         chatBoxEl.addEventListener('scroll', () => {
             if (chatBoxEl.scrollTop <= 40) loadOlderChat();
+            // 手动滚回底部就算已读到最新，浮标收起
+            if (_chatPinCount && chatNearBottom(chatBoxEl)) setChatPin(0);
         });
 
         async function handleFiles(files, retryId) {
