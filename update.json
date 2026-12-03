@@ -1,12 +1,12 @@
 {
-  "version": "1.9.0",
-  "tag": "v1.9.0",
-  "title": "v1.9.0",
-  "file": "chuanzhitiao-v1.9.0.exe",
-  "url": "https://gitee.com/xianyuwangyou/chuanzhitiao/releases/download/v1.9.0/chuanzhitiao-v1.9.0.exe",
-  "size": 28301097,
-  "sha256": "6bd6b5b86a8045d48b525c8412ecf5345123cab2fc2a97025a57212289299d86",
-  "notes": "- refactor: 运行时数据统一收进 data/，旧布局自动迁移\n- docs: 补充首次运行说明，规则约定运行时数据统一收进 data/\n- feat: 聊天与传输历史迁移到 SQLite\n- chore: 更新 README 预览图\n- chore: 忽略 gitee_token 令牌文件\n- feat: 网页端上传进度改为显示在聊天卡片内\n- fix: 修复多设备消息归属，聊天按需渲染并降低轮询开销",
+  "version": "1.10.0",
+  "tag": "v1.10.0",
+  "title": "v1.10.0",
+  "file": "chuanzhitiao-v1.10.0.exe",
+  "url": "https://gitee.com/xianyuwangyou/chuanzhitiao/releases/download/v1.10.0/chuanzhitiao-v1.10.0.exe",
+  "size": 28307249,
+  "sha256": "a3cffb391448e6e8795c3c92818ca6a1136ee7fd63b6ddeb93517f886e33cdbf",
+  "notes": "- feat: 聊天消息支持删除，右键删除收进二级菜单",
   "published_at": "2026-12-03",
-  "release_url": "https://gitee.com/xianyuwangyou/chuanzhitiao/releases/tag/v1.9.0"
+  "release_url": "https://gitee.com/xianyuwangyou/chuanzhitiao/releases/tag/v1.10.0"
 }
