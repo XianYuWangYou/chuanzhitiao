@@ -3,7 +3,7 @@ r"""自动截取主窗口各页面，覆盖写入 pic/picN.PNG 预览图。
 release.py 在发布前会自动调用；也可单独运行：
     .\.venv\Scripts\python.exe tools\capture_previews.py
 
-截图在临时配置目录下进行，不会读取或改动仓库里的 config.json / chat_history.json。
+截图在临时配置目录下进行，不会读取或改动仓库里的 config.json / chat.db。
 """
 
 from __future__ import annotations

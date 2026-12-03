@@ -6,7 +6,7 @@
 
 设计原则:
   * 只用标准库 + 项目已有依赖，不引入 pytest / httpx
-  * 全程使用临时目录，跑完后仓库里的 config.json / chat_history.json 保持原样
+  * 全程使用临时目录，跑完后仓库里的 config.json / chat.db 保持原样
   * 标为「已知问题」的检查失败不会让退出码非 0，只做提示（修好后请改成硬断言）
 """
 
@@ -18,6 +18,7 @@ import os
 import re
 import shutil
 import socket
+import sqlite3
 import sys
 import tempfile
 import threading
@@ -57,7 +58,7 @@ class SmokeTest:
             return s.getsockname()[1]
 
     def _snapshot_repo_files(self):
-        for name in ("config.json", "chat_history.json"):
+        for name in ("config.json", "chat_history.json", "chat.db"):
             path = REPO_ROOT / name
             self._snapshot[path] = path.read_bytes() if path.exists() else None
 
@@ -80,7 +81,7 @@ class SmokeTest:
 
         # 导入 chuanzhitiao 会立刻创建 AppState 并建工作目录。
         # 用 CZT_CONFIG_DIR 把配置目录整体挪进临时目录，导入过程就不会碰仓库里的
-        # config.json / chat_history.json，也不会在仓库根建 work/。
+        # config.json / chat.db，也不会在仓库根建 work/。
         os.environ["CZT_CONFIG_DIR"] = str(self.tmp)
 
         import chuanzhitiao as czt
@@ -125,6 +126,11 @@ class SmokeTest:
 
     def _teardown(self):
         self._stop_server()
+        # 不关连接的话 Windows 上 sqlite 文件仍被占用，临时目录删不干净
+        try:
+            self.czt.app_state.chat_store.close()
+        except Exception:
+            pass
         if self.tmp is not None and not self.keep:
             shutil.rmtree(self.tmp, ignore_errors=True)
         elif self.tmp is not None:
@@ -278,6 +284,26 @@ class SmokeTest:
         status, headers, body = self.req("GET", "/preview/alpha.txt")
         assert status == 200, f"预览返回 {status}"
         assert body == b"hello alpha", "预览内容不一致"
+        assert headers.get("x-content-type-options") == "nosniff", "预览缺少 nosniff"
+
+    def t_preview_blocks_executable(self):
+        target = self.work / "evil.html"
+        target.write_text("<script>alert(1)</script>", encoding="utf-8")
+        try:
+            status, headers, _ = self.req("GET", "/preview/evil.html")
+            assert status == 200, f"预览返回 {status}"
+            assert headers.get("content-type", "").startswith("text/html"), \
+                f"内容类型异常: {headers.get('content-type')}"
+            assert "attachment" in headers.get("content-disposition", ""), \
+                "可执行类型预览必须强制 attachment"
+            assert headers.get("x-content-type-options") == "nosniff", "缺少 nosniff"
+        finally:
+            for _ in range(10):
+                try:
+                    target.unlink()
+                    break
+                except PermissionError:
+                    time.sleep(0.1)
 
     def t_thumbnail(self):
         from PIL import Image
@@ -438,7 +464,6 @@ class SmokeTest:
         assert not last["file"].get("deleted"), "失败条目不应被自愈标成已删除"
         assert last["file"].get("error") == "超过上限"
 
-        st._save_chat()
         st._load_chat()
         reloaded = st.chat_messages[-1]
         assert reloaded["file"].get("error") == "超过上限", f"error 字段未持久化: {reloaded}"
@@ -492,7 +517,7 @@ class SmokeTest:
         assert cfg.cache_limit_bytes == 0, "上限为 0 时字节数应为 0（不清理）"
 
     def t_json_atomic_write(self):
-        """配置与聊天记录整体覆盖写必须原子：成功落盘后不留 .tmp 残留，内容可正常解析"""
+        """配置整体覆盖写必须原子；聊天改为逐行落库，不再整份重写 chat_history.json"""
         cfg = self.czt.ConfigManager(str(self.tmp / "atomic_config.json"))
         cfg.save()
         path = self.tmp / "atomic_config.json"
@@ -501,14 +526,67 @@ class SmokeTest:
         assert isinstance(json.loads(path.read_text(encoding="utf-8")), dict), "配置落盘内容损坏"
 
         st = self.czt.app_state
-        st.chat_messages.clear()
+        st.clear_chat()
         st.send_outgoing_chat("原子写测试")
-        chat_file = st._chat_file()
-        assert chat_file.exists(), "聊天记录未落盘"
-        assert not chat_file.with_name(chat_file.name + ".tmp").exists(), "聊天写盘留下了 .tmp 残留"
-        assert isinstance(json.loads(chat_file.read_text(encoding="utf-8")), list), "聊天落盘内容损坏"
-        st.chat_messages.clear()
-        st._save_chat()
+        db = st.chat_store.path
+        assert db.exists(), "聊天库未创建"
+        with sqlite3.connect(str(db)) as conn:
+            rows = conn.execute("SELECT text FROM messages ORDER BY id").fetchall()
+        assert [r[0] for r in rows] == ["原子写测试"], f"聊天库内容不符: {rows}"
+        assert not st._chat_file().exists(), "迁移后不应再写 chat_history.json"
+
+        st.clear_chat()
+        with sqlite3.connect(str(db)) as conn:
+            left = conn.execute("SELECT COUNT(*) FROM messages").fetchone()[0]
+        assert left == 0, f"清空聊天未清库: 剩余 {left} 行"
+
+    def t_chat_json_migration(self):
+        """旧 chat_history.json 启动时导入 chat.db，成功后改名留档、不重复导入"""
+        d = self.tmp / "migrate_chat"
+        d.mkdir()
+        legacy = d / "chat_history.json"
+        legacy.write_text(json.dumps([
+            {"direction": "in", "text": "旧消息一", "time": "2026-01-01 10:00:00",
+             "sender": "1.2.3.4"},
+            {"direction": "out", "text": "", "time": "2026-01-01 10:00:01",
+             "file": {"name": "old.bin", "size": 8, "deleted": True, "batch": "b1"}},
+        ], ensure_ascii=False), encoding="utf-8")
+
+        old_env = os.environ.get("CZT_CONFIG_DIR")
+        os.environ["CZT_CONFIG_DIR"] = str(d)
+        try:
+            st = self.czt.AppState()
+        finally:
+            if old_env is None:
+                os.environ.pop("CZT_CONFIG_DIR", None)
+            else:
+                os.environ["CZT_CONFIG_DIR"] = old_env
+
+        assert len(st.chat_messages) == 2, f"旧记录未导入: {st.chat_messages}"
+        assert st.chat_messages[0]["text"] == "旧消息一", st.chat_messages
+        file_info = st.chat_messages[1]["file"]
+        assert file_info["name"] == "old.bin" and file_info.get("deleted") is True \
+            and file_info.get("batch") == "b1", f"旧文件字段未完整导入: {file_info}"
+        assert st._next_chat_id == 3, f"导入后 id 未续上: {st._next_chat_id}"
+        assert (d / "chat.db").exists(), "迁移后未生成 chat.db"
+        assert not legacy.exists(), "导入成功后旧 JSON 未改名"
+        assert (d / "chat_history.imported.json").exists(), "旧 JSON 留档缺失"
+
+        st._load_chat()
+        assert len(st.chat_messages) == 2, f"重复加载导致记录变化: {st.chat_messages}"
+
+    def t_chat_db_corrupt_recovery(self):
+        """chat.db 不是合法库时备份为 chat.corrupt.db 并重建，不能让程序起不来"""
+        d = self.tmp / "corrupt_db"
+        d.mkdir()
+        (d / "chat.db").write_bytes(b"not a sqlite database" * 32)
+        store = self.czt.ChatStore(d)
+        assert (d / "chat.corrupt.db").exists(), "损坏的聊天库未留档"
+        assert store.count() == 0, f"重建后的聊天库应为空: {store.count()}"
+        mid = store.append("in", "重建后仍可写入", "2026-01-01 00:00:00", "", None)
+        assert mid >= 1, "重建后的聊天库无法写入"
+        assert store.count() == 1, f"写入后条数不符: {store.count()}"
+        store.close()
 
     def t_corrupt_json_backup(self):
         """JSON 解析失败时原文件改名留档，否则下一次保存会把它静默覆盖成默认值"""
@@ -519,7 +597,7 @@ class SmokeTest:
         assert not bad_cfg.exists(), "损坏的配置文件未被移走"
 
         st = self.czt.app_state
-        st.chat_messages.clear()
+        st.clear_chat()
         chat_file = st._chat_file()
         chat_file.write_text("{ 半截数据", encoding="utf-8")
         st._load_chat()
@@ -877,6 +955,7 @@ class SmokeTest:
             self.check("上传后文件列表", self.t_list_after_upload)
             self.check("单文件下载", self.t_download)
             self.check("文件预览", self.t_preview)
+            self.check("可执行类型预览强制下载", self.t_preview_blocks_executable)
             self.check("图片缩略图", self.t_thumbnail)
             self.check("非图片缩略图拒绝", self.t_thumbnail_non_image)
             self.check("视图模式读写", self.t_view_mode)
@@ -900,7 +979,9 @@ class SmokeTest:
             self.check("失败卡片持久化与重试改写", self.t_chat_failure_record)
             self.check("旧工作目录配置迁移", self.t_config_migrate)
             self.check("旧缓存清理配置迁移", self.t_config_migrate_cache_limit)
-            self.check("配置与聊天记录原子写", self.t_json_atomic_write)
+            self.check("配置原子写与聊天落库", self.t_json_atomic_write)
+            self.check("旧聊天记录迁移到 SQLite", self.t_chat_json_migration)
+            self.check("损坏的聊天库自动重建", self.t_chat_db_corrupt_recovery)
             self.check("损坏 JSON 备份留档", self.t_corrupt_json_backup)
             self.check("单文件上限跟随缓存上限", self.t_max_file_follows_cache)
             self.check("关闭服务接口", self.t_shutdown)

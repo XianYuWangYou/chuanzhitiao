@@ -5,6 +5,7 @@ import random
 import string
 import shutil
 import socket
+import sqlite3
 import tempfile
 import zipfile
 import asyncio
@@ -879,16 +880,252 @@ class DeviceStore:
 # 全局状态管理
 # ============================================================
 
+_CHAT_SCHEMA = """
+CREATE TABLE IF NOT EXISTS messages (
+    id           INTEGER PRIMARY KEY AUTOINCREMENT,
+    direction    TEXT NOT NULL DEFAULT 'in',
+    text         TEXT NOT NULL DEFAULT '',
+    time         TEXT NOT NULL DEFAULT '',
+    sender       TEXT NOT NULL DEFAULT '',
+    file_name    TEXT,
+    file_size    INTEGER NOT NULL DEFAULT 0,
+    file_deleted INTEGER NOT NULL DEFAULT 0,
+    file_batch   TEXT,
+    file_error   TEXT,
+    file_src     TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_messages_file ON messages(file_name);
+"""
+
+
+def _chat_row_to_message(row) -> dict:
+    entry = {"id": row[0], "direction": row[1], "text": row[2],
+             "time": row[3], "sender": row[4]}
+    if row[5]:
+        file_info = {"name": row[5], "size": int(row[6] or 0)}
+        if row[7]:
+            file_info["deleted"] = True
+        if row[8]:
+            file_info["batch"] = row[8]
+        if row[9]:
+            file_info["error"] = row[9]
+        if row[10]:
+            file_info["src"] = row[10]
+        entry["file"] = file_info
+    return entry
+
+
+def _chat_file_columns(file) -> tuple:
+    """把消息里的 file 子字典拆成列：单列存储才能按文件名批量打失效标记，
+    不必把整条消息读出来再改 JSON。"""
+    if not isinstance(file, dict) or not file.get("name"):
+        return (None, 0, 0, None, None, None)
+    return (
+        str(file["name"]),
+        int(file.get("size") or 0),
+        1 if file.get("deleted") else 0,
+        str(file.get("batch") or "") or None,
+        str(file.get("error") or "") or None,
+        str(file.get("src") or "") or None,
+    )
+
+
+class ChatStore:
+    """聊天与文件传输记录，落在与程序同级的 chat.db。
+
+    chat_history.json 以前每发一条消息都要把整份历史重新序列化并整体覆盖，
+    条数一多就是几百毫秒卡顿；现在一条消息对应一行 INSERT，文件失效只 UPDATE
+    对应行。sqlite3 是标准库，不引入 ORM / 第三方驱动。
+
+    库文件打不开（损坏 / 目录只读）时降级为内存模式：聊天在本次运行内可用，
+    只是不落盘，不能因为一个坏库就让整个程序起不来。"""
+
+    def __init__(self, config_dir):
+        self._dir = Path(config_dir)
+        self._path = self._dir / "chat.db"
+        self._lock = threading.RLock()
+        self._conn = None
+        self._open()
+
+    @property
+    def path(self) -> Path:
+        return self._path
+
+    def _connect(self):
+        conn = sqlite3.connect(str(self._path), check_same_thread=False, timeout=10.0)
+        try:
+            conn.execute("PRAGMA journal_mode=WAL")
+            conn.execute("PRAGMA synchronous=NORMAL")
+            conn.executescript(_CHAT_SCHEMA)
+            conn.commit()
+        except Exception:
+            # 必须先关掉这个半成品连接：异常 traceback 会一直引用它，Windows 上文件
+            # 被占用就改不了名，损坏库备份会失败
+            conn.close()
+            raise
+        return conn
+
+    def _open(self):
+        try:
+            self._dir.mkdir(parents=True, exist_ok=True)
+            self._conn = self._connect()
+        except sqlite3.DatabaseError as e:
+            self._close_conn()
+            # 「打不开」多半是目录只读 / 权限不足，文件本身没坏，改名备份反而弄丢原库
+            if "unable to open" in str(e).lower():
+                logger.append(f"聊天库无法打开（目录只读或权限不足），本次聊天不落盘: {e}",
+                              "ERROR")
+                self._conn = None
+                return
+            logger.append(f"聊天库损坏，已留档并重建: {e}", "ERROR")
+            try:
+                if self._path.exists():
+                    backup = self._path.with_name("chat.corrupt.db")
+                    os.replace(self._path, backup)
+                    logger.append(f"损坏的聊天库已备份为 {backup.name}", "WARN")
+                # -wal/-shm 是旧库的附属文件，留着会让新库把旧日志回放进来
+                for suffix in ("-wal", "-shm"):
+                    side = self._path.with_name(self._path.name + suffix)
+                    if side.exists():
+                        side.unlink()
+                self._conn = self._connect()
+            except Exception as be:
+                logger.append(f"重建聊天库失败，本次聊天不落盘: {be}", "ERROR")
+                self._conn = None
+        except Exception as e:
+            logger.append(f"打开聊天库失败，本次聊天不落盘: {e}", "ERROR")
+            self._conn = None
+
+    def _close_conn(self):
+        try:
+            if self._conn is not None:
+                self._conn.close()
+        except Exception:
+            pass
+        self._conn = None
+
+    def close(self):
+        with self._lock:
+            self._close_conn()
+
+    def _exec(self, sql, params=()):
+        with self._lock:
+            if self._conn is None:
+                return None
+            try:
+                cur = self._conn.execute(sql, params)
+                self._conn.commit()
+                return cur
+            except sqlite3.Error as e:
+                logger.append(f"聊天库操作失败: {e}", "ERROR")
+                return None
+
+    def count(self) -> int | None:
+        """库不可用时返回 None：调用方据此跳过「导入旧 JSON」，避免数据只进坏库。"""
+        with self._lock:
+            if self._conn is None:
+                return None
+            try:
+                return int(self._conn.execute("SELECT COUNT(*) FROM messages").fetchone()[0])
+            except sqlite3.Error as e:
+                logger.append(f"读取聊天库失败: {e}", "ERROR")
+                return None
+
+    def load_recent(self, limit: int) -> list[dict]:
+        with self._lock:
+            if self._conn is None:
+                return []
+            try:
+                rows = self._conn.execute(
+                    "SELECT id, direction, text, time, sender, file_name, file_size, "
+                    "file_deleted, file_batch, file_error, file_src "
+                    "FROM messages ORDER BY id DESC LIMIT ?", (int(limit),)).fetchall()
+            except sqlite3.Error as e:
+                logger.append(f"读取聊天库失败: {e}", "ERROR")
+                return []
+        return [_chat_row_to_message(r) for r in reversed(rows)]
+
+    def append(self, direction: str, text: str, time: str, sender: str, file) -> int:
+        columns = _chat_file_columns(file)
+        cur = self._exec(
+            "INSERT INTO messages (direction, text, time, sender, file_name, file_size, "
+            "file_deleted, file_batch, file_error, file_src) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (direction, text, time, sender, *columns))
+        return int(cur.lastrowid) if cur is not None else 0
+
+    def delete_before(self, min_id: int):
+        self._exec("DELETE FROM messages WHERE id < ?", (int(min_id),))
+
+    def delete_all(self):
+        """只清 messages 表并复位自增序号：id 必须从 1 重新开始，否则网页端
+        按 since_id 增量拉取时认不出「记录已清空」。"""
+        with self._lock:
+            if self._conn is None:
+                return
+            try:
+                self._conn.execute("DELETE FROM messages")
+                self._conn.execute("DELETE FROM sqlite_sequence WHERE name = 'messages'")
+                self._conn.commit()
+            except sqlite3.Error as e:
+                logger.append(f"清空聊天库失败: {e}", "ERROR")
+
+    def mark_files_deleted(self, names) -> bool:
+        names = list(names)
+        if not names:
+            return False
+        changed = False
+        # SQLite 单条语句的变量上限是 999，缓存清理一次可能删几十个，按 500 一批
+        for start in range(0, len(names), 500):
+            chunk = names[start:start + 500]
+            placeholders = ",".join("?" for _ in chunk)
+            cur = self._exec(
+                f"UPDATE messages SET file_deleted = 1 "
+                f"WHERE file_name IN ({placeholders}) AND file_deleted = 0", tuple(chunk))
+            if cur is not None and cur.rowcount > 0:
+                changed = True
+        return changed
+
+    def replace_file(self, msg_id: int, file) -> bool:
+        columns = _chat_file_columns(file)
+        cur = self._exec(
+            "UPDATE messages SET file_name = ?, file_size = ?, file_deleted = ?, "
+            "file_batch = ?, file_error = ?, file_src = ? WHERE id = ?",
+            (*columns, int(msg_id)))
+        return cur is not None and cur.rowcount > 0
+
+    def import_messages(self, msgs: list[dict]) -> int:
+        """一次性导入旧 JSON 里的消息，保持原顺序（id 由自增列重新分配）。"""
+        if not msgs:
+            return 0
+        with self._lock:
+            if self._conn is None:
+                return 0
+            try:
+                self._conn.executemany(
+                    "INSERT INTO messages (direction, text, time, sender, file_name, file_size, "
+                    "file_deleted, file_batch, file_error, file_src) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    [(m.get("direction") or "in", m.get("text") or "",
+                      m.get("time") or "", m.get("sender") or "",
+                      *_chat_file_columns(m.get("file"))) for m in msgs])
+                self._conn.commit()
+                return len(msgs)
+            except sqlite3.Error as e:
+                logger.append(f"导入旧聊天记录失败: {e}", "ERROR")
+                return 0
+
+
 class AppState:
 
     CHAT_LIMIT = 500
-    # 条数上限之外再给文本总量设一道闸：500 条 × 32 KB 最坏能到 16MB，而每条消息
-    # 都要重写整份 chat_history.json，一次写入就能让事件循环和 GUI 卡上百毫秒。
+    # 条数上限之外再给文本总量设一道闸：500 条 × 32 KB 最坏能到 16MB。库是逐行写入，
+    # 单条插入本身不慢，但整片聊天区的渲染与轮询返回体积仍随文本量线性增长。
     CHAT_TEXT_BUDGET_CHARS = 4 * 1024 * 1024
 
     def __init__(self):
         self.config = ConfigManager()
         self.devices = DeviceStore(Path(self.config.config_file).parent)
+        self.chat_store = ChatStore(Path(self.config.config_file).parent)
         self.server = None
         self.on_shutdown_request = None
         self.on_chat_received = None
@@ -921,53 +1158,71 @@ class AppState:
         return self.config.cache_limit_bytes or CACHE_LIMIT_MAX_BYTES
 
     def _chat_file(self) -> Path:
+        """旧版聊天记录的位置，只在首次迁移时读一次。"""
         return Path(self.config.config_file).parent / "chat_history.json"
 
     def _load_chat(self):
+        if self.chat_store.count() == 0:
+            self._import_legacy_chat_json()
+        self.chat_messages = self.chat_store.load_recent(self.CHAT_LIMIT)
+        self._next_chat_id = (self.chat_messages[-1]["id"] if self.chat_messages else 0) + 1
+
+    def _import_legacy_chat_json(self):
+        """旧版 chat_history.json 一次性导入 chat.db。导入成功就把 JSON 改名留档，
+        失败则按损坏文件备份——两条路都不删原数据，回滚只需把留档改回原名。"""
+        p = self._chat_file()
+        if not p.exists():
+            return
         try:
-            p = self._chat_file()
-            if p.exists():
-                with open(p, "r", encoding="utf-8") as f:
-                    data = json.load(f)
-                if isinstance(data, list):
-                    msgs = []
-                    for m in data:
-                        if not isinstance(m, dict):
-                            continue
-                        if "text" not in m and not isinstance(m.get("file"), dict):
-                            continue
-                        entry = {
-                            "id": 0,
-                            "direction": m.get("direction", "in"),
-                            "text": m.get("text", ""),
-                            "time": m.get("time", ""),
-                            "sender": str(m.get("sender") or ""),
-                        }
-                        file_info = m.get("file")
-                        if isinstance(file_info, dict) and file_info.get("name"):
-                            entry["file"] = {
-                                "name": str(file_info["name"]),
-                                "size": int(file_info.get("size") or 0),
-                            }
-                            if file_info.get("deleted"):
-                                entry["file"]["deleted"] = True
-                            if file_info.get("batch"):
-                                entry["file"]["batch"] = str(file_info["batch"])
-                            if file_info.get("error"):
-                                entry["file"]["error"] = str(file_info["error"])
-                            if file_info.get("src"):
-                                entry["file"]["src"] = str(file_info["src"])
-                        msgs.append(entry)
-                    self.chat_messages = msgs
+            with open(p, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            if not isinstance(data, list):
+                raise ValueError("根节点不是数组")
+            msgs = []
+            for m in data:
+                if not isinstance(m, dict):
+                    continue
+                if "text" not in m and not isinstance(m.get("file"), dict):
+                    continue
+                entry = {
+                    "direction": m.get("direction", "in"),
+                    "text": m.get("text", ""),
+                    "time": m.get("time", ""),
+                    "sender": str(m.get("sender") or ""),
+                }
+                file_info = m.get("file")
+                if isinstance(file_info, dict) and file_info.get("name"):
+                    entry["file"] = {
+                        "name": str(file_info["name"]),
+                        "size": int(file_info.get("size") or 0),
+                    }
+                    if file_info.get("deleted"):
+                        entry["file"]["deleted"] = True
+                    if file_info.get("batch"):
+                        entry["file"]["batch"] = str(file_info["batch"])
+                    if file_info.get("error"):
+                        entry["file"]["error"] = str(file_info["error"])
+                    if file_info.get("src"):
+                        entry["file"]["src"] = str(file_info["src"])
+                msgs.append(entry)
         except Exception as e:
-            logger.append(f"加载聊天记录失败: {e}", "ERROR")
-            _backup_corrupt_file(self._chat_file())
-            self.chat_messages = []
-        nid = 1
-        for m in self.chat_messages:
-            m["id"] = nid
-            nid += 1
-        self._next_chat_id = nid
+            logger.append(f"旧聊天记录解析失败: {e}", "ERROR")
+            _backup_corrupt_file(p)
+            return
+        imported = self.chat_store.import_messages(msgs)
+        if not imported and msgs:
+            logger.append("旧聊天记录导入失败，保留 JSON 未改名", "ERROR")
+            return
+        recent = self.chat_store.load_recent(self.CHAT_LIMIT)
+        if recent and (self.chat_store.count() or 0) > len(recent):
+            self.chat_store.delete_before(recent[0]["id"])
+        try:
+            target = p.with_name("chat_history.imported.json")
+            os.replace(p, target)
+            logger.append(f"聊天记录已迁移到 chat.db（{imported} 条），"
+                          f"旧文件留档为 {target.name}", "INFO")
+        except Exception as e:
+            logger.append(f"旧聊天记录改名留档失败: {e}", "WARN")
 
     def _heal_chat_file_refs(self):
         """按工作目录现状补齐 deleted 标记。文件被手工删掉、或清理后没走删除接口时，
@@ -988,10 +1243,6 @@ class AppState:
         if stale:
             self.mark_file_deleted(stale)
 
-    def _save_chat(self):
-        self.chat_revision += 1
-        _atomic_write_json(self._chat_file(), self.chat_messages)
-
     def chat_snapshot(self) -> list[dict]:
         """返回消息的浅层副本（含 file 子字典）。路由拿到列表后是在锁外做 JSON
         编码的，若此时清理线程正给 file 加 deleted 键，编码器会撞上
@@ -1008,13 +1259,13 @@ class AppState:
 
     def _append_chat(self, direction: str, text: str, file: dict | None = None,
                      sender: str = "", time: str = "") -> dict:
+        """调用方必须已持有 _chat_lock：这里要同时改内存列表和库里的行。"""
         # 兜底截断：网页端已在入口按 _TEXT_MAX_CHARS 拒绝，桌面端直接粘贴的超长文本
-        # 走这里；每条消息都会重写整份 chat_history.json，不能放任 MB 级文本。
+        # 走这里，不能让 MB 级文本进库后每次轮询都整段回传。
         if text and len(text) > _TEXT_MAX_CHARS:
             logger.append(f"消息过长（{len(text)} 字符），已截断到 {_TEXT_MAX_CHARS}", "WARN")
             text = text[:_TEXT_MAX_CHARS]
         entry = {
-            "id": self._next_chat_id,
             "direction": direction,
             "text": text,
             # time 由调用方传入时沿用：发送中的占位卡片和落库后的消息必须同属一个
@@ -1024,7 +1275,11 @@ class AppState:
         }
         if file:
             entry["file"] = file
-        self._next_chat_id += 1
+        new_id = self.chat_store.append(direction, entry["text"], entry["time"],
+                                       sender, entry.get("file"))
+        # 库写不进去（只读目录 / 坏库）时退回内存自增 id，本次运行内聊天仍可用
+        entry["id"] = new_id or self._next_chat_id
+        self._next_chat_id = max(self._next_chat_id, entry["id"] + 1)
         self.chat_messages.append(entry)
         dropped = 0
         if len(self.chat_messages) > self.CHAT_LIMIT:
@@ -1039,7 +1294,9 @@ class AppState:
             # 静默截断会让用户以为记录丢了却找不到原因，至少留一条日志。
             logger.append(
                 f"聊天记录超出上限，已丢弃最早的 {dropped} 条", "WARN")
-        self._save_chat()
+            if self.chat_messages:
+                self.chat_store.delete_before(self.chat_messages[0]["id"])
+        self.chat_revision += 1
         return entry
 
     def record_incoming_chat(self, text: str, file: dict | None = None,
@@ -1061,7 +1318,8 @@ class AppState:
             for m in self.chat_messages:
                 if m.get("id") == msg_id and isinstance(m.get("file"), dict):
                     m["file"] = file
-                    self._save_chat()
+                    self.chat_store.replace_file(msg_id, file)
+                    self.chat_revision += 1
                     self.chat_state_revision += 1
                     return True
         return False
@@ -1100,8 +1358,11 @@ class AppState:
                         and not f.get("deleted") and not f.get("error")):
                     f["deleted"] = True
                     changed = True
+            # 库里的行也一起改：内存只保留最近 CHAT_LIMIT 条，更早的引用靠这条 UPDATE
+            if self.chat_store.mark_files_deleted(names):
+                changed = True
             if changed:
-                self._save_chat()
+                self.chat_revision += 1
                 self.chat_state_revision += 1
         return changed
 
@@ -1150,9 +1411,10 @@ class AppState:
         """清空聊天记录（不动工作目录里的文件）。id 从头开始，网页端下次增量轮询
         会因 max_id < since_id 拿到 reset=True，自动丢弃本地缓存全量重拉。"""
         with self._chat_lock:
+            self.chat_store.delete_all()
             self.chat_messages.clear()
             self._next_chat_id = 1
-            self._save_chat()
+            self.chat_revision += 1
             self.chat_state_revision += 1
 
     def _ensure_save_directory(self):
@@ -1390,6 +1652,40 @@ def _make_upload_middleware(app):
         })
         await send({"type": "http.response.body", "body": body, "more_body": False})
     
+    return middleware
+
+_PREVIEW_INLINE_BLOCKED = {
+    "text/html",
+    "application/xhtml+xml",
+    "image/svg+xml",
+    "text/xml",
+    "application/xml",
+    "text/javascript",
+    "application/javascript",
+}
+
+
+def _make_security_headers_middleware(app):
+    """给所有响应补 X-Content-Type-Options: nosniff。
+
+    同网段不全是熟人（宿舍、办公室、公共 WiFi），上传的 .html/.svg 一旦被
+    浏览器当可执行内容渲染，就能在同源里读聊天、下载他人文件。
+    """
+    async def middleware(scope, receive, send):
+        if scope["type"] != "http":
+            await app(scope, receive, send)
+            return
+
+        async def send_wrapper(message):
+            if message["type"] == "http.response.start":
+                headers = list(message.get("headers") or [])
+                if not any(k.lower() == b"x-content-type-options" for k, _ in headers):
+                    headers.append((b"x-content-type-options", b"nosniff"))
+                message = {**message, "headers": headers}
+            await send(message)
+
+        await app(scope, receive, send_wrapper)
+
     return middleware
 
 @asynccontextmanager
@@ -1714,6 +2010,9 @@ async def preview_file(filename: str):
     if mime_type is None:
         mime_type = "application/octet-stream"
 
+    if mime_type in _PREVIEW_INLINE_BLOCKED:
+        return FileResponse(real_filepath, media_type=mime_type, filename=filename)
+
     return FileResponse(
         real_filepath,
         media_type=mime_type
@@ -1890,10 +2189,10 @@ _TEXT_MAX_CHARS = 32 * 1024
 
 
 async def _handle_incoming_text(text: str, sender: str = "") -> dict:
-    """设备 → 主机：记入聊天并通知桌面端。文本本身已由 chat_history.json 持久化，
+    """设备 → 主机：记入聊天并通知桌面端。文本本身已由 chat.db 持久化，
     工作目录只当缓存，再落一份 .txt 只会在文件列表里制造噪音。
-    单条上限 32 KB：每条消息都要重写整份 chat_history.json，MB 级文本会让发一条
-    消息卡好几秒，超限直接拒绝比静默截断更容易让用户发现。"""
+    单条上限 32 KB：聊天记录会整段回传给轮询的网页端，MB 级文本会让每次轮询
+    都拖慢一片，超限直接拒绝比静默截断更容易让用户发现。"""
     if len(text) > _TEXT_MAX_CHARS:
         raise HTTPException(
             status_code=413, detail=f"消息过长，单条上限 {_TEXT_MAX_CHARS // 1024} KB")
@@ -2472,12 +2771,33 @@ def probe_captive_portal(local_ip: str, timeout: float = _CAPTIVE_PROBE_TIMEOUT)
 
 _FIREWALL_RULE_NAME = f"{APP_NAME} {APP_SUBTITLE}"
 
-NET_CHECK_PS_SCRIPT = r'''param([string]$Ips = "")
+NET_CHECK_PS_SCRIPT = r'''param([string]$Ips = "", [string]$AppPath = "")
 $ErrorActionPreference = "SilentlyContinue"
 try { [Console]::OutputEncoding = [System.Text.Encoding]::UTF8 } catch {}
 $fwPublic = $false
 $fw = Get-NetFirewallProfile -Name Public
 if ($fw) { $fwPublic = [bool]$fw.Enabled }
+$fwEnabled = $false
+foreach ($p in (Get-NetFirewallProfile)) { if ($p.Enabled) { $fwEnabled = $true } }
+# 按程序路径匹配已有入站放行规则：Windows 首次弹窗点「允许」生成的规则名不可预知，
+# 按显示名查会漏判；Get-NetFirewallApplicationFilter 在非管理员下会 Access denied，
+# 只能读注册表里的 FirewallRules 值（普通权限可读）。
+$ruleExists = $false
+if ($AppPath) {
+    try {
+        $key = Get-Item "HKLM:\SYSTEM\CurrentControlSet\Services\SharedAccess\Parameters\FirewallPolicy\FirewallRules"
+        if ($key) {
+            $pat = "App=" + [regex]::Escape($AppPath) + "(\||$)"
+            foreach ($n in $key.GetValueNames()) {
+                $v = [string]$key.GetValue($n)
+                if ($v -match $pat -and $v -match "Action=Allow" -and $v -match "Dir=In" -and $v -notmatch "Active=FALSE") {
+                    $ruleExists = $true
+                    break
+                }
+            }
+        }
+    } catch {}
+}
 $items = @()
 foreach ($ip in ($Ips -split ",")) {
     $ip = $ip.Trim()
@@ -2497,8 +2817,10 @@ foreach ($ip in ($Ips -split ",")) {
     }
 }
 [pscustomobject]@{
-    firewallPublic = $fwPublic
-    adapters       = @($items)
+    firewallPublic  = $fwPublic
+    firewallEnabled = $fwEnabled
+    ruleExists      = $ruleExists
+    adapters        = @($items)
 } | ConvertTo-Json -Depth 4 -Compress
 '''
 
@@ -2578,17 +2900,24 @@ def _run_net_ps(script: str, args: list[str], timeout: float = 8.0) -> dict | No
         return None
 
 
-def check_lan_access(ips: list[str]) -> dict:
-    """检测展示用 IP 所在网卡的网络类别与公用防火墙状态。
-    返回 {"checked": bool, "firewall_public": bool, "public": [网卡信息...]}"""
-    result = {"checked": False, "firewall_public": False, "public": [], "adapters": []}
+def check_lan_access(ips: list[str], app_path: str = "") -> dict:
+    """检测展示用 IP 所在网卡的网络类别、防火墙状态，以及本程序是否已有入站放行规则。
+    返回 {"checked", "firewall_public", "firewall_enabled", "rule_exists", "public", "adapters"}"""
+    result = {"checked": False, "firewall_public": False, "firewall_enabled": False,
+              "rule_exists": False, "public": [], "adapters": []}
     if not ips:
         return result
-    data = _run_net_ps(NET_CHECK_PS_SCRIPT, ["-Ips", ",".join(ips)])
+    args = ["-Ips", ",".join(ips)]
+    if app_path:
+        args += ["-AppPath", app_path]
+    # 规则枚举比单纯查网卡慢，超时放宽到 12 秒（仍在后台线程）
+    data = _run_net_ps(NET_CHECK_PS_SCRIPT, args, timeout=12.0)
     if not isinstance(data, dict):
         return result
     result["checked"] = True
     result["firewall_public"] = bool(data.get("firewallPublic"))
+    result["firewall_enabled"] = bool(data.get("firewallEnabled"))
+    result["rule_exists"] = bool(data.get("ruleExists"))
     adapters = data.get("adapters") or []
     if isinstance(adapters, dict):
         adapters = [adapters]
@@ -2601,9 +2930,8 @@ def check_lan_access(ips: list[str]) -> dict:
 
 def fix_lan_access(indexes: list[int], timeout: float = 60.0) -> tuple[bool, str]:
     """提权把指定网卡改为专用网络，并为当前程序添加入站放行规则。
+    indexes 为空时只补防火墙规则（网卡已是专用、仅缺放行规则的场景）。
     通过 UAC 提权运行 PowerShell，结果写入临时文件后轮询读取。"""
-    if not indexes:
-        return False, "未找到需要修复的网卡"
     script = NET_FIX_PS_SCRIPT.replace("@RULE@", _FIREWALL_RULE_NAME)
     script_path = _write_ps_script("netfix", script)
     if not script_path:
@@ -6197,6 +6525,14 @@ class ServerUI:
             return
         logger.append(f"网页刷新间隔已设为 {value} 秒，手机端刷新页面后生效", "INFO")
 
+    def _close_chat_store(self):
+        """退出前主动关连接：WAL 会在关闭时做一次 checkpoint，避免 chat.db-wal
+        一直留到进程结束，重启后新进程也不必先回放日志。"""
+        try:
+            app_state.chat_store.close()
+        except Exception:
+            pass
+
     def _restart_app(self):
         try:
             if getattr(sys, "frozen", False):
@@ -6214,6 +6550,7 @@ class ServerUI:
                 self._tray.stop()
         except Exception:
             pass
+        self._close_chat_store()
         self.root.destroy()
 
     # ============================================================
@@ -6929,7 +7266,7 @@ class ServerUI:
 
         text = entry.get("text") or ""
         ctk.CTkLabel(
-            self._access_card, text="扫码或输入地址连接", anchor="center", height=14,
+            self._access_card, text="同一网络下扫码连接", anchor="center", height=14,
             font=ctk.CTkFont(family="Segoe UI", size=10),
             text_color=self.TEXT_SECONDARY,
         ).pack(fill=tk.X, padx=8, pady=(2, 0))
@@ -7105,7 +7442,7 @@ class ServerUI:
     def _check_net_access_thread(self):
         ips = [u.split("//")[-1].split(":")[0] for u in (self.urls or [])]
         try:
-            result = check_lan_access(ips)
+            result = check_lan_access(ips, sys.executable)
         except Exception:
             result = {"checked": False, "firewall_public": False, "public": []}
         self.root.after(0, lambda: self._on_net_access_result(result))
@@ -7118,14 +7455,29 @@ class ServerUI:
         if infos and infos != getattr(self, "_net_adapter_info", {}):
             self._net_adapter_info = infos
             self._sync_access_labels()
-        public = result.get("public") or []
-        self._net_fix_indexes = [int(a["index"]) for a in public if a.get("index")]
-        if not public or not result.get("firewall_public"):
+        if not result.get("checked"):
             self._hide_net_warning()
             return
+        public = result.get("public") or []
+        public_indexes = sorted({int(a["index"]) for a in public if a.get("index")})
+        # 只对公用网络改类别；其余场景「修复」只补防火墙规则，不需要网卡索引
+        self._net_fix_indexes = public_indexes
         aliases = "、".join(sorted({str(a.get("alias") or a.get("ip")) for a in public}))
-        logger.append(f"网络「{aliases}」为公用网络，防火墙可能拦截手机访问", "WARN")
-        self._show_net_warning(f"「{aliases}」是公用网络，防火墙可能拦截手机访问，点「修复」放行")
+        # 缺放行规则时无论网络类别都会拦手机，这是陌生用户最常见的「连不上」原因
+        if result.get("firewall_enabled") and not result.get("rule_exists"):
+            if public:
+                logger.append(f"网络「{aliases}」为公用网络且本程序未获防火墙放行，"
+                              "手机可能连不上", "WARN")
+                self._show_net_warning(f"「{aliases}」是公用网络且未放行，点「修复」")
+            else:
+                logger.append("本程序未获防火墙入站放行，手机可能连不上", "WARN")
+                self._show_net_warning("防火墙未放行本程序，点「修复」")
+            return
+        if public and result.get("firewall_public"):
+            logger.append(f"网络「{aliases}」为公用网络，防火墙可能拦截手机访问", "WARN")
+            self._show_net_warning(f"「{aliases}」是公用网络，防火墙可能拦截手机访问，点「修复」放行")
+            return
+        self._hide_net_warning()
 
     def _check_captive_async(self):
         """后台检测各展示地址是否处于需认证 / 设备隔离的网络，命中则隐藏该地址。"""
@@ -7225,16 +7577,36 @@ class ServerUI:
             packed = False
         if not packed:
             self._net_warn_card.pack(fill=tk.X, pady=(0, 6), before=self._hotspot_card)
+        self._schedule_net_recheck()
 
     def _hide_net_warning(self):
         try:
             self._net_warn_card.pack_forget()
         except Exception:
             pass
+        self._net_recheck_count = 0
+
+    def _schedule_net_recheck(self):
+        """首次运行在 Windows 弹窗里点「允许」后规则才生成，稍后重查让提示自动消失。
+        每次提示最多重查 3 次，避免真的没放行时无限轮询 PowerShell。"""
+        if getattr(self, "_net_recheck_pending", False):
+            return
+        if getattr(self, "_net_recheck_count", 0) >= 3:
+            return
+        self._net_recheck_pending = True
+        self.root.after(20000, self._do_net_recheck)
+
+    def _do_net_recheck(self):
+        self._net_recheck_pending = False
+        self._net_recheck_count = getattr(self, "_net_recheck_count", 0) + 1
+        if not getattr(self, "server_running", False):
+            return
+        self._net_check_ts = 0.0
+        self._check_net_access_async()
 
     def _fix_net_access(self):
         indexes = list(getattr(self, "_net_fix_indexes", []))
-        if not indexes or getattr(self, "_net_fix_busy", False):
+        if getattr(self, "_net_fix_busy", False):
             return
         self._net_fix_busy = True
         self._net_fix_btn.configure(state="disabled", text="修复中")
@@ -7327,6 +7699,7 @@ class ServerUI:
         self._cache_stop.set()
         self._signal_server_stop()
         self._tray.stop()
+        self._close_chat_store()
         try:
             self.root.destroy()
         except Exception:
@@ -8049,10 +8422,11 @@ class ServerUI:
         self._cache_stop.set()
         self._signal_server_stop()
         self._tray.stop()
+        self._close_chat_store()
         self.root.destroy()
 
 
-app = _make_upload_middleware(app)
+app = _make_security_headers_middleware(_make_upload_middleware(app))
 
 
 _SINGLE_INSTANCE_MUTEX = "Local\\ChuanZhiTiao_SingleInstance"
@@ -8118,7 +8492,7 @@ def main():
     if args.port:
         app_state.config.fixed_port_enabled = True
         app_state.config.fixed_port = args.port
-    
+
     ui = ServerUI()
     ui.root.mainloop()
 

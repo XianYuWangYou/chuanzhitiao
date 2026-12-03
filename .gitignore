@@ -24,8 +24,13 @@ Thumbs.db
 # Config & Data
 config.json
 chat_history.json
-devices.json
+chat_history.imported.json
+chat.db
+chat.db-wal
+chat.db-shm
 *.corrupt.json
+*.corrupt.db
+devices.json
 device_avatar_*.png
 host_avatar.png
 /output/
