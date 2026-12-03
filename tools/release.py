@@ -4,7 +4,10 @@
 → 生成 update.json 清单 → 自动截图更新 pic/ 并同步 README 预览图 → 提交并推送清单到仓库。
 
 版本号由脚本自动决定，无需手动指定：读取 version.txt 的当前版本，再根据上次发布以来的
-提交记录判定递增类型（不兼容变更 → major，新功能 → minor，其余 → patch）。
+提交记录判定递增类型。major 只认不兼容变更与架构里程碑，minor 只认标注 [minor] 或明确的
+新模块，其余（含 feat: 与「新增」）一律 patch——配套增强和 UI 微调也常写成 feat:，
+按 feat 就升 minor 会把次版本号烧光，让版本号失去区分能力。
+判定为 patch 但存在疑似新功能的提交时，确认环节会提示一句，输入 m 即改按 minor 发布。
 
 用法（在项目根目录执行）：
   python tools\release.py                    # 全自动：判定版本 + 打包 + 发布（最常用）
@@ -54,11 +57,15 @@ API_BASE = f"https://gitee.com/api/v5/repos/{GITEE_OWNER}/{GITEE_REPO}"
 RELEASE_PAGE = f"https://gitee.com/{GITEE_OWNER}/{GITEE_REPO}/releases"
 
 _BREAKING_RE = re.compile(
-    r"breaking[\s-]?change|不兼容|破坏性|^[a-z]+(?:\([^)]*\))?!",
+    r"breaking[\s-]?change|不兼容|破坏性|里程碑|\[major\]|^[a-z]+(?:\([^)]*\))?!",
     re.IGNORECASE | re.MULTILINE,
 )
-_FEATURE_RE = re.compile(
-    r"^feat(?:\([^)]*\))?\s*:|^feat\b|^feature\b|新功能|新增",
+_MINOR_RE = re.compile(
+    r"\[minor\]|新模块|独立模块|新增模块",
+    re.IGNORECASE,
+)
+_FEATURE_HINT_RE = re.compile(
+    r"^feat(?:\([^)]*\))?\s*:|^feature\b|新功能|新增",
     re.IGNORECASE | re.MULTILINE,
 )
 _RELEASE_COMMIT_RE = re.compile(r"^发布\s*v?\d", re.IGNORECASE)
@@ -436,19 +443,32 @@ def meaningful_commits() -> list:
     return [c for c in commits_since_last_release() if not _RELEASE_COMMIT_RE.match(c[0])]
 
 
+def ambiguous_feature_subject() -> str:
+    """找出第一个疑似新功能、却没有标注 [minor] 的提交标题，没有则返回空串。
+    用于发布前提示作者「这条可能是新模块」，避免从「minor 太激进」滑到「minor 永不触发」。"""
+    for subject, _ in meaningful_commits():
+        if _FEATURE_HINT_RE.search(subject):
+            return subject
+    return ""
+
+
 def detect_bump() -> tuple:
     """根据上次发布以来的提交自动判定递增类型，返回 (类型, 判定依据)。
-    规则：不兼容变更 → major，新功能 → minor，其余（含无提交）→ patch。"""
+    规则：不兼容变更 / 架构里程碑 → major；标注 [minor] 或明确是新模块 → minor；
+    其余（含 feat:、新增、修复、重构）→ patch。"""
     commits = meaningful_commits()
     if not commits:
         return "patch", "未发现上次发布后的新提交，默认递增补丁号"
     for subject, body in commits:
         if _BREAKING_RE.search(subject) or _BREAKING_RE.search(body):
             return "major", f"检测到不兼容变更「{subject}」"
-    for subject, _ in commits:
-        if _FEATURE_RE.search(subject):
-            return "minor", f"检测到新功能「{subject}」"
-    return "patch", f"共 {len(commits)} 个修复类提交"
+    for subject, body in commits:
+        if _MINOR_RE.search(subject) or _MINOR_RE.search(body):
+            return "minor", f"检测到新模块「{subject}」"
+    hint = ambiguous_feature_subject()
+    if hint:
+        return "patch", f"共 {len(commits)} 个提交，未标注新模块，按 patch 处理（含「{hint}」）"
+    return "patch", f"共 {len(commits)} 个修复或增强类提交"
 
 
 def default_notes() -> str:
@@ -525,18 +545,19 @@ def parse_args() -> argparse.Namespace:
 
 
 def resolve_version(args) -> tuple:
-    """决定本次发布的版本号，返回 (版本号, 说明文本)。"""
+    """决定本次发布的版本号，返回 (版本号, 说明文本, 可选备选版本)。
+    备选版本只在「自动判定为 patch、但有疑似新功能提交」时给出，供确认环节改按 minor。"""
     current = read_version()
 
     if args.no_build:
-        return current, f"跳过打包，沿用 version.txt 中的版本 {current}"
+        return current, f"跳过打包，沿用 version.txt 中的版本 {current}", None
 
     if args.version:
         try:
             version = normalize_version(args.version)
         except ValueError as e:
             raise SystemExit(f"[X] {e}")
-        return version, f"手动指定版本 {version}"
+        return version, f"手动指定版本 {version}", None
 
     try:
         base = normalize_version(current)
@@ -551,17 +572,32 @@ def resolve_version(args) -> tuple:
     else:
         part, reason = detect_bump()
     version = bump_version(base, part)
-    return version, f"版本递增 {base} → {version}（{part}：{reason}）"
+
+    alt = None
+    if part == "patch" and not args.bump:
+        hint = ambiguous_feature_subject()
+        if hint:
+            alt = (bump_version(base, "minor"), hint)
+    return version, f"版本递增 {base} → {version}（{part}：{reason}）", alt
 
 
-def confirm_version(version: str) -> bool:
-    """发布前让作者确认版本号，直接回车视为确认。"""
+def confirm_version(version: str, alt: tuple = None) -> tuple:
+    """发布前确认版本号，直接回车即确认当前版本。返回 (是否继续, 最终版本号)。
+    有备选 minor 时输入 m 改按 minor，回车仍是 patch。"""
+    if alt:
+        minor_version, hint = alt
+        print(f"[?] 「{hint}」疑似新功能，但提交信息里没有 [minor] 或「新模块」，本次按 patch 处理")
+        prompt = f"[?] 确认 v{version}？回车=patch，输入 m 改为 v{minor_version} [Enter/m] "
+    else:
+        prompt = f"[?] 即将使用版本 v{version}，确认继续？[Y/n] "
     try:
-        answer = input(f"[?] 即将使用版本 v{version}，确认继续？[Y/n] ").strip().lower()
+        answer = input(prompt).strip().lower()
     except (EOFError, KeyboardInterrupt):
         print()
-        return False
-    return answer in ("", "y", "yes", "是", "确认")
+        return False, version
+    if alt and answer in ("m", "minor"):
+        return True, alt[0]
+    return answer in ("", "y", "yes", "是", "确认"), version
 
 
 def main() -> int:
@@ -573,15 +609,21 @@ def main() -> int:
         print("[X] --pack-only 与 --no-build 不能同时使用")
         return 1
 
-    version, version_reason = resolve_version(args)
+    version, version_reason, alt = resolve_version(args)
     exe = exe_path_of(version)
 
     print(f"[*] {version_reason}")
 
-    if not args.dry_run and not args.yes and not confirm_version(version):
-        print("[X] 已取消发布")
-        print("    如需换版本号：--bump major|minor|patch 调整递增类型，或 --version 指定具体版本")
-        return 1
+    if not args.dry_run and not args.yes:
+        proceed, chosen = confirm_version(version, alt)
+        if not proceed:
+            print("[X] 已取消发布")
+            print("    如需换版本号：--bump major|minor|patch 调整递增类型，或 --version 指定具体版本")
+            return 1
+        if chosen != version:
+            version = chosen
+            exe = exe_path_of(version)
+            print(f"[*] 改按 minor 递增，版本号 v{version}")
 
     if args.dry_run:
         print()
@@ -590,6 +632,8 @@ def main() -> int:
         print(f"  安装包: {exe.name}（{'已存在' if exe.exists() else '待构建'}）")
         print(f"  Tag:    v{version}")
         print(f"  保留:   最新 {args.keep} 个 Release")
+        if alt:
+            print(f"  提示:   「{alt[1]}」疑似新功能，如需按 minor 发布请用 --bump minor")
         print("[*] --dry-run 模式，不执行任何网络与 Git 操作")
         return 0
 

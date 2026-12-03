@@ -199,6 +199,13 @@ output/  build/        打包产物与中间缓存，gitignore，可随时删
 ## 发布
 
 - 版本号由 `tools/release.py` 自动判定，不要手改 `version.txt`。
+- 版本号语义（作者定的，比 SemVer 严，别自称严格 SemVer）：
+  - **major**：破坏性变更（新旧客户端无法互通 / 配置不兼容），或重大架构里程碑（即使兼容也算）。
+  - **minor**：新增独立完整功能模块，向下兼容。
+  - **patch**：bug 修复、性能优化、原有功能配套增强、UI 微调。
+- 判定只看提交信息：major 认 `BREAKING CHANGE` / `不兼容` / `破坏性` / `里程碑` / `[major]` / `feat!:`；minor 认 `[minor]` / `新模块` / `独立模块`；**其余一律 patch，`feat:` 与「新增」不再自动升 minor**（否则配套增强会把次版本号烧光）。
+- 判定为 patch 但存在疑似新功能的提交时，确认环节会提示并允许输入 `m` 改按 minor；`--yes` 与 `--dry-run` 不会询问，需改用 `--bump minor`。
+- 版本号只能单调递增，不要为了「降回低位」把已发布的大版本改小，否则老客户端会判定为无新版本而收不到更新。
 - 发布前先 `python tools\release.py --dry-run` 看版本号，确认后再执行 `python tools\release.py`（脚本也会在打包前要求回车确认）。
 - `update.json` 与 `version.txt` 由脚本自动维护并推送。
 - README 预览图由脚本自动维护：发布前 `tools/capture_previews.py` 会启动主窗口、切页截图并覆盖 `pic/picN.PNG`（用临时配置目录，不碰仓库里的 `data/`），随后 `tools/release.py` 按 `pic/` 目录同步 `<!-- preview:start -->` 与 `<!-- preview:end -->` 之间的行。**不要再手动截图或手删旧图**；改了 GUI 只需跑一次发布流程。
