@@ -1051,6 +1051,56 @@ class SmokeTest:
         assert payload["profile"]["self"]["name"] == "", f"昵称未清空: {payload}"
         assert self.czt.app_state.devices.entries() == {}, f"清空后设备资料应被移除: {payload}"
 
+    def t_device_avatar_style(self):
+        """设备可选默认动物与底色（网页端与桌面端共用 devices.json），非法值被拒且选样式会清掉自定义图片"""
+        from PIL import Image
+
+        _, _, body = self.req("GET", "/")
+        text = body.decode("utf-8", "ignore")
+        for marker in ("profileArt", "profileColors", "pickProfileArt", "pickProfileColor",
+                       "AVATAR_ART_FILES", "styleDirty"):
+            assert marker in text, f"首页缺少设备头像样式实现: {marker}"
+
+        status, payload, _ = self.jreq(
+            "POST", "/api/device_profile",
+            {"name": "样式", "style": {"preset": "panda.png", "bg": "#F6BD16"}})
+        assert status == 200, f"保存样式返回 {status}: {payload}"
+        profile = payload["profile"]["self"]
+        assert profile["default_avatar"] == "/static/avatars/panda.png", \
+            f"默认动物未生效: {profile}"
+        assert profile["default_avatar_bg"] == "#F6BD16", f"底色未生效: {profile}"
+        assert profile["preset"] == "panda.png" and profile["bg"] == "#F6BD16", \
+            f"回传未带原始选择: {profile}"
+        assert self.czt.app_state.devices.style(HOST) == ("panda.png", "#F6BD16"), \
+            "桌面端未同步设备样式"
+
+        buf = io.BytesIO()
+        Image.new("RGB", (64, 64), (40, 120, 200)).save(buf, "PNG")
+        status, _, _ = self.req("POST", "/api/device_avatar", buf.getvalue(),
+                                {"Content-Type": "application/octet-stream"})
+        assert status == 200, f"上传头像返回 {status}"
+
+        status, payload, _ = self.jreq(
+            "POST", "/api/device_profile",
+            {"name": "样式", "style": {"preset": "dog.png", "bg": "#5B8FF9"}})
+        assert status == 200, f"切换样式返回 {status}: {payload}"
+        profile = payload["profile"]["self"]
+        assert profile["avatar"] is False, f"选默认头像后应清掉自定义图片: {profile}"
+        assert self.czt.app_state.devices.avatar_path(HOST) is None, "自定义头像文件未删除"
+        assert profile["default_avatar"] == "/static/avatars/dog.png", f"动物未切换: {profile}"
+
+        status, payload, _ = self.jreq(
+            "POST", "/api/device_profile",
+            {"name": "样式", "style": {"preset": "../../evil.png", "bg": "red"}})
+        assert status == 200, f"非法样式返回 {status}: {payload}"
+        profile = payload["profile"]["self"]
+        assert profile["preset"] == "" and profile["bg"] == "", "非法 preset / 底色未被拒绝"
+        assert ".." not in profile["default_avatar"], f"非法 preset 影响默认头像地址: {profile}"
+
+        status, payload, _ = self.jreq("POST", "/api/device_profile", {"name": ""})
+        assert payload["profile"]["self"]["name"] == "", f"昵称未清空: {payload}"
+        assert self.czt.app_state.devices.entries() == {}, f"恢复默认后设备资料应被移除: {payload}"
+
     def t_host_avatar_preset(self):
         """主机默认头像的动物与底色可自选，且必须同步到网页端；非法 preset 不能穿越路径"""
         cfg = self.czt.app_state.config
@@ -1116,6 +1166,7 @@ class SmokeTest:
             self.check("首页不依赖外网", self.t_index_offline)
             self.check("网页轮询间隔可配置", self.t_poll_interval)
             self.check("设备资料读写", self.t_device_profile)
+            self.check("设备默认头像可选动物与底色", self.t_device_avatar_style)
             self.check("主机默认头像可选动物与底色", self.t_host_avatar_preset)
             self.check("网页聊天页交互", self.t_index_chat_features)
             self.check("本地 pdf.js 资源", self.t_static_pdfjs)

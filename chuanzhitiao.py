@@ -1066,8 +1066,12 @@ class DeviceStore:
                             continue
                         name = str(info.get("name") or "").strip()[:_DEVICE_NAME_MAX]
                         has_avatar = bool(info.get("avatar"))
-                        if name or has_avatar:
-                            self._devices[str(ip)] = {"name": name, "avatar": has_avatar}
+                        preset = str(info.get("preset") or "").strip()
+                        bg = str(info.get("bg") or "").strip()
+                        if name or has_avatar or preset or bg:
+                            self._devices[str(ip)] = {
+                                "name": name, "avatar": has_avatar,
+                                "preset": preset, "bg": bg}
         except Exception as e:
             logger.append(f"设备资料加载失败: {e}", "WARN")
             _backup_corrupt_file(self._path)
@@ -1085,19 +1089,47 @@ class DeviceStore:
         info = self._devices.get(ip or "")
         return info["name"] if info else ""
 
+    def _prune(self, ip: str):
+        info = self._devices.get(ip)
+        if info and not (info["name"] or info["avatar"]
+                         or info.get("preset") or info.get("bg")):
+            self._devices.pop(ip, None)
+
     def set_name(self, ip: str, name: str) -> str:
         name = (name or "").strip()[:_DEVICE_NAME_MAX]
         if not ip:
             return name
         with self._lock:
-            info = self._devices.get(ip) or {"name": "", "avatar": False}
+            info = self._devices.get(ip) or {"name": "", "avatar": False,
+                                             "preset": "", "bg": ""}
             info["name"] = name
-            if name or info["avatar"]:
-                self._devices[ip] = info
-            else:
-                self._devices.pop(ip, None)
+            self._devices[ip] = info
+            self._prune(ip)
             self._save()
         return name
+
+    def style(self, ip: str):
+        """返回 (preset, bg)；空串表示跟随 IP 哈希默认，与主机端配置语义一致。"""
+        info = self._devices.get(ip or "") or {}
+        return (_valid_avatar_preset(info.get("preset")),
+                _valid_avatar_bg(info.get("bg")))
+
+    def set_style(self, ip: str, preset, bg):
+        """选默认动物/底色会顶掉自定义图片，与桌面端「点选动物即替换图片」一致。"""
+        preset = _valid_avatar_preset(preset)
+        bg = _valid_avatar_bg(bg)
+        if not ip:
+            return preset, bg
+        self.clear_avatar(ip)
+        with self._lock:
+            info = self._devices.get(ip) or {"name": "", "avatar": False,
+                                             "preset": "", "bg": ""}
+            info["preset"] = preset
+            info["bg"] = bg
+            self._devices[ip] = info
+            self._prune(ip)
+            self._save()
+        return preset, bg
 
     def avatar_path(self, ip: str):
         p = self._avatar_file(ip)
@@ -1113,7 +1145,8 @@ class DeviceStore:
         im.save(tmp, "PNG")
         os.replace(tmp, target)
         with self._lock:
-            info = self._devices.get(ip) or {"name": "", "avatar": False}
+            info = self._devices.get(ip) or {"name": "", "avatar": False,
+                                             "preset": "", "bg": ""}
             info["avatar"] = True
             self._devices[ip] = info
             self._save()
@@ -1131,12 +1164,12 @@ class DeviceStore:
             info = self._devices.get(ip)
             if info is not None:
                 info["avatar"] = False
-                if not info["name"]:
-                    self._devices.pop(ip, None)
+                self._prune(ip)
                 self._save()
 
     def entries(self) -> dict:
-        """IP → {name, avatar, avatar_url, default_avatar}，顺带自愈：头像文件被手工删掉时清掉标记。"""
+        """IP → {name, avatar, avatar_url, default_avatar, default_avatar_bg, preset, bg}。
+        顺带自愈：头像文件被手工删掉时清掉标记。"""
         result = {}
         with self._lock:
             snapshot = {ip: dict(info) for ip, info in self._devices.items()}
@@ -1146,8 +1179,7 @@ class DeviceStore:
                 with self._lock:
                     if ip in self._devices:
                         self._devices[ip]["avatar"] = False
-                        if not self._devices[ip]["name"]:
-                            self._devices.pop(ip, None)
+                        self._prune(ip)
                         self._save()
                 info["avatar"] = False
             url = ""
@@ -1157,8 +1189,13 @@ class DeviceStore:
                         quote(ip, safe=""), int(os.stat(path).st_mtime))
                 except OSError:
                     url = "/api/device_avatar/%s" % quote(ip, safe="")
+            preset = _valid_avatar_preset(info.get("preset"))
+            bg = _valid_avatar_bg(info.get("bg"))
             result[ip] = {"name": info["name"], "avatar": bool(url), "avatar_url": url,
-                          "default_avatar": _default_avatar_url(ip)}
+                          "default_avatar": "/static/avatars/"
+                                            + (preset or _default_avatar_file(ip)),
+                          "default_avatar_bg": bg or _avatar_color(ip),
+                          "preset": preset, "bg": bg}
         return result
 
 
@@ -2157,7 +2194,9 @@ def _device_profiles_payload(ip: str) -> dict:
     return {
         "self_ip": ip,
         "self": devices.get(ip) or {"name": "", "avatar": False, "avatar_url": "",
-                                    "default_avatar": _default_avatar_url(ip)},
+                                    "default_avatar": _default_avatar_url(ip),
+                                    "default_avatar_bg": _avatar_color(ip),
+                                    "preset": "", "bg": ""},
         "devices": devices,
     }
 
@@ -2202,6 +2241,11 @@ async def set_device_profile(request: Request):
     if not ip:
         raise HTTPException(status_code=400, detail="无法识别设备地址")
     app_state.devices.set_name(ip, name)
+    style = data.get("style")
+    if style is not None:
+        if not isinstance(style, dict):
+            raise HTTPException(status_code=400, detail="style 必须是对象")
+        app_state.devices.set_style(ip, style.get("preset"), style.get("bg"))
     _notify_device_profile_changed()
     return {"status": "ok", "profile": _device_profiles_payload(ip)}
 
@@ -4297,6 +4341,16 @@ def _default_avatar_url(key: str) -> str:
     return "/static/avatars/" + _default_avatar_file(key)
 
 
+def _valid_avatar_preset(value) -> str:
+    value = str(value or "").strip()
+    return value if value in _DEFAULT_AVATAR_FILES else ""
+
+
+def _valid_avatar_bg(value) -> str:
+    value = str(value or "").strip().upper()
+    return value if value in _CHAT_AVATAR_COLORS else ""
+
+
 def _avatar_art_path(art_file: str):
     if not STATIC_DIR or not art_file:
         return None
@@ -5549,9 +5603,13 @@ class ServerUI:
                 pass
         id_key = "host" if kind == "host" else ((m.get("sender") or "").strip() or "?")
         # 主机的默认头像可换动物和底色，缓存 key 必须带上这两个值，
-        # 否则换了头像但缓存命中旧图，聊天里要等重启才变。
-        art_file = _host_default_avatar_file() if kind == "host" else ""
-        color = _host_default_avatar_color() if kind == "host" else ""
+        # 否则换了头像但缓存命中旧图，聊天里要等重启才变。设备端同理，值取自 devices.json。
+        if kind == "host":
+            art_file, color = _host_default_avatar_file(), _host_default_avatar_color()
+        elif id_key != "?":
+            art_file, color = app_state.devices.style(id_key)
+        else:
+            art_file, color = "", ""
         key = ("default", id_key, art_file, color)
         cached = self._chat_avatar_cache.get(key)
         if cached is None:
