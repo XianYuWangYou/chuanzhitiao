@@ -339,10 +339,14 @@ def delete_release(token: str, release: dict) -> None:
     if resp.status_code not in (200, 201, 204, 404):
         ensure_ok(resp, f"删除发布 {tag}")
     if tag:
+        # Gitee 的 tag 删除接口偶尔返回 4xx（如已随 Release 一并删除），不能静默忽略：
+        # 之前这里 except 吞掉异常，旧 tag 在远端一路累积却没有任何提示。
         try:
-            api_request("DELETE", f"/tags/{tag}", token)
-        except Exception:
-            pass
+            resp = api_request("DELETE", f"/tags/{tag}", token)
+            if resp.status_code not in (200, 201, 204, 404):
+                print(f"[!] 删除 tag {tag} 失败（HTTP {resp.status_code}），可手动执行: git push origin --delete {tag}")
+        except Exception as e:
+            print(f"[!] 删除 tag {tag} 失败：{e}，可手动执行: git push origin --delete {tag}")
 
 
 def create_release(token: str, version: str, notes: str) -> dict:
