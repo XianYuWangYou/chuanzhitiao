@@ -2286,6 +2286,11 @@
         function _avatarColor(key) {
             return _AVATAR_COLORS[_hashStr(key || '?') % _AVATAR_COLORS.length];
         }
+        // 主机的默认头像底色可在桌面端自选，不能只按 'host' 哈希；设备端仍按 IP 哈希。
+        function _avatarColorFor(key) {
+            if (key === 'host' && HOST_PROFILE.default_avatar_bg) return HOST_PROFILE.default_avatar_bg;
+            return _avatarColor(key);
+        }
         function chatSenderKey(m) {
             if (m.direction === 'out') return 'host';
             return (m.sender || '').trim() || 'unknown';
@@ -2354,7 +2359,7 @@
         function renderDefaultAvatar(wrap, m) {
             const name = chatSenderName(m);
             const key = m.direction === 'out' ? 'host' : ((m.sender || '').trim() || '?');
-            wrap.style.background = _avatarColor(key);
+            wrap.style.background = _avatarColorFor(key);
             const letter = (name || '?').trim().slice(0, 1).toUpperCase() || '?';
             const url = defaultAvatarUrl(key);
             if (!url) { wrap.textContent = letter; return; }
@@ -2370,7 +2375,9 @@
                 if (!resp.ok) return;
                 const p = await resp.json();
                 if (p.name === HOST_PROFILE.name && p.avatar === HOST_PROFILE.avatar
-                    && (p.avatar_url || '') === (HOST_PROFILE.avatar_url || '')) return;
+                    && (p.avatar_url || '') === (HOST_PROFILE.avatar_url || '')
+                    && (p.default_avatar || '') === (HOST_PROFILE.default_avatar || '')
+                    && (p.default_avatar_bg || '') === (HOST_PROFILE.default_avatar_bg || '')) return;
                 HOST_PROFILE = p;
                 rebuildChatRows();
             } catch (e) { /* 轮询失败忽略，下次再试 */ }
@@ -2669,7 +2676,7 @@
                 || DEVICE_PROFILE.self_ip || '本机';
             box.style.background = _avatarColor(DEVICE_PROFILE.self_ip || 'self');
             const letter = label.slice(0, 1).toUpperCase() || '?';
-            const art = defaultAvatarUrl(DEVICE_PROFILE.self_ip || '');
+            const art = e.default_avatar || defaultAvatarUrl(DEVICE_PROFILE.self_ip || '');
             if (art && box.dataset.art !== art) {
                 box.innerHTML = '';
                 box.dataset.art = art;

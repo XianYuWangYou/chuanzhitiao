@@ -1051,6 +1051,40 @@ class SmokeTest:
         assert payload["profile"]["self"]["name"] == "", f"昵称未清空: {payload}"
         assert self.czt.app_state.devices.entries() == {}, f"清空后设备资料应被移除: {payload}"
 
+    def t_host_avatar_preset(self):
+        """主机默认头像的动物与底色可自选，且必须同步到网页端；非法 preset 不能穿越路径"""
+        cfg = self.czt.app_state.config
+        old_preset, old_bg = cfg.host_avatar_preset, cfg.host_avatar_bg
+        try:
+            cfg.host_avatar_preset = "panda.png"
+            cfg.host_avatar_bg = "#F6BD16"
+            status, payload, _ = self.jreq("GET", "/api/host_profile")
+            assert status == 200, f"GET /api/host_profile 返回 {status}"
+            assert payload["default_avatar"] == "/static/avatars/panda.png", \
+                f"默认头像未跟随 preset: {payload}"
+            assert payload["default_avatar_bg"] == "#F6BD16", f"默认头像底色未同步: {payload}"
+
+            status, hdrs, _ = self.req("GET", payload["default_avatar"])
+            assert status == 200 and hdrs.get("content-type", "").startswith("image/png"), \
+                f"preset 素材不可读: {status} {hdrs.get('content-type')}"
+
+            status, _, body = self.req("GET", "/")
+            text = body.decode("utf-8", "ignore")
+            assert "__HOST_PROFILE__" not in text, "首页主机资料占位符未被替换"
+            assert "panda.png" in text and "#F6BD16" in text, "首页未注入主机默认头像设置"
+
+            cfg.host_avatar_preset = "../../evil.png"
+            cfg.host_avatar_bg = "red"
+            assert cfg.host_avatar_preset == "" and cfg.host_avatar_bg == "", \
+                "非法 preset / 底色未被拒绝"
+            status, payload, _ = self.jreq("GET", "/api/host_profile")
+            assert payload["default_avatar"].startswith("/static/avatars/") \
+                and ".." not in payload["default_avatar"], \
+                f"非法 preset 影响默认头像地址: {payload}"
+        finally:
+            cfg.host_avatar_preset = old_preset
+            cfg.host_avatar_bg = old_bg
+
     # ---------------- 运行 ----------------
 
     def check(self, name, fn, known_issue=False):
@@ -1082,6 +1116,7 @@ class SmokeTest:
             self.check("首页不依赖外网", self.t_index_offline)
             self.check("网页轮询间隔可配置", self.t_poll_interval)
             self.check("设备资料读写", self.t_device_profile)
+            self.check("主机默认头像可选动物与底色", self.t_host_avatar_preset)
             self.check("网页聊天页交互", self.t_index_chat_features)
             self.check("本地 pdf.js 资源", self.t_static_pdfjs)
             self.check("可添加到主屏幕(manifest)", self.t_pwa_manifest)

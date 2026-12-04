@@ -679,6 +679,8 @@ class ConfigManager:
             "chat_poll_interval_sec": CHAT_POLL_INTERVAL_DEFAULT,
             "host_display_name": "",
             "host_avatar": "",
+            "host_avatar_preset": "",
+            "host_avatar_bg": "",
             "last_send_dir": "",
             "last_save_dir": "",
         }
@@ -821,6 +823,28 @@ class ConfigManager:
         self.config["host_avatar"] = (value or "").strip()
         self.save()
 
+    @property
+    def host_avatar_preset(self) -> str:
+        """选定的默认动物文件名。非法值直接当空，避免手工改配置后渲染出空白头像。"""
+        value = (self.config.get("host_avatar_preset") or "").strip()
+        return value if value in _DEFAULT_AVATAR_FILES else ""
+
+    @host_avatar_preset.setter
+    def host_avatar_preset(self, value: str):
+        self.config["host_avatar_preset"] = (value or "").strip()
+        self.save()
+
+    @property
+    def host_avatar_bg(self) -> str:
+        """默认动物头像的底色。只作用于默认头像，自定义图片不合成底色。"""
+        value = (self.config.get("host_avatar_bg") or "").strip()
+        return value if value in _CHAT_AVATAR_COLORS else ""
+
+    @host_avatar_bg.setter
+    def host_avatar_bg(self, value: str):
+        self.config["host_avatar_bg"] = (value or "").strip()
+        self.save()
+
     def host_avatar_path(self) -> Path | None:
         p = self.host_avatar
         if not p:
@@ -830,6 +854,36 @@ class ConfigManager:
             return path if path.is_file() else None
         except Exception:
             return None
+
+    @property
+    def host_avatar_preset(self) -> str:
+        name = (self.config.get("host_avatar_preset") or "").strip()
+        return name if name in _DEFAULT_AVATAR_FILES else ""
+
+    @host_avatar_preset.setter
+    def host_avatar_preset(self, value: str):
+        name = (value or "").strip()
+        self.config["host_avatar_preset"] = name if name in _DEFAULT_AVATAR_FILES else ""
+        self.save()
+
+    @property
+    def host_avatar_bg(self) -> str:
+        color = (self.config.get("host_avatar_bg") or "").strip().upper()
+        return color if color in _CHAT_AVATAR_COLORS else ""
+
+    @host_avatar_bg.setter
+    def host_avatar_bg(self, value: str):
+        color = (value or "").strip().upper()
+        self.config["host_avatar_bg"] = color if color in _CHAT_AVATAR_COLORS else ""
+        self.save()
+
+    def reset_host_avatar_style(self):
+        """自定义图、默认动物、底色一起清掉，回到按名字哈希的默认头像。
+        三个 setter 各写一次 config.json 没必要，这里合成一次落盘。"""
+        self.config["host_avatar"] = ""
+        self.config["host_avatar_preset"] = ""
+        self.config["host_avatar_bg"] = ""
+        self.save()
 
     def _remember_dir(self, key: str) -> str:
         """记住上次用过的目录，供文件对话框 initialdir 使用。目录已不存在（如拔掉的 U 盘）
@@ -2084,7 +2138,8 @@ def _host_profile_payload() -> dict:
         "name": app_state.config.host_display_name,
         "avatar": path is not None,
         "avatar_url": avatar_url,
-        "default_avatar": _default_avatar_url("host"),
+        "default_avatar": "/static/avatars/" + _host_default_avatar_file(),
+        "default_avatar_bg": _host_default_avatar_color(),
     }
 
 def _json_for_html(obj) -> str:
@@ -4242,11 +4297,48 @@ def _default_avatar_url(key: str) -> str:
     return "/static/avatars/" + _default_avatar_file(key)
 
 
-def _default_avatar_path(key: str):
-    if not STATIC_DIR:
+def _avatar_art_path(art_file: str):
+    if not STATIC_DIR or not art_file:
         return None
-    path = Path(STATIC_DIR) / "avatars" / _default_avatar_file(key)
+    path = Path(STATIC_DIR) / "avatars" / art_file
     return path if path.is_file() else None
+
+
+def _default_avatar_path(key: str):
+    return _avatar_art_path(_default_avatar_file(key))
+
+
+def _host_default_avatar_file() -> str:
+    """主机默认头像用的动物文件。用户选过 preset 就用它，否则按 "host" 哈希取。
+    底色单独存 host_avatar_bg，不要伪造 key 去拼哈希——那会让底色跟着动物一起变。"""
+    preset = app_state.config.host_avatar_preset
+    return preset or _default_avatar_file("host")
+
+
+def _host_default_avatar_color() -> str:
+    return app_state.config.host_avatar_bg or _avatar_color("host")
+
+
+_AVATAR_ART_PHOTO_CACHE: dict = {}
+
+
+def _avatar_art_photo(art_file: str, size: int):
+    """选头像网格里用的动物图形：保留透明底，让底色由按钮 fg_color 铺上去，
+    这样换底色只需改按钮颜色，不用重画 30 张 PIL 图。"""
+    key = (art_file, size)
+    cached = _AVATAR_ART_PHOTO_CACHE.get(key)
+    if cached is not None:
+        return cached
+    path = _avatar_art_path(art_file)
+    if path is None:
+        return None
+    try:
+        art = _decode_image(path, (size, size), mode="RGBA")
+    except Exception:
+        return None
+    photo = ctk.CTkImage(light_image=art, dark_image=art, size=(size, size))
+    _AVATAR_ART_PHOTO_CACHE[key] = photo
+    return photo
 
 
 def _chat_avatar_radius(size: int) -> int:
@@ -4254,15 +4346,18 @@ def _chat_avatar_radius(size: int) -> int:
     return max(2, round(size * _CHAT_AVATAR_RADIUS / _CHAT_AVATAR_SIZE))
 
 
-def _make_default_avatar_pil(name: str, key: str, size: int = 72) -> Image.Image:
-    """默认头像 = 调色板色圆角方块 + static/avatars 里的动物图形。
+def _make_default_avatar_pil(name: str, key: str, size: int = 72,
+                             art_file: str = "", color: str = "") -> Image.Image:
+    """默认头像 = 底色圆角方块 + static/avatars 里的动物图形。
+    art_file / color 为空时按 key 哈希取（设备端走这条），主机传用户选定的值。
     素材缺失时退回首字母，避免 static 被裁剪或漏打包时头像变成空白块。"""
     from PIL import ImageDraw, ImageFont
     img = Image.new("RGBA", (size, size), (0, 0, 0, 0))
     draw = ImageDraw.Draw(img)
     draw.rounded_rectangle((0, 0, size - 1, size - 1),
-                           radius=_chat_avatar_radius(size), fill=_avatar_color(key))
-    art_path = _default_avatar_path(key)
+                           radius=_chat_avatar_radius(size),
+                           fill=color or _avatar_color(key))
+    art_path = _avatar_art_path(art_file or _default_avatar_file(key))
     if art_path is not None:
         try:
             art = Image.open(art_path).convert("RGBA")
@@ -5453,11 +5548,16 @@ class ServerUI:
             except Exception:
                 pass
         id_key = "host" if kind == "host" else ((m.get("sender") or "").strip() or "?")
-        key = ("default", id_key)
+        # 主机的默认头像可换动物和底色，缓存 key 必须带上这两个值，
+        # 否则换了头像但缓存命中旧图，聊天里要等重启才变。
+        art_file = _host_default_avatar_file() if kind == "host" else ""
+        color = _host_default_avatar_color() if kind == "host" else ""
+        key = ("default", id_key, art_file, color)
         cached = self._chat_avatar_cache.get(key)
         if cached is None:
             cached = self._remember_chat_avatar(
-                key, self._make_chat_avatar(_make_default_avatar_pil(name, id_key)))
+                key, self._make_chat_avatar(
+                    _make_default_avatar_pil(name, id_key, art_file=art_file, color=color)))
         return cached
 
     def _pack_chat_avatar(self, row, m: dict, out: bool, head: bool):
@@ -5506,7 +5606,9 @@ class ServerUI:
                 pil = _make_photo_avatar_pil(path, size=112)
             else:
                 pil = _make_default_avatar_pil(
-                    app_state.config.host_display_name or "我", "host", size=112)
+                    app_state.config.host_display_name or "我", "host", size=112,
+                    art_file=_host_default_avatar_file(),
+                    color=_host_default_avatar_color())
         except Exception:
             pil = _make_default_avatar_pil(
                 app_state.config.host_display_name or "我", "host", size=112)
@@ -5516,24 +5618,173 @@ class ServerUI:
             self._host_avatar_preview.image = img
         except Exception:
             pass
-        # 没有自定义头像时「恢复默认」点了也没意义，置灰比点了没反应更好懂
+        # 只有已经偏离「哈希默认」时「恢复默认」才有意义，置灰比点了没反应更好懂
         try:
+            customized = (path is not None or app_state.config.host_avatar_preset
+                          or app_state.config.host_avatar_bg)
             self.host_avatar_reset_btn.configure(
-                state="normal" if path is not None else "disabled")
+                state="normal" if customized else "disabled")
         except Exception:
             pass
 
-    def _pick_host_avatar(self):
+    def _choose_host_avatar(self):
+        """选头像弹窗：默认动物网格 + 底色，自定义图片另走裁切。
+        底色只作用于默认动物；上传的图片直接按裁切结果使用，不合成底色。"""
+        draft = {
+            "file": _host_default_avatar_file(),
+            "color": _host_default_avatar_color(),
+            "changed": False,
+        }
+        result = {"ok": False}
+
+        win = ctk.CTkToplevel(self.root)
+        win.title("选择头像")
+        win.resizable(False, False)
+        win.transient(self.root)
+        win.grab_set()
+
+        wrap = ctk.CTkFrame(win, fg_color="transparent")
+        wrap.pack(fill="both", expand=True, padx=14, pady=14)
+        ctk.CTkLabel(
+            wrap, text="选择头像", anchor="w",
+            font=ctk.CTkFont(family="Segoe UI", size=13, weight="bold"),
+            text_color=self.TEXT_PRIMARY,
+        ).pack(fill="x")
+
+        cells = {}
+        grid = ctk.CTkFrame(wrap, fg_color="transparent")
+        grid.pack(pady=(8, 0))
+        for i, art_file in enumerate(_DEFAULT_AVATAR_FILES):
+            btn = ctk.CTkButton(
+                grid, text="", image=_avatar_art_photo(art_file, 30),
+                width=44, height=44, corner_radius=4,
+                fg_color=draft["color"], hover_color=draft["color"],
+                border_width=0, border_color=self.ACCENT_COLOR,
+                command=lambda f=art_file: select_art(f))
+            btn.grid(row=i // 6, column=i % 6, padx=3, pady=3)
+            cells[art_file] = btn
+
+        swatches = {}
+        color_row = ctk.CTkFrame(wrap, fg_color="transparent")
+        color_row.pack(pady=(8, 0))
+        for color in _CHAT_AVATAR_COLORS:
+            btn = ctk.CTkButton(
+                color_row, text="", width=22, height=22, corner_radius=4,
+                fg_color=color, hover_color=color,
+                border_width=0, border_color=self.TEXT_PRIMARY,
+                command=lambda c=color: select_color(c))
+            btn.pack(side="left", padx=3)
+            swatches[color] = btn
+
+        ctk.CTkLabel(
+            wrap,
+            text=("当前使用自定义图片；点选动物或底色将替换它" if app_state.config.host_avatar_path()
+                  else "点选动物后可用下方底色；上传图片则直接按裁切结果使用"),
+            anchor="w", font=ctk.CTkFont(family="Segoe UI", size=11),
+            text_color=self.TEXT_SECONDARY,
+        ).pack(fill="x", pady=(8, 0))
+
+        def refresh_cells():
+            for name, btn in cells.items():
+                btn.configure(fg_color=draft["color"], hover_color=draft["color"],
+                              border_width=2 if name == draft["file"] else 0)
+
+        def refresh_swatches():
+            for color, btn in swatches.items():
+                btn.configure(border_width=2 if color == draft["color"] else 0)
+
+        def select_art(art_file):
+            draft["file"] = art_file
+            draft["changed"] = True
+            refresh_cells()
+
+        def select_color(color):
+            draft["color"] = color
+            draft["changed"] = True
+            refresh_cells()
+            refresh_swatches()
+
+        def on_custom():
+            # 自定义图片立即落盘并刷新，弹窗随即可关闭，不必再走「确定」
+            if self._pick_host_avatar():
+                win.destroy()
+                return
+            # 裁切窗里的 grab_set 会顶掉本弹窗的 grab，销毁后 Tk 不会自动恢复，
+            # 不重新抢一次的话这个弹窗就变成非模态，能点穿到主窗口。
+            try:
+                win.grab_set()
+            except Exception:
+                pass
+
+        def on_ok():
+            result["ok"] = True
+            win.destroy()
+
+        btn_row = ctk.CTkFrame(wrap, fg_color="transparent")
+        btn_row.pack(fill="x", pady=(12, 0))
+        ctk.CTkButton(
+            btn_row, text="自定义图片", width=88, height=28, corner_radius=4,
+            font=ctk.CTkFont(family="Segoe UI", size=12),
+            fg_color=("#f0f0f0", "#333333"), hover_color=("#e0e0e0", "#444444"),
+            text_color=self.TEXT_PRIMARY, command=on_custom,
+        ).pack(side="left")
+        ctk.CTkButton(
+            btn_row, text="确定", width=72, height=28, corner_radius=4,
+            font=ctk.CTkFont(family="Segoe UI", size=12),
+            fg_color=self.ACCENT_COLOR, hover_color=self.ACCENT_HOVER,
+            text_color="#ffffff", command=on_ok,
+        ).pack(side="right")
+        ctk.CTkButton(
+            btn_row, text="取消", width=72, height=28, corner_radius=4,
+            font=ctk.CTkFont(family="Segoe UI", size=12),
+            fg_color=("#f0f0f0", "#333333"), hover_color=("#e0e0e0", "#444444"),
+            text_color=self.TEXT_PRIMARY, command=win.destroy,
+        ).pack(side="right", padx=(0, 8))
+
+        refresh_cells()
+        refresh_swatches()
+
+        win.update_idletasks()
+        w = win.winfo_reqwidth()
+        h = win.winfo_reqheight()
+        x = self.root.winfo_rootx() + max(0, (self.root.winfo_width() - w) // 2)
+        y = self.root.winfo_rooty() + max(0, (self.root.winfo_height() - h) // 2)
+        win.geometry(f"+{x}+{y}")
+        win.lift()
+        win.focus_force()
+        win.wait_window()
+        # 没动过任何格子就关掉时什么都不写：此时 draft 就是当前配置，
+        # 写回去会白白删掉正在用的自定义图片。
+        if not result["ok"] or not draft["changed"]:
+            return
+
+        # 选中的恰好就是哈希默认值时存空串，配置里不留「等于默认」的冗余值，
+        # 「恢复默认」也能正确置灰。
+        app_state.config.host_avatar_preset = (
+            "" if draft["file"] == _default_avatar_file("host") else draft["file"])
+        app_state.config.host_avatar_bg = (
+            "" if draft["color"] == _avatar_color("host") else draft["color"])
+        old = app_state.config.host_avatar_path()
+        app_state.config.host_avatar = ""
+        if old is not None:
+            try:
+                os.remove(old)
+            except Exception:
+                pass
+        self._refresh_host_avatar_preview()
+        self._force_rebuild_chat()
+
+    def _pick_host_avatar(self) -> bool:
         from tkinter import filedialog
         path = filedialog.askopenfilename(
             title="选择头像图片",
             filetypes=[("图片文件", "*.png *.jpg *.jpeg *.gif *.bmp *.webp"),
                        ("所有文件", "*.*")])
         if not path:
-            return
+            return False
         im = self._crop_avatar_dialog(path)
         if im is None:
-            return
+            return False
         try:
             target_dir = _config_dir() / "avatars"
             target_dir.mkdir(parents=True, exist_ok=True)
@@ -5546,9 +5797,10 @@ class ServerUI:
                 messagebox.showerror("设置头像失败", str(e))
             except Exception:
                 pass
-            return
+            return False
         self._refresh_host_avatar_preview()
         self._force_rebuild_chat()
+        return True
 
     def _crop_avatar_dialog(self, path):
         """头像裁切：画布本身就是裁切框，拖动平移、滑块/滚轮缩放。
@@ -5763,6 +6015,8 @@ class ServerUI:
     def _clear_host_avatar(self):
         old = app_state.config.host_avatar_path()
         app_state.config.host_avatar = ""
+        app_state.config.host_avatar_preset = ""
+        app_state.config.host_avatar_bg = ""
         if old is not None:
             try:
                 os.remove(old)
@@ -7149,8 +7403,8 @@ class ServerUI:
         self._host_avatar_preview = ctk.CTkLabel(
             id_row, text="", width=56, height=56, fg_color="transparent", cursor="hand2")
         self._host_avatar_preview.pack(side=tk.LEFT, padx=(0, 8))
-        self._host_avatar_preview.bind("<Button-1>", lambda e: self._pick_host_avatar())
-        self._bind_tooltip(self._host_avatar_preview, "点击更换头像")
+        self._host_avatar_preview.bind("<Button-1>", lambda e: self._choose_host_avatar())
+        self._bind_tooltip(self._host_avatar_preview, "点击更换头像（默认头像或自定义图片）")
         self.host_avatar_reset_btn = ctk.CTkButton(
             id_row, text="恢复默认", width=76, height=26, corner_radius=4, font=_entry_font,
             fg_color=("#f0f0f0", "#333333"), hover_color=("#e0e0e0", "#444444"),
