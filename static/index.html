@@ -5,6 +5,7 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0, interactive-widget=resizes-content">
     <title>传纸条 · 局域网快传</title>
     <link rel="manifest" href="/static/manifest.webmanifest">
+    <link rel="icon" href="/static/icon-192.png" type="image/png">
     <link rel="apple-touch-icon" href="/static/icon-180.png">
     <meta name="theme-color" content="#0078d7" media="(prefers-color-scheme: light)">
     <meta name="theme-color" content="#202020" media="(prefers-color-scheme: dark)">
@@ -72,13 +73,7 @@
         .header-icon {
             width: 40px;
             height: 40px;
-            background: var(--accent);
-            border-radius: var(--radius);
-            display: flex;
-            align-items: center;
-            justify-content: center;
-            color: white;
-            font-size: 22px;
+            object-fit: contain;
             flex-shrink: 0;
         }
         .header-text h1 {
@@ -435,43 +430,6 @@
         .btn-secondary:hover {
             background: var(--bg-hover);
         }
-        .view-switcher {
-            display: flex;
-            align-items: center;
-            gap: 4px;
-            margin-bottom: 16px;
-            padding: 4px;
-            background: var(--bg-content);
-            border-radius: var(--radius);
-            flex-wrap: wrap;
-        }
-        .view-switcher-label {
-            font-size: 12px;
-            color: var(--text-secondary);
-            padding: 0 8px;
-        }
-        .view-btn {
-            padding: 5px 12px;
-            border: none;
-            background: transparent;
-            border-radius: 2px;
-            cursor: pointer;
-            font-size: 12px;
-            color: var(--text-secondary);
-            transition: all 0.15s;
-            display: inline-flex;
-            align-items: center;
-            gap: 4px;
-        }
-        .view-btn:hover {
-            background: var(--bg-hover);
-            color: var(--text-primary);
-        }
-        .view-btn.active {
-            background: var(--bg-card);
-            color: var(--accent);
-            box-shadow: var(--shadow);
-        }
         .file-area {
             min-height: 200px;
         }
@@ -493,15 +451,16 @@
         .file-list a:hover {
             text-decoration: underline;
         }
-        .file-area.view-large .file-list {
+        .file-area .file-list {
             display: grid;
             grid-template-columns: repeat(auto-fill, minmax(130px, 1fr));
-            gap: 1px;
-            background: var(--border);
-            padding: 1px;
+            gap: 0;
+            background: var(--bg-card);
+            border: 1px solid var(--border);
             border-radius: var(--radius);
+            overflow: hidden;
         }
-        .file-area.view-large .file-list li {
+        .file-area .file-list li {
             display: flex;
             flex-direction: column;
             align-items: center;
@@ -510,11 +469,12 @@
             cursor: pointer;
             transition: background 0.1s;
             text-align: center;
+            box-shadow: inset -1px -1px 0 var(--border);
         }
-        .file-area.view-large .file-list li:hover {
+        .file-area .file-list li:hover {
             background: var(--accent-active-bg);
         }
-        .file-area.view-large .file-thumb {
+        .file-area .file-thumb {
             width: 64px;
             height: 64px;
             display: flex;
@@ -525,12 +485,12 @@
             overflow: hidden;
             background: var(--bg-content);
         }
-        .file-area.view-large .file-thumb img {
+        .file-area .file-thumb img {
             width: 100%;
             height: 100%;
             object-fit: cover;
         }
-        .file-area.view-large .file-name {
+        .file-area .file-name {
             font-size: 12px;
             width: 100%;
             overflow: hidden;
@@ -542,12 +502,12 @@
             word-break: break-all;
             line-height: 1.3;
         }
-        .file-area.view-large .file-meta {
+        .file-area .file-meta {
             font-size: 11px;
             color: var(--text-secondary);
             margin-top: 2px;
         }
-        .file-area.view-large .file-actions {
+        .file-area .file-actions {
             margin-top: 6px;
         }
         .file-list .icon-download {
@@ -563,165 +523,6 @@
         }
         .file-list .icon-download:hover {
             background: var(--accent-hover);
-        }
-        .file-area.view-medium .file-list {
-            display: grid;
-            grid-template-columns: repeat(auto-fill, minmax(100px, 1fr));
-            gap: 1px;
-            background: var(--border);
-            padding: 1px;
-            border-radius: var(--radius);
-        }
-        .file-area.view-medium .file-list li {
-            display: flex;
-            flex-direction: column;
-            align-items: center;
-            padding: 10px 6px;
-            background: var(--bg-card);
-            cursor: pointer;
-            transition: background 0.1s;
-            text-align: center;
-        }
-        .file-area.view-medium .file-list li:hover {
-            background: var(--accent-active-bg);
-        }
-        .file-area.view-medium .file-thumb {
-            width: 48px;
-            height: 48px;
-            display: flex;
-            align-items: center;
-            justify-content: center;
-            margin-bottom: 6px;
-            border-radius: 2px;
-            overflow: hidden;
-            background: var(--bg-content);
-        }
-        .file-area.view-medium .file-thumb img {
-            width: 100%;
-            height: 100%;
-            object-fit: cover;
-        }
-        .file-area.view-medium .file-name {
-            font-size: 11px;
-            width: 100%;
-            overflow: hidden;
-            text-overflow: ellipsis;
-            display: -webkit-box;
-            -webkit-line-clamp: 2;
-            line-clamp: 2;
-            -webkit-box-orient: vertical;
-            word-break: break-all;
-            line-height: 1.3;
-        }
-        .file-area.view-medium .file-actions {
-            margin-top: 4px;
-        }
-        .file-area.view-small .file-list {
-            display: grid;
-            grid-template-columns: repeat(auto-fill, minmax(80px, 1fr));
-            gap: 1px;
-            background: var(--border);
-            padding: 1px;
-            border-radius: var(--radius);
-        }
-        .file-area.view-small .file-list li {
-            display: flex;
-            flex-direction: column;
-            align-items: center;
-            padding: 6px 4px;
-            background: var(--bg-card);
-            cursor: pointer;
-            transition: background 0.1s;
-            text-align: center;
-        }
-        .file-area.view-small .file-list li:hover {
-            background: var(--accent-active-bg);
-        }
-        .file-area.view-small .file-thumb {
-            width: 32px;
-            height: 32px;
-            display: flex;
-            align-items: center;
-            justify-content: center;
-            margin-bottom: 4px;
-            border-radius: 2px;
-            overflow: hidden;
-            background: var(--bg-content);
-        }
-        .file-area.view-small .file-thumb img {
-            width: 100%;
-            height: 100%;
-            object-fit: cover;
-        }
-        .file-area.view-small .file-name {
-            font-size: 11px;
-            width: 100%;
-            overflow: hidden;
-            text-overflow: ellipsis;
-            white-space: nowrap;
-        }
-        .file-area.view-small .file-actions {
-            margin-top: 2px;
-        }
-        .file-area.view-small .icon-download {
-            font-size: 14px;
-            padding: 1px 4px;
-            line-height: 1;
-        }
-        .file-area.view-details .file-list li {
-            padding: 8px 12px;
-            background: var(--bg-card);
-            border-bottom: 1px solid var(--border);
-            display: grid;
-            grid-template-columns: 32px 1fr 100px 150px 120px;
-            align-items: center;
-            gap: 12px;
-            transition: background 0.1s;
-        }
-        .file-area.view-details .file-list li:last-child {
-            border-bottom: none;
-        }
-        .file-area.view-details .file-list li:hover {
-            background: var(--accent-active-bg);
-        }
-        .file-area.view-details .file-thumb {
-            width: 24px;
-            height: 24px;
-            display: flex;
-            align-items: center;
-            justify-content: center;
-            border-radius: 2px;
-            overflow: hidden;
-            background: var(--bg-content);
-        }
-        .file-area.view-details .file-thumb img {
-            width: 100%;
-            height: 100%;
-            object-fit: cover;
-        }
-        .file-area.view-details .file-name {
-            overflow: hidden;
-            text-overflow: ellipsis;
-            white-space: nowrap;
-            cursor: pointer;
-            font-size: 13px;
-        }
-        .file-area.view-details .file-name:hover {
-            color: var(--accent);
-        }
-        .file-area.view-details .file-size {
-            color: var(--text-secondary);
-            font-size: 12px;
-            text-align: right;
-        }
-        .file-area.view-details .file-date {
-            color: var(--text-secondary);
-            font-size: 12px;
-        }
-        .file-area.view-details .file-actions {
-            display: flex;
-            gap: 6px;
-            justify-content: flex-end;
         }
         .file-area .file-list li.file-batch-header {
             grid-column: 1 / -1;
@@ -754,17 +555,6 @@
         .file-batch-header button:hover {
             background: var(--accent-active-bg);
         }
-        .file-list-header {
-            display: grid;
-            grid-template-columns: 32px 1fr 100px 150px 120px;
-            gap: 12px;
-            padding: 8px 12px;
-            font-size: 11px;
-            font-weight: 600;
-            color: var(--text-secondary);
-            background: var(--bg-content);
-            border-radius: var(--radius) var(--radius) 0 0;
-        }
         .btn-delete {
             display: inline-flex;
             align-items: center;
@@ -781,52 +571,6 @@
         .btn-delete:hover {
             background: #e81123;
             color: white;
-        }
-        .file-area.view-small .btn-delete {
-            font-size: 14px;
-            padding: 1px 4px;
-            line-height: 1;
-        }
-        .alert {
-            padding: 12px 16px;
-            border-radius: var(--radius);
-            margin: 12px 0;
-            font-size: 13px;
-        }
-        .alert-info {
-            background: var(--accent-active-bg);
-            color: var(--accent);
-        }
-        .alert-success {
-            background: rgba(39, 174, 96, 0.12);
-            color: #27ae60;
-        }
-        .alert-warning {
-            background: rgba(243, 181, 16, 0.12);
-            color: #f3b510;
-        }
-        .stats {
-            display: grid;
-            grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
-            gap: 16px;
-            margin-bottom: 16px;
-        }
-        .stat-card {
-            background: var(--bg-card);
-            border: 1px solid var(--border);
-            padding: 16px;
-            border-radius: var(--radius);
-            text-align: center;
-        }
-        .stat-card h3 {
-            font-size: 28px;
-            color: var(--accent);
-            font-weight: 600;
-        }
-        .stat-card p {
-            color: var(--text-secondary);
-            font-size: 12px;
-            margin-top: 4px;
         }
         .preview-modal {
             display: none;
@@ -1195,10 +939,7 @@
             white-space: nowrap;
             overflow: hidden;
         }
-        .file-area.view-large .file-ico { font-size: 13px; }
-        .file-area.view-medium .file-ico { font-size: 11px; }
-        .file-area.view-small .file-ico { font-size: 9px; }
-        .file-area.view-details .file-ico { font-size: 8px; }
+        .file-area .file-ico { font-size: 13px; }
         .chat-file-thumb .file-ico { font-size: 10px; }
         @media (prefers-color-scheme: dark) {
             .file-ico { background: var(--bgd, #95A5A6); }
@@ -1424,7 +1165,7 @@
 <body>
     <div class="container">
         <div class="header">
-            <div class="header-icon">📁</div>
+            <img class="header-icon" src="/static/icon-192.png" alt="" width="40" height="40">
             <div class="header-text">
                 <h1>传纸条</h1>
                 <p>局域网快传 · 同网设备间快速互传</p>
@@ -1519,26 +1260,7 @@
             </div>
 
             <div id="download" class="tab-content">
-                <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:16px;flex-wrap:wrap;gap:12px;">
-                    <div class="stat-card" style="margin:0;padding:12px 20px;text-align:left;border-radius:var(--radius);">
-                        <span style="color:var(--text-secondary);font-size:12px;">主机中的文件</span>
-                        <span style="color:var(--accent);font-size:20px;font-weight:600;margin-left:8px;" id="fileCount">0</span>
-                    </div>
-                </div>
-
-                <div class="alert alert-info" style="margin-bottom:16px;">
-                    提示：这里显示主机缓存目录中的全部文件，点击图标/文件名可预览，点击下载保存到本设备；一次发送的多个文件会归为一组，可整组打包下载
-                </div>
-
-                <div class="view-switcher">
-                    <span class="view-switcher-label">视图</span>
-                    <button class="view-btn active" data-view="large" onclick="switchView('large')">大图标</button>
-                    <button class="view-btn" data-view="medium" onclick="switchView('medium')">中图标</button>
-                    <button class="view-btn" data-view="small" onclick="switchView('small')">小图标</button>
-                    <button class="view-btn" data-view="details" onclick="switchView('details')">详细信息</button>
-                </div>
-
-                <div class="file-area view-large" id="fileArea">
+                <div class="file-area">
                     <ul class="file-list" id="fileList"></ul>
                 </div>
             </div>
@@ -3122,24 +2844,6 @@
             box.scrollTop = box.scrollHeight;
         }
 
-        let currentView = 'large';
-
-        function switchView(view) {
-            currentView = view;
-            localStorage.setItem('fileView', view);
-            fetch('/api/view', {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ view: view })
-            }).catch(() => {});
-            const fileArea = document.getElementById('fileArea');
-            fileArea.className = 'file-area view-' + view;
-            document.querySelectorAll('.view-btn').forEach(btn => {
-                btn.classList.toggle('active', btn.dataset.view === view);
-            });
-            renderFileList();
-        }
-
         const EXT = {
             image: ['jpg', 'jpeg', 'png', 'gif', 'bmp', 'webp', 'svg', 'ico', 'avif'],
             imageWide: ['jpg', 'jpeg', 'png', 'gif', 'bmp', 'webp', 'svg', 'ico', 'avif', 'heic', 'heif', 'raw', 'psd', 'ai', 'eps'],
@@ -3191,22 +2895,14 @@
         window.__fileIconFallback = function (img) {
             const name = img.getAttribute('data-ficon');
             if (!name) return;
-            const maxLen = (typeof currentView !== 'undefined' && currentView === 'details') ? 2 : 4;
             const tmp = document.createElement('div');
-            tmp.innerHTML = fileIconHtml(name, maxLen);
+            tmp.innerHTML = fileIconHtml(name, 4);
             img.replaceWith(tmp.firstChild);
         };
 
         function isImageFile(name) {
             const ext = name.split('.').pop().toLowerCase();
             return EXT.image.includes(ext);
-        }
-
-        function formatDate(timestamp) {
-            if (!timestamp) return '';
-            const d = new Date(timestamp * 1000);
-            const pad = (n) => String(n).padStart(2, '0');
-            return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
         }
 
         let cachedFiles = [];
@@ -3219,19 +2915,12 @@
                 const sig = files.map(function (f) {
                     return f.name + ':' + f.size + ':' + f.mtime;
                 }).join('|');
-                const fileCount = document.getElementById('fileCount');
-                fileCount.textContent = files.length;
                 // 轮询时列表没变就跳过重绘，否则每 3 秒重建一次 innerHTML，
                 // 缩略图闪烁、正在滑动的列表也会被打断。
                 if (!force && sig === _fileListSig) return;
                 _fileListSig = sig;
                 cachedFiles = files;
-
-                if (cachedFiles.length === 0) {
-                    document.getElementById('fileList').innerHTML = '<li class="file-empty">暂无可用文件</li>';
-                } else {
-                    renderFileList();
-                }
+                renderFileList();
             } catch (error) {
                 console.error('加载文件列表失败:', error);
             }
@@ -3330,7 +3019,6 @@
             const attrPreview = escapeHtml(previewUrl);
             const altText = escapeHtml(file.name);
             const attrName = escapeHtml(file.name);
-            const maxLen = currentView === 'details' ? 2 : 4;
             if (file.is_image) {
                 return `<img src="${attrUrl}" alt="${altText}" loading="lazy" data-ficon="${attrName}" onerror="__fileIconFallback(this)">`;
             }
@@ -3340,7 +3028,7 @@
             if (isVideoFile(file.name)) {
                 return `<img data-thumb-type="video" data-thumb-url="${attrPreview}" alt="${altText}" loading="lazy" data-ficon="${attrName}" onerror="__fileIconFallback(this)">`;
             }
-            return fileIconHtml(file.name, maxLen);
+            return fileIconHtml(file.name, 4);
         }
 
         function newBatchId() {
@@ -3374,44 +3062,11 @@
         function renderFileList() {
             const fileList = document.getElementById('fileList');
             if (cachedFiles.length === 0) {
-                fileList.innerHTML = '<li class="file-empty">暂无可用文件</li>';
+                fileList.innerHTML = '<li class="file-empty">暂无文件，在聊天页发送文件后会出现在这里</li>';
                 return;
             }
 
             const groups = groupFilesByBatch(cachedFiles);
-
-            if (currentView === 'details') {
-                fileList.innerHTML = `
-                    <li class="file-list-header">
-                        <span></span>
-                        <span>名称</span>
-                        <span style="text-align:right;">大小</span>
-                        <span>修改时间</span>
-                        <span style="text-align:right;">操作</span>
-                    </li>
-                ` + groups.map(group => batchHeaderHtml(group) + group.files.map(file => {
-                    const size = formatFileSize(file.size);
-                    const date = formatDate(file.mtime);
-                    const previewUrl = file.preview_link || `/preview/${encodeURIComponent(file.name)}`;
-                    const argName = jsStr(file.name);
-                    const argPreview = jsStr(previewUrl);
-                    const dispName = escapeHtml(file.name);
-                    const dlLink = escapeHtml(file.download_link);
-                    const thumb = getThumbHtml(file);
-                    return `<li>
-                        <div class="file-thumb" onclick="previewFile('${argName}', '${argPreview}')" title="${dispName}">${thumb}</div>
-                        <span class="file-name" onclick="previewFile('${argName}', '${argPreview}')" title="${dispName}">${dispName}</span>
-                        <span class="file-size">${size}</span>
-                        <span class="file-date">${date}</span>
-                        <span class="file-actions">
-                            <a href="${dlLink}" download="${dispName}" class="icon-download">下载</a>
-                            <button class="btn-delete" onclick="deleteFile('${argName}')" title="删除">删除</button>
-                        </span>
-                    </li>`;
-                }).join('')).join('');
-                generateAsyncThumbs(fileList);
-                return;
-            }
 
             const dlText = '下载';
             const delText = '删除';
@@ -3712,18 +3367,8 @@
             window.location.href = `/download_all?batch=${encodeURIComponent(batch)}`;
         }
 
-        // 页面加载时从服务器获取保存的视图并刷新文件列表
+        // 页面加载时刷新文件列表
         window.addEventListener('load', async () => {
-            try {
-                const resp = await fetch('/api/view');
-                const data = await resp.json();
-                if (data.view) {
-                    currentView = data.view;
-                }
-            } catch (e) {
-                currentView = localStorage.getItem('fileView') || 'large';
-            }
-            switchView(currentView);
             onChatInputChanged();
             if (location.hash === "#files") {
                 seedChatMaxId();

@@ -4211,6 +4211,10 @@ class _LayoutFrame(tk.Frame):
         except Exception:
             pass
 
+    def set_color(self, color):
+        self._layout_color = color
+        self._refresh_layout_bg()
+
     def destroy(self):
         ctk.AppearanceModeTracker.remove(self._refresh_layout_bg)
         super().destroy()
@@ -4803,13 +4807,14 @@ class _FileDropHook:
 
 class ServerUI:
     
-    ACCENT_COLOR = "#0078d7"
-    ACCENT_HOVER = "#106ebe"
+    ACCENT_COLOR = ("#0078d7", "#2a92d6")
+    ACCENT_HOVER = ("#106ebe", "#3da0e0")
+    BTN_SECONDARY_BG = ("#f0f0f0", "#333333")
+    BTN_SECONDARY_HOVER = ("#e0e0e0", "#444444")
     BG_CONTENT = ("#f3f3f3", "#202020")
     BG_SIDEBAR = ("#fafafa", "#2b2b2b")
     BG_CARD = ("#ffffff", "#2d2d2d")
     BG_NAV_HOVER = ("#e5e5e5", "#3a3a3a")
-    BG_NAV_ACTIVE = ("#e5f1fb", "#2a3f4f")
     CHAT_BG = ("#ededed", "#181818")
     TEXT_PRIMARY = ("#000000", "#ffffff")
     TEXT_SECONDARY = ("#616161", "#a0a0a0")
@@ -4850,6 +4855,7 @@ class ServerUI:
         self._silent_update_busy = False
 
         self._nav_buttons = {}
+        self._nav_bars = {}
         self._nav_labels = {}
         self._unread_chat = 0
         self._pages = {}
@@ -5003,21 +5009,34 @@ class ServerUI:
         self.page_container.pack(fill=tk.BOTH, expand=True, padx=16, pady=(8, 8))
 
     def _add_nav_item(self, key, label, icon):
+        # 选中态用左侧 3px 竖条而不是整块底色：竖条只占一行，右侧仍留给 hover。
+        # 行与竖条都必须用原生 Frame：CTkFrame 默认请求 200px 高，会把每行撑到 200。
+        row = _LayoutFrame(self.nav_container, self.BG_SIDEBAR)
+        row.pack(fill=tk.X, padx=8, pady=1)
+        bar = _LayoutFrame(row, self.BG_SIDEBAR, width=3)
+        bar.pack(side=tk.LEFT, fill=tk.Y)
         btn = ctk.CTkButton(
-            self.nav_container,
+            row,
             text=f"  {icon}  {label}" if icon else f"  {label}",
             anchor="w",
             height=36,
-            corner_radius=4,
+            corner_radius=0,
             fg_color="transparent",
             hover_color=self.BG_NAV_HOVER,
             text_color=self.TEXT_PRIMARY,
             font=ctk.CTkFont(family="Segoe UI", size=13),
             command=lambda: self._show_page(key),
         )
-        btn.pack(fill=tk.X, padx=8, pady=1)
+        btn.pack(side=tk.LEFT, fill=tk.X, expand=True)
         self._nav_buttons[key] = btn
+        self._nav_bars[key] = bar
         self._nav_labels[key] = label
+
+    def _set_nav_bar_active(self, key, active):
+        bar = self._nav_bars.get(key)
+        if bar is None:
+            return
+        bar.set_color(self.ACCENT_COLOR if active else self.BG_SIDEBAR)
 
     def _set_nav_badge(self, key, count):
         """未读计数直接拼进导航项文字，不新增控件：窗口在后台时靠它提示新消息。"""
@@ -5034,9 +5053,10 @@ class ServerUI:
             frame.pack_forget()
         for k, btn in self._nav_buttons.items():
             if k == key:
-                btn.configure(fg_color=self.BG_NAV_ACTIVE, text_color=self.ACCENT_COLOR)
+                btn.configure(fg_color="transparent", text_color=self.ACCENT_COLOR)
             else:
                 btn.configure(fg_color="transparent", text_color=self.TEXT_PRIMARY)
+            self._set_nav_bar_active(k, k == key)
         if key in self._pages:
             self._pages[key].pack(fill=tk.BOTH, expand=True)
         self._current_page = key
@@ -5533,6 +5553,8 @@ class ServerUI:
         self._chat_update_pin()
 
     def _create_chat_item(self, item):
+        if item["kind"] == "hint":
+            return self._render_chat_hint(item["label"])
         if item["kind"] == "sep":
             return self._render_chat_time_sep(item["label"])
         if item["kind"] == "files":
@@ -5540,9 +5562,18 @@ class ServerUI:
         return self._render_chat_bubble(
             item["msg"], head=item.get("head", True), expanded=item.get("expanded", False))
 
+    def _render_chat_hint(self, label):
+        row = _LayoutFrame(self._chat_scroll, self.CHAT_BG)
+        ctk.CTkLabel(
+            row, text=label, text_color=self.TEXT_SECONDARY, justify="center",
+            font=ctk.CTkFont(family="Segoe UI", size=12)).pack(pady=6)
+        opts = {"fill": tk.X, "pady": (8, 0)}
+        row.pack(**opts)
+        return row, opts
+
     def _render_chat_time_sep(self, label):
         row = _LayoutFrame(self._chat_scroll, self.CHAT_BG)
-        pill = ctk.CTkFrame(row, fg_color=("#e0e0e0", "#333333"), corner_radius=8)
+        pill = ctk.CTkFrame(row, fg_color=("#e0e0e0", "#333333"), corner_radius=6)
         pill.pack()
         ctk.CTkLabel(
             pill, text=label, text_color=self.TEXT_SECONDARY,
@@ -5618,6 +5649,10 @@ class ServerUI:
                     "sig": _chat_batch_sig(group["msgs"])}
             items.append(item)
             batch_items[batch] = item
+        if not items:
+            items.append({
+                "kind": "hint", "key": "hint:empty",
+                "label": "还没有纸条\n拖文件到这里，或在下方输入文字后按回车"})
         return items
 
     def _pending_chat_groups(self):
@@ -6039,7 +6074,7 @@ class ServerUI:
         ctk.CTkButton(
             btn_row, text="自定义图片", width=88, height=28, corner_radius=4,
             font=ctk.CTkFont(family="Segoe UI", size=12),
-            fg_color=("#f0f0f0", "#333333"), hover_color=("#e0e0e0", "#444444"),
+            fg_color=self.BTN_SECONDARY_BG, hover_color=self.BTN_SECONDARY_HOVER,
             text_color=self.TEXT_PRIMARY, command=on_custom,
         ).pack(side="left")
         ctk.CTkButton(
@@ -6051,7 +6086,7 @@ class ServerUI:
         ctk.CTkButton(
             btn_row, text="取消", width=72, height=28, corner_radius=4,
             font=ctk.CTkFont(family="Segoe UI", size=12),
-            fg_color=("#f0f0f0", "#333333"), hover_color=("#e0e0e0", "#444444"),
+            fg_color=self.BTN_SECONDARY_BG, hover_color=self.BTN_SECONDARY_HOVER,
             text_color=self.TEXT_PRIMARY, command=win.destroy,
         ).pack(side="right", padx=(0, 8))
 
@@ -6295,7 +6330,7 @@ class ServerUI:
         ctk.CTkButton(
             btn_row, text="取消", width=72, height=28, corner_radius=4,
             font=ctk.CTkFont(family="Segoe UI", size=12),
-            fg_color=("#f0f0f0", "#333333"), hover_color=("#e0e0e0", "#444444"),
+            fg_color=self.BTN_SECONDARY_BG, hover_color=self.BTN_SECONDARY_HOVER,
             text_color=self.TEXT_PRIMARY, command=on_cancel,
         ).pack(side="right", padx=(0, 8))
 
@@ -6843,7 +6878,7 @@ class ServerUI:
     def _show_chat_preview_shell(self, name):
         self._close_chat_preview()
         overlay = ctk.CTkFrame(
-            self.page_container, corner_radius=10,
+            self.page_container, corner_radius=6,
             fg_color=("#1c1c1c", "#0d0d0d"))
         overlay.place(relx=0, rely=0, relwidth=1, relheight=1)
         overlay.lift()
@@ -7072,7 +7107,7 @@ class ServerUI:
             return row, opts
 
         bubble = ctk.CTkFrame(
-            col, corner_radius=10,
+            col, corner_radius=6,
             fg_color=self.ACCENT_COLOR if out else self.BG_CARD)
         bubble.pack(anchor=meta_anchor)
 
@@ -7724,7 +7759,7 @@ class ServerUI:
         self._bind_tooltip(self._host_avatar_preview, "点击更换头像（默认头像或自定义图片）")
         self.host_avatar_reset_btn = ctk.CTkButton(
             id_row, text="恢复默认", width=76, height=26, corner_radius=4, font=_entry_font,
-            fg_color=("#f0f0f0", "#333333"), hover_color=("#e0e0e0", "#444444"),
+            fg_color=self.BTN_SECONDARY_BG, hover_color=self.BTN_SECONDARY_HOVER,
             text_color=self.TEXT_PRIMARY, command=self._clear_host_avatar)
         self.host_avatar_reset_btn.pack(side=tk.RIGHT, padx=(8, 0))
         _label(id_row, "名字", width=44).pack(side=tk.LEFT)
@@ -7742,7 +7777,7 @@ class ServerUI:
         # ---------- 卡片2：传输与网络 ----------
         net_card = self._make_card(page, "传输与网络")
 
-        # 端口 + 网页刷新同一行（两个数值项，合并省一行）
+        # 端口 + 刷新间隔同一行（两个数值项，合并省一行）
         net_row = _row(net_card, first=True)
         port_label = _label(net_row, "固定端口", width=64)
         port_label.pack(side=tk.LEFT)
@@ -7758,7 +7793,7 @@ class ServerUI:
         self.port_entry.bind("<FocusOut>", lambda e: self._flush_debounce("port", self._on_port_changed))
         self._toggle_port_input()
 
-        poll_label = ctk.CTkLabel(net_row, text="网页刷新", height=24, font=_label_font,
+        poll_label = ctk.CTkLabel(net_row, text="刷新间隔", height=24, font=_label_font,
                                   text_color=self.TEXT_PRIMARY)
         poll_label.pack(side=tk.LEFT, padx=(0, 6))
         self._poll_interval_var = tk.StringVar(value=str(app_state.config.chat_poll_interval_sec))
@@ -7766,11 +7801,13 @@ class ServerUI:
             net_row, variable=self._poll_interval_var,
             values=[str(i) for i in (1, 2, 3, 5, 10, 30)],
             height=26, width=64, corner_radius=4, font=_entry_font,
+            fg_color=self.BG_CARD, button_color=self.BG_CARD,
+            button_hover_color=self.BG_NAV_HOVER, text_color=self.TEXT_PRIMARY,
             command=self._on_poll_interval_changed,
         ).pack(side=tk.LEFT)
         ctk.CTkLabel(net_row, text="秒", height=24, font=_label_font,
                      text_color=self.TEXT_PRIMARY).pack(side=tk.LEFT, padx=(4, 0))
-        self._bind_tooltip(poll_label, "手机网页端拉取新纸条的间隔，调大更省电，仅在纸条页可见时生效")
+        self._bind_tooltip(poll_label, "手机网页端多久拉取一次新纸条与文件列表，页面切到后台时不拉；\n调大更省电，改完需在手机上刷新页面才生效")
 
         # 热点凭据
         hs_row = _row(net_card)
@@ -7826,6 +7863,8 @@ class ServerUI:
         ctk.CTkOptionMenu(
             behavior_row, variable=self.cache_unit_var, values=["MB", "GB"],
             height=26, width=64, corner_radius=4, font=_entry_font,
+            fg_color=self.BG_CARD, button_color=self.BG_CARD,
+            button_hover_color=self.BG_NAV_HOVER, text_color=self.TEXT_PRIMARY,
             command=self._on_cache_unit_changed,
         ).pack(side=tk.LEFT)
         self._bind_tooltip(cache_label,
@@ -7905,6 +7944,8 @@ class ServerUI:
             font_row, variable=self._font_family_var,
             values=_available_fonts, height=28, width=180, corner_radius=4,
             font=_entry_font,
+            fg_color=self.BG_CARD, button_color=self.BG_CARD,
+            button_hover_color=self.BG_NAV_HOVER, text_color=self.TEXT_PRIMARY,
         )
         font_menu.pack(side=tk.LEFT, padx=(0, 8))
 
@@ -7915,6 +7956,8 @@ class ServerUI:
             font_row, variable=self._font_size_var,
             values=[str(i) for i in range(9, 25)], height=28, width=64, corner_radius=4,
             font=_entry_font,
+            fg_color=self.BG_CARD, button_color=self.BG_CARD,
+            button_hover_color=self.BG_NAV_HOVER, text_color=self.TEXT_PRIMARY,
         )
         size_menu.pack(side=tk.LEFT, padx=(6, 0))
 
@@ -8017,7 +8060,7 @@ class ServerUI:
             app_state.config.chat_poll_interval_sec = int(value)
         except (TypeError, ValueError):
             return
-        logger.append(f"网页刷新间隔已设为 {value} 秒，手机端刷新页面后生效", "INFO")
+        logger.append(f"刷新间隔已设为 {value} 秒，手机端刷新页面后生效", "INFO")
 
     def _close_chat_store(self):
         """退出前主动关连接：WAL 会在关闭时做一次 checkpoint，避免 chat.db-wal
@@ -8078,6 +8121,8 @@ class ServerUI:
             values=["全部", "INFO", "SUCCESS", "WARN", "ERROR"],
             height=32, width=90, corner_radius=4,
             font=ctk.CTkFont(family="Segoe UI", size=12),
+            fg_color=self.BG_CARD, button_color=self.BG_CARD,
+            button_hover_color=self.BG_NAV_HOVER, text_color=self.TEXT_PRIMARY,
         )
         filter_menu.pack(side=tk.LEFT, padx=(0, 4), pady=8)
         filter_var.trace_add("write", lambda *a: logger.set_filter_level(level_map.get(filter_var.get(), "ALL")))
@@ -8086,7 +8131,7 @@ class ServerUI:
         pause_btn = ctk.CTkButton(
             toolbar, text="暂停", width=80, height=32, corner_radius=4,
             font=ctk.CTkFont(family="Segoe UI", size=12),
-            fg_color=("#f0f0f0", "#333333"), hover_color=("#e0e0e0", "#444444"),
+            fg_color=self.BTN_SECONDARY_BG, hover_color=self.BTN_SECONDARY_HOVER,
             text_color=self.TEXT_PRIMARY,
         )
         pause_btn.pack(side=tk.LEFT, padx=4, pady=8)
@@ -8103,7 +8148,7 @@ class ServerUI:
         export_btn = ctk.CTkButton(
             toolbar, text="导出", width=70, height=32, corner_radius=4,
             font=ctk.CTkFont(family="Segoe UI", size=12),
-            fg_color=("#f0f0f0", "#333333"), hover_color=("#e0e0e0", "#444444"),
+            fg_color=self.BTN_SECONDARY_BG, hover_color=self.BTN_SECONDARY_HOVER,
             text_color=self.TEXT_PRIMARY,
             command=self._export_log,
         )
@@ -8112,7 +8157,7 @@ class ServerUI:
         dir_btn = ctk.CTkButton(
             toolbar, text="目录", width=58, height=32, corner_radius=4,
             font=ctk.CTkFont(family="Segoe UI", size=12),
-            fg_color=("#f0f0f0", "#333333"), hover_color=("#e0e0e0", "#444444"),
+            fg_color=self.BTN_SECONDARY_BG, hover_color=self.BTN_SECONDARY_HOVER,
             text_color=self.TEXT_PRIMARY,
             command=self._open_log_dir,
         )
@@ -8122,7 +8167,7 @@ class ServerUI:
         clear_btn = ctk.CTkButton(
             toolbar, text="清空", width=70, height=32, corner_radius=4,
             font=ctk.CTkFont(family="Segoe UI", size=12),
-            fg_color=("#f0f0f0", "#333333"), hover_color=("#e0e0e0", "#444444"),
+            fg_color=self.BTN_SECONDARY_BG, hover_color=self.BTN_SECONDARY_HOVER,
             text_color=self.TEXT_PRIMARY,
             command=self._clear_log,
         )
