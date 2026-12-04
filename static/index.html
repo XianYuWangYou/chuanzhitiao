@@ -1214,7 +1214,11 @@
             cursor: pointer;
         }
         .chat-msg.out .chat-text-toggle { color: rgba(255, 255, 255, 0.85); }
-        .chat-text-gap { height: 6px; }
+        .chat-avatar-ghost { visibility: hidden; }
+        /* 组内相邻气泡压到 3px：.chat-box 的 gap 是 10px，负 margin 抵掉多余部分 */
+        .chat-msg.tail { margin-top: -7px; }
+        /* 小尖角只留给组首条，后续气泡按普通圆角，否则一排气泡各带一个缺口 */
+        .chat-msg.tail .chat-bubble { border-radius: 12px; }
         .chat-input-bar {
             display: flex;
             gap: 8px;
@@ -1591,55 +1595,56 @@
             });
         }
 
-        function createChatTextGroup(g) {
-            const out = chatIsMine(g.msgs[0]);
+        // 一条消息一个气泡，组内只有首条带头像和「昵称 · 时间」，其余留同宽透明占位，
+        // 让连续气泡的左右边界对齐。与桌面端 _render_chat_bubble / _pack_chat_avatar 一致。
+        function createChatTextMsg(m, head) {
+            const out = chatIsMine(m);
             const row = document.createElement('div');
-            row.className = 'chat-msg ' + (out ? 'out' : 'in');
-            row.dataset.chatKey = g.domKey;
-            const avatar = createChatAvatar(g.msgs[0]);
+            row.className = 'chat-msg ' + (out ? 'out' : 'in') + (head ? '' : ' tail');
+            row.dataset.chatKey = m.domKey;
+            let avatar;
+            if (head) {
+                avatar = createChatAvatar(m);
+            } else {
+                avatar = document.createElement('div');
+                avatar.className = 'chat-avatar chat-avatar-ghost';
+            }
             const col = document.createElement('div');
             col.className = 'chat-col';
+            if (head) {
+                const t = m.time || '';
+                const meta = document.createElement('div');
+                meta.className = 'chat-meta';
+                meta.textContent = chatSenderName(m) + (t ? ' · ' + t.slice(11, 16) : '');
+                col.appendChild(meta);
+            }
             const bubble = document.createElement('div');
             bubble.className = 'chat-bubble';
-            const t = g.msgs[0].time || '';
-            const meta = document.createElement('div');
-            meta.className = 'chat-meta';
-            meta.textContent = chatSenderName(g.msgs[0]) + (t ? ' · ' + t.slice(11, 16) : '');
-            col.appendChild(meta);
-
-            g.msgs.forEach(function (m, i) {
-                const full = m.text || '';
-                if (i > 0) {
-                    const gap = document.createElement('div');
-                    gap.className = 'chat-text-gap';
-                    bubble.appendChild(gap);
-                }
-                const txt = document.createElement('div');
-                txt.className = 'chat-text';
-                const expanded = _chatExpandedTexts.has(m.id);
-                txt.textContent = (expanded || !chatNeedsCollapse(full)) ? full : chatCollapseText(full);
-                bubble.appendChild(txt);
-                if (chatNeedsCollapse(full)) {
-                    const toggle = document.createElement('button');
-                    toggle.type = 'button';
-                    toggle.className = 'chat-text-toggle';
-                    toggle.textContent = expanded ? '收起' : '展开全文';
-                    toggle.addEventListener('click', function (e) {
-                        e.stopPropagation();
-                        toggleChatText(m.id);
-                    });
-                    bubble.appendChild(toggle);
-                }
-            });
+            const full = m.text || '';
+            const expanded = _chatExpandedTexts.has(m.id);
+            const txt = document.createElement('div');
+            txt.className = 'chat-text';
+            txt.textContent = (expanded || !chatNeedsCollapse(full)) ? full : chatCollapseText(full);
+            bubble.appendChild(txt);
+            if (chatNeedsCollapse(full)) {
+                const toggle = document.createElement('button');
+                toggle.type = 'button';
+                toggle.className = 'chat-text-toggle';
+                toggle.textContent = expanded ? '收起' : '展开全文';
+                toggle.addEventListener('click', function (e) {
+                    e.stopPropagation();
+                    toggleChatText(m.id);
+                });
+                bubble.appendChild(toggle);
+            }
 
             const btn = document.createElement('button');
             btn.type = 'button';
             btn.className = 'chat-copy-btn';
             btn.textContent = '复制';
-            const joined = g.msgs.map(function (m) { return m.text || ''; }).join('\n');
             btn.addEventListener('click', function (e) {
                 e.stopPropagation();
-                copyChatText(joined, btn);
+                copyChatText(full, btn);
             });
             col.appendChild(bubble);
             if (out) {
@@ -1860,9 +1865,6 @@
                 }
                 groups.push({ kind: 'files', batch: batch, sender: fkey, msgs: [m], lastTs: ts });
             });
-            groups.forEach(function (g) {
-                g.key = g.msgs.map(function (m) { return m.id; }).join(',');
-            });
             return groups;
         }
 
@@ -1895,10 +1897,14 @@
                     entries.push({ kind: 'filemsg', msg: m });
                     return;
                 }
-                const flags = g.msgs.filter(function (m) { return _chatExpandedTexts.has(m.id); })
-                    .map(function (m) { return m.id; }).join('|');
-                g.domKey = 't:' + g.key + ':' + flags;
-                entries.push({ kind: 'text', group: g });
+                g.msgs.forEach(function (m, idx) {
+                    const head = idx === 0;
+                    // key 必须带 head 位：组首条被删后原第二条会变成 head，key 不变就不会重建，
+                    // 头像和昵称会缺一块。
+                    m.domKey = 't:' + m.id + ':' + (head ? 1 : 0) + ':'
+                        + (_chatExpandedTexts.has(m.id) ? 1 : 0);
+                    entries.push({ kind: 'textmsg', msg: m, head: head });
+                });
             });
             return entries;
         }
@@ -1915,7 +1921,7 @@
             }
             if (en.kind === 'files') return createChatFilesCard(en.group);
             if (en.kind === 'filemsg') return createChatFileMsg(en.msg);
-            return createChatTextGroup(en.group);
+            return createChatTextMsg(en.msg, en.head);
         }
 
         function createChatFilesCard(g) {
