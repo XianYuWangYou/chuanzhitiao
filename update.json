@@ -1,12 +1,12 @@
 {
-  "version": "1.12.2",
-  "tag": "v1.12.2",
-  "title": "v1.12.2",
-  "file": "chuanzhitiao-v1.12.2.exe",
-  "url": "https://gitee.com/xianyuwangyou/chuanzhitiao/releases/download/v1.12.2/chuanzhitiao-v1.12.2.exe",
-  "size": 28768978,
-  "sha256": "bec785d7da897173313f6f42cc2bf139ca3adc819435577ea9b5c5683772825e",
-  "notes": "- feat: 点头像查看设备详情卡片，卡片点任意位置收起\n- feat: 网页端设备头像可选默认动物与底色\n- feat: 设置页头像改为可选默认动物与底色，自定义图片直接使用裁切结果\n- feat: 上传速度与剩余时间、PWA 主屏、在线设备数、流式打包、日志落盘\n- style: 网页端连续消息改为一条一气泡，组内共用头像与发送者信息",
+  "version": "1.12.3",
+  "tag": "v1.12.3",
+  "title": "v1.12.3",
+  "file": "chuanzhitiao-v1.12.3.exe",
+  "url": "https://gitee.com/xianyuwangyou/chuanzhitiao/releases/download/v1.12.3/chuanzhitiao-v1.12.3.exe",
+  "size": 28674262,
+  "sha256": "baa77b26a7c0848a2caecf27d18a5753f48ddc80be32aa2d1182af4ac8675f2b",
+  "notes": "- fix: 重新截取预览图，与最新 UI 一致\n- style: 桌面端与网页端 UI 细节统一\n- feat: 后台静默下载更新，重启后自动应用\n- fix: 头像卡片在发送框与程序外点击时也能收起\n- fix: 重新截取预览图，v1.12.2 发布时网页端两张误截为空页面",
   "published_at": "2026-12-04",
-  "release_url": "https://gitee.com/xianyuwangyou/chuanzhitiao/releases/tag/v1.12.2"
+  "release_url": "https://gitee.com/xianyuwangyou/chuanzhitiao/releases/tag/v1.12.3"
 }
