@@ -748,6 +748,59 @@ class SmokeTest:
         assert store.count() == 1, f"写入后条数不符: {store.count()}"
         store.close()
 
+    def t_pending_update_marker(self):
+        """待应用更新标记：原子写可读回，过期 / 版本不够新 / 损坏时自动清理，
+        清理程序目录时不能误删待应用的新包"""
+        d = self.tmp / "pending_update"
+        d.mkdir()
+        app_dir = d / "app"
+        app_dir.mkdir()
+        new_exe = app_dir / "__update_new__chuanzhitiao_9.9.9.exe"
+        new_exe.write_bytes(b"MZ" + b"\0" * 64)
+        stale_old = app_dir / "__update_old__chuanzhitiao.exe"
+        stale_old.write_bytes(b"old")
+
+        old_env = os.environ.get("CZT_CONFIG_DIR")
+        os.environ["CZT_CONFIG_DIR"] = str(d)
+        try:
+            czt = self.czt
+            assert czt._save_pending_update(str(new_exe), new_exe.name, "", 66), "写入待应用标记失败"
+            pending = czt._load_pending_update()
+            assert pending and pending["exe"] == str(new_exe), f"读取标记不符: {pending}"
+            assert pending["version"] == new_exe.name, f"版本号未按原样保存: {pending}"
+
+            czt._cleanup_stale_update_files(str(app_dir), keep=pending["exe"])
+            assert new_exe.exists(), "清理遗留文件时误删了待应用的新包"
+            assert not stale_old.exists(), "遗留的 __update_old__ 未被清理"
+
+            assert not czt._save_pending_update(str(new_exe), "not-a-version", "", 66), \
+                "无法解析的版本号不应写入标记"
+
+            marker = czt._pending_update_path()
+            marker.write_text(json.dumps({
+                "exe": str(new_exe), "version": "0.0.1", "sha256": "", "size": 66,
+                "created_at": time.time(),
+            }), encoding="utf-8")
+            assert czt._load_pending_update() is None, "版本不比当前新的标记应被丢弃"
+            assert not marker.exists() and not new_exe.exists(), "无效标记应连同新包一起清理"
+
+            new_exe.write_bytes(b"MZ" + b"\0" * 64)
+            marker.write_text(json.dumps({
+                "exe": str(new_exe), "version": "9.9.9", "sha256": "", "size": 66,
+                "created_at": time.time() - 30 * 24 * 3600,
+            }), encoding="utf-8")
+            assert czt._load_pending_update() is None, "过期标记应被丢弃"
+            assert not new_exe.exists(), "过期标记应连同新包一起清理"
+
+            marker.write_text("{ 半截数据", encoding="utf-8")
+            assert czt._load_pending_update() is None, "损坏的标记应返回 None"
+            assert not marker.exists(), "损坏的标记未被清理"
+        finally:
+            if old_env is None:
+                os.environ.pop("CZT_CONFIG_DIR", None)
+            else:
+                os.environ["CZT_CONFIG_DIR"] = old_env
+
     def t_corrupt_json_backup(self):
         """JSON 解析失败时原文件改名留档，否则下一次保存会把它静默覆盖成默认值"""
         bad_cfg = self.tmp / "corrupt_config.json"
@@ -1246,6 +1299,7 @@ class SmokeTest:
             self.check("旧聊天记录迁移到 SQLite", self.t_chat_json_migration)
             self.check("损坏的聊天库自动重建", self.t_chat_db_corrupt_recovery)
             self.check("损坏 JSON 备份留档", self.t_corrupt_json_backup)
+            self.check("待应用更新标记读写与清理", self.t_pending_update_marker)
             self.check("单文件上限跟随缓存上限", self.t_max_file_follows_cache)
             self.check("关闭服务接口", self.t_shutdown)
         finally:

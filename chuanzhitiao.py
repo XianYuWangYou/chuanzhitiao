@@ -663,6 +663,7 @@ class ConfigManager:
             "fixed_port_enabled": True,
             "fixed_port": 8000,
             "auto_update_enabled": True,
+            "auto_download_update": False,
             "update_last_check": "",
             "view_mode": "large",
             "hotspot_enabled": False,
@@ -728,6 +729,15 @@ class ConfigManager:
     @auto_update_enabled.setter
     def auto_update_enabled(self, value: bool):
         self.config["auto_update_enabled"] = value
+        self.save()
+
+    @property
+    def auto_download_update(self) -> bool:
+        return self.config.get("auto_download_update", False)
+
+    @auto_download_update.setter
+    def auto_download_update(self, value: bool):
+        self.config["auto_download_update"] = value
         self.save()
     
     @property
@@ -3921,6 +3931,12 @@ class TrayIcon:
             lambda item: "关闭热点" if app_state.config.hotspot_enabled else "开启热点",
             self._on_toggle_hotspot,
         ))
+        pending = _load_pending_update()
+        if pending:
+            items.append(pystray.MenuItem(
+                f"更新到 {_pending_version_label(pending)} 并重启",
+                lambda icon, item: self.ui._on_tray_apply_update(icon, item),
+            ))
         items.append(pystray.Menu.SEPARATOR)
         items.append(pystray.MenuItem("打开工作目录", self._on_open_dir))
         items.append(pystray.MenuItem("清空聊天记录", self._on_clear_chat))
@@ -4831,6 +4847,7 @@ class ServerUI:
         self.update_available = False
         self.latest_release_data = None
         self.current_version = _get_current_version()
+        self._silent_update_busy = False
 
         self._nav_buttons = {}
         self._nav_labels = {}
@@ -7950,6 +7967,12 @@ class ServerUI:
         self._auto_update_cb.pack(side=tk.LEFT, padx=(8, 0))
         self._bind_tooltip(self._auto_update_cb, "启动时自动检查是否有新版本可用")
 
+        self.auto_download_var = tk.BooleanVar(value=app_state.config.auto_download_update)
+        self._auto_download_cb = _check(link_row, "后台下载更新", self.auto_download_var,
+                                        self._on_auto_download_toggle)
+        self._auto_download_cb.pack(side=tk.LEFT, padx=(8, 0))
+        self._bind_tooltip(self._auto_download_cb, "发现新版本后在后台自动下载，重启后自动生效")
+
         repo_link = ctk.CTkLabel(
             link_row, text="项目主页", text_color=self.ACCENT_COLOR,
             cursor="hand2", font=ctk.CTkFont(family="Segoe UI", size=12, underline=True))
@@ -8009,7 +8032,7 @@ class ServerUI:
             if getattr(sys, "frozen", False):
                 cmd = [sys.executable] + sys.argv[1:]
                 subprocess.Popen(
-                    cmd, close_fds=True, env=self._clean_pyi_env(),
+                    cmd, close_fds=True, env=_clean_pyi_env(),
                     creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
                 )
             else:
@@ -9151,6 +9174,9 @@ class ServerUI:
     def _on_auto_update_toggle(self):
         app_state.config.auto_update_enabled = self.auto_update_var.get()
 
+    def _on_auto_download_toggle(self):
+        app_state.config.auto_download_update = self.auto_download_var.get()
+
     def _on_auto_start_windows_toggle(self):
         enabled = self.auto_start_windows_var.get()
         ok = set_auto_start(enabled)
@@ -9540,6 +9566,7 @@ class ServerUI:
                 else:
                     logger.append(f"发现新版本 {remote_ver_str}，可在设置页检查更新", "SUCCESS")
                     self.root.after(0, lambda: self._show_update_hint(remote_ver_str))
+                    self.root.after(0, lambda: self._maybe_silent_update(exe_asset, asset_type, remote_ver_str))
             elif manual:
                 self.root.after(0, lambda: messagebox.showinfo(
                     "检查更新",
@@ -9574,6 +9601,8 @@ class ServerUI:
         result = messagebox.askyesno("发现新版本", message, icon="info")
         if result:
             self._do_update(exe_asset, asset_type)
+        else:
+            self._maybe_silent_update(exe_asset, asset_type, remote_ver_str)
     
     def _do_update(self, exe_asset, asset_type="exe"):
         try:
@@ -9598,18 +9627,77 @@ class ServerUI:
     # 更新下载与替换
     # ============================================================
 
-    def _download_and_replace(self, download_url, file_name, remote_label, asset_type="exe", expected_sha256="", expected_size=0):
+    def _update_target_dir(self):
+        """返回 (当前 exe 路径, 新包落盘目录, 是否可直接替换程序文件)。"""
         current_exe = self._get_current_executable_path()
         exe_dir = os.path.dirname(os.path.abspath(current_exe)) if current_exe else None
         can_auto_replace = bool(exe_dir) and self._dir_writable(exe_dir)
         target_dir = exe_dir if can_auto_replace else tempfile.mkdtemp(prefix="czt_update_")
         if can_auto_replace:
-            self._cleanup_stale_update_files(target_dir)
+            pending = _load_pending_update()
+            _cleanup_stale_update_files(target_dir, keep=pending.get("exe") if pending else None)
+        return current_exe, target_dir, can_auto_replace
+
+    def _download_update_package(self, download_url, file_name, asset_type, expected_sha256,
+                                 expected_size, target_dir, progress_bar=None, status_label=None,
+                                 progress_cb=None, status_cb=None, cancel_event=None):
+        """下载 → 校验 → 解压，返回最终可执行文件路径；被取消或失败返回 None。
+        手动与静默两条更新路径共用这一份校验逻辑，校验标准不能在两边走偏。"""
         if asset_type == "zip":
             download_path = os.path.join(target_dir, "__update_new__.zip")
         else:
             download_path = os.path.join(target_dir, "__update_new__" + os.path.basename(file_name or "update.exe"))
-        
+
+        def _stage(text):
+            if status_cb is not None:
+                self.root.after(0, lambda: status_cb(text))
+            elif status_label is not None:
+                self.root.after(0, lambda: status_label.configure(text=text))
+
+        self._download_file_with_progress(
+            download_url, download_path, progress_bar, status_label, cancel_event, progress_cb
+        )
+        if cancel_event is not None and cancel_event.is_set():
+            _discard_temp_file(Path(download_path))
+            return None
+
+        if asset_type == "exe":
+            with open(download_path, "rb") as f:
+                if f.read(2) != b"MZ":
+                    _discard_temp_file(Path(download_path))
+                    raise IOError("下载的文件不是有效的 Windows 程序，可能下载链接已失效")
+
+        if expected_size > 0:
+            actual_size = os.path.getsize(download_path)
+            if actual_size != expected_size:
+                _discard_temp_file(Path(download_path))
+                raise IOError(
+                    "文件大小与清单不一致，下载可能不完整或清单已过期\n"
+                    f"期望: {expected_size} 字节\n实际: {actual_size} 字节"
+                )
+
+        if expected_sha256:
+            _stage("正在校验文件...")
+            actual_sha256 = _sha256_of_file(download_path)
+            if actual_sha256 != expected_sha256:
+                _discard_temp_file(Path(download_path))
+                raise IOError(
+                    "文件校验失败，下载内容可能被篡改或未完整下载\n"
+                    f"期望: {expected_sha256}\n实际: {actual_sha256}"
+                )
+
+        if asset_type == "zip":
+            _stage("正在解压...")
+            extracted = self._extract_exe_from_zip(download_path, target_dir)
+            _discard_temp_file(Path(download_path))
+            if extracted is None:
+                raise IOError("压缩包中未找到可执行文件")
+            return extracted
+        return download_path
+
+    def _download_and_replace(self, download_url, file_name, remote_label, asset_type="exe", expected_sha256="", expected_size=0):
+        current_exe, target_dir, can_auto_replace = self._update_target_dir()
+
         download_window = ctk.CTkToplevel(self.root)
         download_window.title("正在下载更新")
         download_window.geometry("380x140")
@@ -9628,67 +9716,19 @@ class ServerUI:
         status_label = ctk.CTkLabel(download_window, text="准备中...", text_color="gray", font=ctk.CTkFont(size=12))
         status_label.pack()
         download_cancelled = threading.Event()
-        
+
         def download_worker():
             try:
-                self._download_file_with_progress(
-                    download_url, download_path, progress_bar, status_label, download_cancelled
+                final_exe_path = self._download_update_package(
+                    download_url, file_name, asset_type, expected_sha256, expected_size,
+                    target_dir, progress_bar, status_label, cancel_event=download_cancelled,
                 )
-                if download_cancelled.is_set():
-                    try:
-                        os.remove(download_path)
-                    except Exception:
-                        pass
-                    return
-
-                if asset_type == "exe":
-                    with open(download_path, "rb") as f:
-                        magic = f.read(2)
-                    if magic != b"MZ":
-                        raise IOError("下载的文件不是有效的 Windows 程序，可能下载链接已失效")
-
-                if expected_size > 0:
-                    actual_size = os.path.getsize(download_path)
-                    if actual_size != expected_size:
-                        try:
-                            os.remove(download_path)
-                        except Exception:
-                            pass
-                        raise IOError(
-                            "文件大小与清单不一致，下载可能不完整或清单已过期\n"
-                            f"期望: {expected_size} 字节\n实际: {actual_size} 字节"
-                        )
-
-                if expected_sha256:
-                    self.root.after(0, lambda: status_label.configure(text="正在校验文件..."))
-                    actual_sha256 = self._sha256_of_file(download_path)
-                    if actual_sha256 != expected_sha256:
-                        try:
-                            os.remove(download_path)
-                        except Exception:
-                            pass
-                        raise IOError(
-                            "文件校验失败，下载内容可能被篡改或未完整下载\n"
-                            f"期望: {expected_sha256}\n实际: {actual_sha256}"
-                        )
-
-                final_exe_path = download_path
-                if asset_type == "zip" and current_exe:
-                    self.root.after(0, lambda: status_label.configure(text="正在解压..."))
-                    extracted = self._extract_exe_from_zip(download_path, target_dir)
-                    try:
-                        os.remove(download_path)
-                    except Exception:
-                        pass
-                    if extracted is None:
-                        self.root.after(0, lambda: download_window.destroy())
-                        self.root.after(0, lambda: messagebox.showerror("更新失败", "压缩包中未找到可执行文件"))
-                        return
-                    final_exe_path = extracted
-
                 self.root.after(0, lambda: download_window.destroy())
+                if final_exe_path is None:
+                    return
                 if current_exe and can_auto_replace:
-                    self.root.after(0, lambda: self._schedule_replace(current_exe, final_exe_path))
+                    self.root.after(0, lambda: self._schedule_replace(
+                        current_exe, final_exe_path, file_name, expected_sha256, expected_size))
                 else:
                     msg = "下载完成，但无法自动替换程序文件。\n\n"
                     msg += f"新版本已保存到:\n{final_exe_path}\n\n"
@@ -9707,12 +9747,157 @@ class ServerUI:
                 self.root.after(0, lambda: download_window.destroy())
         
         threading.Thread(target=download_worker, daemon=True).start()
+
+    def _maybe_silent_update(self, exe_asset, asset_type, remote_ver_str):
+        """发现新版本时按设置决定是否后台静默下载。只在打包运行、程序目录可写、
+        且没有同版本的待应用包时启动，避免重复下载几十 MB。
+        只认「后台下载」开关：自动检查关掉后手动检查拒绝下载，也应该走静默路径。"""
+        if not app_state.config.auto_download_update:
+            return
+        if not getattr(sys, "frozen", False):
+            return
+        if getattr(self, "_silent_update_busy", False):
+            return
+        pending = _load_pending_update()
+        if pending and _parse_version(pending.get("version")) == _parse_version(_update_version_token(exe_asset)):
+            self.root.after(0, lambda: self._set_status_text("新版本已下载，重启后生效"))
+            return
+        current_exe, _, can_auto_replace = self._update_target_dir()
+        if not (current_exe and can_auto_replace):
+            return
+        if not (exe_asset.get("browser_download_url") or ""):
+            return
+        if not _update_version_token(exe_asset):
+            logger.append("无法从安装包文件名识别版本号，跳过后台下载", "WARN")
+            return
+        self._silent_update_busy = True
+        threading.Thread(
+            target=self._silent_update_worker,
+            args=(exe_asset, asset_type, remote_ver_str),
+            daemon=True,
+        ).start()
+
+    def _silent_progress_cb(self, remote_label):
+        state = {"pct": -1, "logged": -10}
+
+        def cb(pct, downloaded, total):
+            if pct == state["pct"]:
+                return
+            state["pct"] = pct
+            text = f"正在后台下载更新 {remote_label} {pct}%"
+            self.root.after(0, lambda t=text: self._set_status_text(t))
+            if pct >= state["logged"] + 10:
+                state["logged"] = pct
+                logger.append(f"后台下载更新 {remote_label}: {pct}%", "INFO", ui=False)
+
+        return cb
+
+    def _silent_update_worker(self, exe_asset, asset_type, remote_ver_str):
+        try:
+            expected_sha256 = (exe_asset.get("sha256") or "").strip().lower()
+            try:
+                expected_size = int(exe_asset.get("size") or 0)
+            except (TypeError, ValueError):
+                expected_size = 0
+            _, target_dir, _ = self._update_target_dir()
+            final_exe_path = self._download_update_package(
+                exe_asset.get("browser_download_url", ""),
+                exe_asset.get("name", ""),
+                asset_type,
+                expected_sha256,
+                expected_size,
+                target_dir,
+                progress_cb=self._silent_progress_cb(remote_ver_str),
+                status_cb=self._set_status_text,
+            )
+        except Exception as e:
+            self._silent_update_busy = False
+            logger.append(f"后台下载更新失败: {e}", "WARN")
+            return
+        self._silent_update_busy = False
+        if final_exe_path is None:
+            return
+        _clear_pending_update()
+        if not _save_pending_update(final_exe_path, _update_version_token(exe_asset),
+                                    expected_sha256, expected_size):
+            logger.append("保存待应用更新标记失败，本次不自动更新", "WARN")
+            return
+        logger.append(f"新版本 {remote_ver_str} 已下载完成，重启后生效", "SUCCESS")
+        self.root.after(0, lambda: self._on_silent_update_ready(final_exe_path, remote_ver_str))
+
+    def _on_silent_update_ready(self, exe_path, remote_ver_str):
+        """静默下载完成的收尾：窗口可见就询问重启，最小化在托盘则只发气泡不抢焦点。"""
+        label = getattr(self, "update_last_check_label", None)
+        if label is not None:
+            try:
+                label.configure(text=f"新版本 {remote_ver_str} 已下载",
+                                text_color=self.ACCENT_COLOR, cursor="hand2")
+                label.bind("<Button-1>", lambda e: self._apply_pending_now())
+            except Exception:
+                pass
+        self._set_status_text(f"新版本 {remote_ver_str} 已下载，重启后生效")
+        self._tray.update_menu()
+        current_exe = self._get_current_executable_path()
+        if not current_exe:
+            return
+        if getattr(self, "_ui_visible", True):
+            if messagebox.askyesno(
+                "更新已就绪",
+                f"新版本 {remote_ver_str} 已下载完成。\n\n"
+                "是否立即重启并更新？\n\n"
+                "选择「否」会在下次启动时自动更新。"
+            ):
+                self._run_replace_script(current_exe, exe_path)
+            return
+        try:
+            if self._tray.icon:
+                self._tray.icon.notify(f"新版本 {remote_ver_str} 已下载，重启后自动生效", APP_NAME)
+        except Exception:
+            pass
+
+    def _on_tray_apply_update(self, icon=None, item=None):
+        self.root.after(0, self._apply_pending_now)
+
+    def _apply_pending_now(self):
+        pending = _load_pending_update()
+        if not pending:
+            self._tray.update_menu()
+            return
+        current_exe = self._get_current_executable_path()
+        if not current_exe:
+            return
+        if messagebox.askyesno(
+            "更新已就绪",
+            f"新版本 {_pending_version_label(pending)} 已下载完成，是否立即重启并更新？"
+        ):
+            self._run_replace_script(current_exe, pending.get("exe"))
+
+    def _set_status_text(self, text):
+        label = getattr(self, "status_label", None)
+        if label is None:
+            return
+        try:
+            label.configure(text=text[:60])
+        except Exception:
+            pass
     
-    def _download_file_with_progress(self, url, dest_path, progress_bar, status_label, cancel_event):
+    def _download_file_with_progress(self, url, dest_path, progress_bar=None, status_label=None,
+                                     cancel_event=None, progress_cb=None):
         downloaded = 0
         mode = "wb"
         total_size = 0
         resp = None
+
+        def _emit(pct, done, total):
+            """进度统一出口：手动路径画进度条，静默路径只给回调，互不依赖控件是否存在。"""
+            if progress_bar is not None:
+                self.root.after(0, lambda: progress_bar.set(pct / 100.0))
+            if status_label is not None:
+                self.root.after(0, lambda: status_label.configure(
+                    text=f"下载中... {self._format_size(done)}/{self._format_size(total)} ({pct}%)"
+                ))
+            if progress_cb is not None:
+                progress_cb(pct, done, total)
 
         try:
             resp = requests.get(url, stream=True, timeout=30)
@@ -9726,8 +9911,7 @@ class ServerUI:
                 except OSError:
                     existing_size = 0
                 if existing_size == total_size:
-                    self.root.after(0, lambda: progress_bar.set(1.0))
-                    self.root.after(0, lambda: status_label.configure(text="下载完成!"))
+                    _emit(100, total_size, total_size)
                     return
                 if existing_size > total_size:
                     try:
@@ -9757,15 +9941,14 @@ class ServerUI:
                 downloaded = 0
                 mode = "wb"
 
-            self.root.after(0, lambda: status_label.configure(
-                text=f"下载中... {self._format_size(downloaded)}/{self._format_size(total_size)}"
-            ))
+            if total_size > 0 and downloaded > 0:
+                _emit(int(downloaded * 100 / total_size), downloaded, total_size)
 
             chunk_size = 65536
             last_progress = -1
             with open(dest_path, mode) as f:
                 for chunk in resp.iter_content(chunk_size=chunk_size):
-                    if cancel_event.is_set():
+                    if cancel_event is not None and cancel_event.is_set():
                         return
                     if chunk:
                         f.write(chunk)
@@ -9774,21 +9957,17 @@ class ServerUI:
                             pct = int(downloaded * 100 / total_size)
                             if pct != last_progress:
                                 last_progress = pct
-                                self.root.after(0, lambda p=pct, d=downloaded, t=total_size: (
-                                    progress_bar.set(p / 100),
-                                    status_label.configure(text=f"下载中... {self._format_size(d)}/{self._format_size(t)} ({p}%)")
-                                ))
+                                _emit(pct, downloaded, total_size)
 
             if total_size > 0 and downloaded < total_size:
                 raise IOError(f"下载不完整（{self._format_size(downloaded)}/{self._format_size(total_size)}）")
 
-            self.root.after(0, lambda: progress_bar.set(1.0))
-            self.root.after(0, lambda: status_label.configure(text="下载完成!"))
+            _emit(100, downloaded or total_size, total_size or downloaded)
         finally:
             if resp is not None:
                 resp.close()
-    
-    def _schedule_replace(self, current_exe, new_exe):
+
+    def _schedule_replace(self, current_exe, new_exe, version_token="", sha256="", size=0):
         result = messagebox.askyesno(
             "更新准备就绪",
             f"新版本已下载完成！\n\n"
@@ -9797,16 +9976,26 @@ class ServerUI:
             f"(程序将自动关闭、替换并重新启动)"
         )
         if not result:
+            _clear_pending_update()
+            if _save_pending_update(new_exe, version_token, sha256, size):
+                logger.append("新版本已下载，下次启动时自动更新", "INFO")
+                self._set_status_text("新版本已下载，重启后生效")
+                self._tray.update_menu()
+            else:
+                logger.append("保存待应用更新标记失败，新版本需手动替换", "WARN")
             return
+        self._run_replace_script(current_exe, new_exe)
+
+    def _run_replace_script(self, current_exe, new_exe):
         bat_path = None
         try:
-            bat_path = self._create_replace_script(current_exe, new_exe)
+            bat_path = _create_replace_script(current_exe, new_exe, str(_pending_update_path()))
             creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
             subprocess.Popen(
                 f'"{bat_path}"',
                 shell=True,
                 cwd=os.path.dirname(bat_path),
-                env=self._clean_pyi_env(),
+                env=_clean_pyi_env(),
                 creationflags=creationflags
             )
             self.root.after(300, self._force_exit)
@@ -9842,27 +10031,6 @@ class ServerUI:
         return None
     
     @staticmethod
-    def _sha256_of_file(path):
-        digest = hashlib.sha256()
-        with open(path, "rb") as f:
-            for chunk in iter(lambda: f.read(1024 * 1024), b""):
-                digest.update(chunk)
-        return digest.hexdigest()
-
-    @staticmethod
-    def _cleanup_stale_update_files(dir_path):
-        """清理上一次更新中断后遗留的临时文件，避免程序目录堆积垃圾文件。"""
-        try:
-            for name in os.listdir(dir_path):
-                if name.startswith("__update_new__") or name.startswith("__update_old__"):
-                    try:
-                        os.remove(os.path.join(dir_path, name))
-                    except OSError:
-                        pass
-        except Exception:
-            pass
-
-    @staticmethod
     def _dir_writable(dir_path):
         try:
             probe = os.path.join(dir_path, "__update_probe__.tmp")
@@ -9874,62 +10042,12 @@ class ServerUI:
             return False
     
     @staticmethod
-    def _clean_pyi_env():
-        env = {}
-        for key, value in os.environ.items():
-            upper = key.upper()
-            if upper.startswith("_PYI_") or upper == "_MEIPASS2":
-                continue
-            env[key] = value
-        return env
-    
-    @staticmethod
     def _force_exit():
         try:
             os._exit(0)
         except Exception:
             pass
-    
-    def _create_replace_script(self, current_exe, new_exe):
-        current_pid = os.getpid()
-        dir_path = os.path.dirname(os.path.abspath(current_exe))
-        old_name = os.path.basename(current_exe)
-        temp_old_name = "__update_old__" + old_name
-        bat_path = os.path.join(tempfile.gettempdir(), f"__update_script__{APP_ID}.bat")
-        script_lines = [
-            '@echo off',
-            'chcp 65001 >nul',
-            'setlocal',
-            f'set "PID={current_pid}"',
-            f'set "DIR={dir_path}"',
-            f'set "OLD={old_name}"',
-            f'set "TEMPOLD={temp_old_name}"',
-            f'set "NEW={new_exe}"',
-            'cd /d "%DIR%" || exit /b 1',
-            ':wait_pid',
-            'tasklist /fi "pid eq %PID%" 2>nul | find "%PID%" >nul',
-            'if not errorlevel 1 (',
-            '    ping -n 2 127.0.0.1 >nul',
-            '    goto wait_pid',
-            ')',
-            'ping -n 2 127.0.0.1 >nul',
-            'if exist "%TEMPOLD%" del /f /q "%TEMPOLD%" >nul 2>&1',
-            'ren "%OLD%" "%TEMPOLD%"',
-            'if errorlevel 1 exit /b 1',
-            'move /y "%NEW%" "%OLD%" >nul',
-            'if errorlevel 1 (',
-            '    ren "%TEMPOLD%" "%OLD%" >nul 2>&1',
-            '    exit /b 1',
-            ')',
-            'del /f /q "%TEMPOLD%" >nul 2>&1',
-            'start "" "%OLD%"',
-            'del /f /q "%~f0" >nul 2>&1',
-            'exit /b 0',
-        ]
-        with open(bat_path, "w", encoding="utf-8") as f:
-            f.write("\r\n".join(script_lines))
-        return bat_path
-    
+
     def on_close(self):
         if app_state.config.minimize_to_tray_on_close and self._tray and self._tray._running:
             self._hide_to_tray()
@@ -9945,6 +10063,244 @@ class ServerUI:
 
 app = _make_presence_middleware(
     _make_security_headers_middleware(_make_upload_middleware(app)))
+
+
+# ============================================================
+# 待应用更新（静默下载后，下次启动替换）
+# ============================================================
+
+_PENDING_UPDATE_FILE = "update_pending.json"
+_PENDING_UPDATE_MAX_AGE = 7 * 24 * 3600
+
+
+def _pending_update_path() -> Path:
+    return _config_dir() / _PENDING_UPDATE_FILE
+
+
+def _update_version_token(asset_or_name):
+    """取一个能被 _parse_version 解析的版本字符串（通常是资源文件名）。
+    不能存 _format_version 的结果：日期版本格式化后带 '-'，_parse_version 认不出来，
+    标记文件写进去，下次启动就会被当成无效标记连新包一起丢掉。"""
+    text = asset_or_name.get("name", "") if isinstance(asset_or_name, dict) else str(asset_or_name or "")
+    return text if _parse_version(text) is not None else ""
+
+
+def _pending_version_label(pending):
+    raw = str((pending or {}).get("version") or "")
+    ver = _parse_version(raw)
+    return _format_version(ver) if ver else (raw or "新版本")
+
+
+def _clear_pending_update(remove_exe=True):
+    """删掉标记；默认连同新包一起删。只删 __update_new__ 前缀的文件，
+    防止被篡改的标记把删除指向别处的用户文件。"""
+    path = _pending_update_path()
+    target = None
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        if isinstance(data, dict):
+            target = str(data.get("exe") or "")
+    except Exception:
+        target = None
+    try:
+        if path.exists():
+            path.unlink()
+    except OSError:
+        pass
+    if remove_exe and target and os.path.basename(target).startswith("__update_new__"):
+        try:
+            os.remove(target)
+        except OSError:
+            pass
+
+
+def _load_pending_update():
+    """读取待应用更新标记。过期、损坏、版本不比当前新、新包已丢失时清掉标记并返回 None，
+    否则每次启动都会对着一个无法应用的文件反复重试。"""
+    path = _pending_update_path()
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+    except FileNotFoundError:
+        return None
+    except Exception:
+        _clear_pending_update(remove_exe=False)
+        return None
+    if not isinstance(data, dict):
+        _clear_pending_update(remove_exe=False)
+        return None
+    exe = str(data.get("exe") or "").strip()
+    version = _parse_version(data.get("version"))
+    try:
+        created_at = float(data.get("created_at") or 0)
+    except (TypeError, ValueError):
+        created_at = 0.0
+    expired = created_at and (time.time() - created_at > _PENDING_UPDATE_MAX_AGE)
+    if (not exe or version is None or not os.path.isfile(exe) or expired
+            or not _is_version_newer(version, _get_current_version())):
+        _clear_pending_update()
+        return None
+    return data
+
+
+def _save_pending_update(exe_path: str, version: str, sha256: str = "", size: int = 0) -> bool:
+    """version 必须是能被 _parse_version 解析的原始字符串；解析不了就不写标记，
+    否则下次启动 _load_pending_update 会判它无效并顺手把刚下载的新包删掉。"""
+    if not exe_path or _parse_version(version) is None:
+        return False
+    return _atomic_write_json(_pending_update_path(), {
+        "exe": os.path.abspath(exe_path),
+        "version": version,
+        "sha256": (sha256 or "").lower(),
+        "size": int(size or 0),
+        "created_at": time.time(),
+    }, indent=2)
+
+
+def _sha256_of_file(path):
+    digest = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _cleanup_stale_update_files(dir_path, keep=None):
+    """清理上一次更新中断后遗留的临时文件。keep 是待应用的新包，不能被误删。"""
+    keep_path = os.path.abspath(keep) if keep else None
+    try:
+        for name in os.listdir(dir_path):
+            if not (name.startswith("__update_new__") or name.startswith("__update_old__")):
+                continue
+            full = os.path.abspath(os.path.join(dir_path, name))
+            if keep_path and full == keep_path:
+                continue
+            try:
+                os.remove(full)
+            except OSError:
+                pass
+    except Exception:
+        pass
+
+
+def _clean_pyi_env():
+    env = {}
+    for key, value in os.environ.items():
+        upper = key.upper()
+        if upper.startswith("_PYI_") or upper == "_MEIPASS2":
+            continue
+        env[key] = value
+    return env
+
+
+def _create_replace_script(current_exe, new_exe, pending_path=""):
+    """等本进程退出后替换 exe 并启动新版本。
+    ren/move 各重试 3 次（杀软扫描会短暂锁文件），彻底失败时回滚并启动旧版本，
+    否则用户看到的是「双击没反应」。
+    失败分支必须删掉 pending 标记：旧版本重启后还会再读一次标记，
+    留着它就会「替换失败 → 重启 → 再替换 → 再失败」无限循环。"""
+    current_pid = os.getpid()
+    dir_path = os.path.dirname(os.path.abspath(current_exe))
+    old_name = os.path.basename(current_exe)
+    temp_old_name = "__update_old__" + old_name
+    bat_path = os.path.join(tempfile.gettempdir(), f"__update_script__{APP_ID}.bat")
+    script_lines = [
+        '@echo off',
+        'chcp 65001 >nul',
+        'setlocal',
+        f'set "PID={current_pid}"',
+        f'set "DIR={dir_path}"',
+        f'set "OLD={old_name}"',
+        f'set "TEMPOLD={temp_old_name}"',
+        f'set "NEW={new_exe}"',
+        f'set "PENDING={pending_path}"',
+        'cd /d "%DIR%" || exit /b 1',
+        ':wait_pid',
+        'tasklist /fi "pid eq %PID%" 2>nul | find "%PID%" >nul',
+        'if not errorlevel 1 (',
+        '    ping -n 2 127.0.0.1 >nul',
+        '    goto wait_pid',
+        ')',
+        'ping -n 2 127.0.0.1 >nul',
+        'if exist "%TEMPOLD%" del /f /q "%TEMPOLD%" >nul 2>&1',
+        'set "RETRY=0"',
+        ':try_rename',
+        'ren "%OLD%" "%TEMPOLD%"',
+        'if not errorlevel 1 goto try_move',
+        'set /a RETRY+=1',
+        'if %RETRY% geq 3 goto failed',
+        'ping -n 2 127.0.0.1 >nul',
+        'goto try_rename',
+        ':try_move',
+        'set "RETRY=0"',
+        ':try_move_loop',
+        'move /y "%NEW%" "%OLD%" >nul',
+        'if not errorlevel 1 goto succeeded',
+        'set /a RETRY+=1',
+        'if %RETRY% geq 3 goto rollback',
+        'ping -n 2 127.0.0.1 >nul',
+        'goto try_move_loop',
+        ':rollback',
+        'ren "%TEMPOLD%" "%OLD%" >nul 2>&1',
+        'goto failed',
+        ':succeeded',
+        'del /f /q "%TEMPOLD%" >nul 2>&1',
+        'if not "%PENDING%"=="" del /f /q "%PENDING%" >nul 2>&1',
+        'start "" "%OLD%"',
+        'del /f /q "%~f0" >nul 2>&1',
+        'exit /b 0',
+        ':failed',
+        'if not "%PENDING%"=="" del /f /q "%PENDING%" >nul 2>&1',
+        'start "" "%OLD%"',
+        'del /f /q "%~f0" >nul 2>&1',
+        'exit /b 1',
+    ]
+    with open(bat_path, "w", encoding="utf-8") as f:
+        f.write("\r\n".join(script_lines))
+    return bat_path
+
+
+def _apply_pending_update() -> bool:
+    """启动时应用已下载的新版本，返回 True 表示已启动替换脚本、调用方应立即退出进程。
+    只在打包运行且程序目录可写时生效；任何一步不满足都退回正常启动，不打扰用户。"""
+    if not getattr(sys, "frozen", False):
+        return False
+    pending = _load_pending_update()
+    current_exe = os.path.abspath(sys.executable)
+    exe_dir = os.path.dirname(current_exe)
+    _cleanup_stale_update_files(exe_dir, keep=pending.get("exe") if pending else None)
+    if not pending:
+        return False
+    new_exe = os.path.abspath(str(pending.get("exe") or ""))
+    if not _probe_writable(Path(exe_dir)):
+        logger.append("程序目录不可写，已下载的新版本无法自动替换", "WARN")
+        return False
+    expected_sha256 = str(pending.get("sha256") or "").lower()
+    if expected_sha256:
+        try:
+            if _sha256_of_file(new_exe) != expected_sha256:
+                logger.append("待应用的更新包校验失败，已丢弃", "WARN")
+                _clear_pending_update()
+                return False
+        except OSError as e:
+            logger.append(f"待应用的更新包读取失败，已丢弃: {e}", "WARN")
+            _clear_pending_update()
+            return False
+    try:
+        bat_path = _create_replace_script(current_exe, new_exe, str(_pending_update_path()))
+        subprocess.Popen(
+            f'"{bat_path}"',
+            shell=True,
+            cwd=os.path.dirname(bat_path),
+            env=_clean_pyi_env(),
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+    except Exception as e:
+        logger.append(f"启动更新脚本失败，按旧版本继续运行: {e}", "WARN")
+        return False
+    logger.append(f"正在应用新版本 {_pending_version_label(pending)} ...", "INFO")
+    return True
 
 
 _SINGLE_INSTANCE_MUTEX = "Local\\ChuanZhiTiao_SingleInstance"
@@ -10006,6 +10362,9 @@ def main():
                 "如果主窗口已最小化到系统托盘，请点击托盘图标打开。"
             )
         return
+
+    if _apply_pending_update():
+        os._exit(0)
 
     if args.port:
         app_state.config.fixed_port_enabled = True
