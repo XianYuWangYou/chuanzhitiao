@@ -94,7 +94,7 @@ class SmokeTest:
         czt._thumbnail_cache.clear()
 
         if not self.verbose:
-            czt.logger.append = lambda message, level="INFO": None
+            czt.logger.append = lambda message, level="INFO", ui=True: None
 
     def _start_server(self):
         import uvicorn
@@ -240,10 +240,53 @@ class SmokeTest:
         assert status == 200, f"本地 pdf.worker.min.js 返回 {status}"
         assert len(body) > 200 * 1024, f"pdf.worker.min.js 体积异常: {len(body)}"
 
+    def t_pwa_manifest(self):
+        """网页端可「添加到主屏幕」：manifest、图标都要能本地取到，不能指向外网"""
+        _, _, body = self.req("GET", "/")
+        text = body.decode("utf-8", "ignore")
+        assert 'rel="manifest"' in text, "首页缺少 manifest 声明"
+        assert 'rel="apple-touch-icon"' in text, "首页缺少 iOS 主屏图标"
+
+        status, hdrs, raw = self.req("GET", "/static/manifest.webmanifest")
+        assert status == 200, f"manifest 返回 {status}"
+        assert "manifest+json" in (hdrs.get("content-type") or ""), \
+            f"manifest 类型异常: {hdrs.get('content-type')}"
+        data = json.loads(raw.decode("utf-8"))
+        assert data.get("start_url") == "/" and data.get("display") == "standalone", \
+            f"manifest 关键字段异常: {data}"
+        for icon in data.get("icons", []):
+            assert icon["src"].startswith("/static/"), f"图标指向非本地资源: {icon}"
+            status, hdrs, body = self.req("GET", icon["src"])
+            assert status == 200, f"图标 {icon['src']} 返回 {status}"
+            assert "image/png" in (hdrs.get("content-type") or ""), \
+                f"图标类型异常: {hdrs.get('content-type')}"
+
     def t_status(self):
         status, payload, _ = self.jreq("GET", "/api/status")
         assert status == 200 and isinstance(payload, dict), f"/api/status 返回 {status}"
         assert "pending_files" in payload and "save_directory" in payload, f"字段缺失: {payload}"
+        # 每次请求都会续期在线状态，桌面端靠它显示「在线 N 台」
+        assert self.czt.app_state.online_device_count() >= 1, "在线设备未被记录"
+
+    def t_log_file(self):
+        czt = self.czt
+        lg = czt.Logger()
+        # 必须用与模块级 logger 不同的目录：它导入时就打开过 <CZT_CONFIG_DIR>/logs/app.log，
+        # Windows 不允许 os.replace 一个仍被本进程其他句柄打开的文件。
+        lg._file_path = self.tmp / "logtest" / "app.log"
+        lg.FILE_MAX_BYTES = 300
+        lg.append("文件通道写入", "INFO", ui=False)
+        lg.append("界面通道写入", "INFO")
+        text = lg._file_path.read_text(encoding="utf-8")
+        assert "文件通道写入" in text and "界面通道写入" in text, "日志未落盘"
+        assert "启动 v" in text, "缺少启动分隔行"
+
+        for i in range(40):
+            lg.append(f"填充 {i}", "INFO", ui=False)
+        assert (self.tmp / "logtest" / "app.log.1").exists(), "日志未按大小滚动"
+
+        lg.clear()
+        assert lg._file_path.read_text(encoding="utf-8") == "", "清空后日志文件仍有内容"
 
     def t_files_empty(self):
         assert self.file_names() == set(), "初始文件列表应为空"
@@ -1041,7 +1084,9 @@ class SmokeTest:
             self.check("设备资料读写", self.t_device_profile)
             self.check("网页聊天页交互", self.t_index_chat_features)
             self.check("本地 pdf.js 资源", self.t_static_pdfjs)
+            self.check("可添加到主屏幕(manifest)", self.t_pwa_manifest)
             self.check("服务状态接口", self.t_status)
+            self.check("日志落盘与滚动", self.t_log_file)
             self.check("初始文件列表为空", self.t_files_empty)
             self.check("multipart 批量上传", self.t_upload_multipart)
             self.check("同名文件自动改名", self.t_upload_multipart_dup)

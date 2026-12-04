@@ -4,6 +4,13 @@
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0, interactive-widget=resizes-content">
     <title>传纸条 · 局域网快传</title>
+    <link rel="manifest" href="/static/manifest.webmanifest">
+    <link rel="apple-touch-icon" href="/static/icon-180.png">
+    <meta name="theme-color" content="#0078d7" media="(prefers-color-scheme: light)">
+    <meta name="theme-color" content="#202020" media="(prefers-color-scheme: dark)">
+    <meta name="apple-mobile-web-app-capable" content="yes">
+    <meta name="apple-mobile-web-app-title" content="传纸条">
+    <meta name="apple-mobile-web-app-status-bar-style" content="default">
     <style>
         :root {
             --accent: #0078d7;
@@ -1784,8 +1791,8 @@
             sizeEl.className = 'chat-file-size';
             if (pending) {
                 sizeEl.dataset.pendingPid = m.pid;
-                sizeEl.textContent = formatFileSize(m.file.size || 0)
-                    + ' 发送中 ' + (m.file.progress || 0) + '%';
+                sizeEl.textContent = m.file.meter || (formatFileSize(m.file.size || 0)
+                    + ' 发送中 ' + (m.file.progress || 0) + '%');
             } else {
                 sizeEl.textContent = formatFileSize(m.file.size || 0)
                     + (error ? ' 失败：' + error : (deleted ? ' 已删除' : ''));
@@ -2056,7 +2063,8 @@
                     sender: (DEVICE_PROFILE.self_ip || ''),
                     time: p.time,
                     file: { name: p.name, size: p.size, batch: p.batch,
-                            pending: true, progress: p.progress || 0 },
+                            pending: true, progress: p.progress || 0,
+                            meter: p.meter || '' },
                 };
             });
         }
@@ -2810,13 +2818,14 @@
                     // 进度直接写进卡片文字，不重渲染整份列表，否则高频 progress 事件会卡
                     xhr.upload.addEventListener('progress', (e) => {
                         if (!e.lengthComputable) return;
-                        const percent = Math.round((e.loaded / e.total) * 100);
+                        const text = uploadMeterText(pid, e.loaded, e.total);
                         const item = _chatPending.find(function (p) { return p.pid === pid; });
-                        if (item) item.progress = percent;
-                        const el = document.querySelector('[data-pending-pid="' + pid + '"]');
-                        if (el) {
-                            el.textContent = formatFileSize(file.size || 0) + ' 发送中 ' + percent + '%';
+                        if (item) {
+                            item.progress = Math.round((e.loaded / e.total) * 100);
+                            item.meter = text;
                         }
+                        const el = document.querySelector('[data-pending-pid="' + pid + '"]');
+                        if (el) el.textContent = text;
                     });
 
                     xhr.addEventListener('load', () => {
@@ -2837,6 +2846,7 @@
                 });
                 if (ok) okCount++;
                 else failCount++;
+                _uploadMeters.delete(pid);
             }
 
             await loadChat();
@@ -3166,6 +3176,43 @@
             const sizes = ['B', 'KB', 'MB', 'GB'];
             const i = Math.floor(Math.log(bytes) / Math.log(k));
             return parseFloat((bytes / Math.pow(k, i)).toFixed(2)) + ' ' + sizes[i];
+        }
+
+        // 大文件在局域网里也要几十秒，只给百分比用户判断不出还要等多久。
+        // 进度事件间隔不均匀，直接用瞬时值速度会乱跳，所以按 0.5 秒窗口 + 指数平滑。
+        const _uploadMeters = new Map();
+
+        function uploadMeterText(pid, loaded, total) {
+            let m = _uploadMeters.get(pid);
+            const now = Date.now();
+            if (!m) {
+                m = { tLast: now, bLast: 0, speed: 0 };
+                _uploadMeters.set(pid, m);
+            }
+            const dt = (now - m.tLast) / 1000;
+            if (dt >= 0.5) {
+                const inst = Math.max(0, (loaded - m.bLast) / dt);
+                m.speed = m.speed ? m.speed * 0.7 + inst * 0.3 : inst;
+                m.tLast = now;
+                m.bLast = loaded;
+            }
+            const percent = total ? Math.min(100, Math.round((loaded / total) * 100)) : 0;
+            let text = formatFileSize(total || loaded) + ' 发送中 ' + percent + '%';
+            if (m.speed > 0) {
+                text += ' · ' + formatFileSize(m.speed) + '/s';
+                const left = total - loaded;
+                if (left > 0) {
+                    const sec = Math.ceil(left / m.speed);
+                    if (sec >= 1) text += ' · 剩 ' + formatEta(sec);
+                }
+            }
+            return text;
+        }
+
+        function formatEta(sec) {
+            if (sec < 60) return sec + ' 秒';
+            if (sec < 3600) return Math.floor(sec / 60) + ' 分 ' + (sec % 60) + ' 秒';
+            return Math.floor(sec / 3600) + ' 小时 ' + Math.floor((sec % 3600) / 60) + ' 分';
         }
 
         function getFileType(name) {

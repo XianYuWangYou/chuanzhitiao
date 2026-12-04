@@ -32,9 +32,9 @@ import customtkinter as ctk
 
 import requests
 import uvicorn
-from fastapi import FastAPI, UploadFile, File, HTTPException, Request, BackgroundTasks
+from fastapi import FastAPI, UploadFile, File, HTTPException, Request
 from fastapi.concurrency import run_in_threadpool
-from fastapi.responses import HTMLResponse, FileResponse, Response
+from fastapi.responses import HTMLResponse, FileResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 import aiofiles
 import qrcode
@@ -326,9 +326,15 @@ def _get_current_version():
 # ============================================================
 
 class Logger:
-    """线程安全的日志管理器"""
+    """线程安全的日志管理器。
+
+    日志分两条通道：界面（Textbox，2000 行上限）与文件（data/logs/app.log，按大小滚动）。
+    文件那条是事后查证的唯一凭据，必须全量写；界面那条可以靠筛选器降噪。
+    """
 
     MAX_LOG_LINES = 2000
+    FILE_MAX_BYTES = 1024 * 1024
+    FILE_KEEP = 3
 
     def __init__(self):
         self.root = None
@@ -338,31 +344,111 @@ class Logger:
         self._paused = False
         self._filter_level = "ALL"
         self._filter_keyword = ""
+        self._file_lock = threading.Lock()
+        self._file = None
+        self._file_bytes = 0
+        self._file_broken = False
+        self._banner_written = False
+        self._file_path = _config_dir() / "logs" / "app.log"
+
+    @property
+    def log_file_path(self):
+        return self._file_path
 
     def set_ui(self, root, log_text, status_label):
         self.root = root
         self.log_text = log_text
         self.status_label = status_label
 
-    def append(self, message, level="INFO"):
+    def append(self, message, level="INFO", ui=True):
+        """ui=False 只进文件不进界面，留给「接收中」这类高频且已被进度条覆盖的日志。"""
+        timestamp = time.strftime("%H:%M:%S")
+        self._write_file(timestamp, level, message)
+
         def _do():
-            timestamp = time.strftime("%H:%M:%S")
             self.log_lines.append((timestamp, level, message))
             if len(self.log_lines) > self.MAX_LOG_LINES * 2:
                 self.log_lines = self.log_lines[-self.MAX_LOG_LINES:]
-            if self._should_display(level, message) and not self._paused:
+            if ui and self._should_display(level, message) and not self._paused:
                 self._insert_line(timestamp, level, message)
-            if self.status_label:
+            if self.status_label and ui:
                 self.status_label.configure(text=message[:60])
 
         if self.root is None:
-            print(f"[{level}] {message}")
             return
 
         if threading.current_thread() is threading.main_thread():
             _do()
         else:
-            self.root.after(0, _do)
+            try:
+                self.root.after(0, _do)
+            except Exception:
+                # 退出过程中 root 已销毁，后台线程（缓存清理、网络重查）还在打日志。
+                pass
+
+    def _open_log_file(self):
+        path = self._file_path
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            self._rotate_if_needed(path)
+            self._file = open(path, "a", encoding="utf-8", buffering=1)
+            try:
+                self._file_bytes = path.stat().st_size
+            except OSError:
+                self._file_bytes = 0
+            if not self._banner_written:
+                # 每次启动都留一行分隔，但绝不清空上一轮：要查的往往正是上次崩溃的现场。
+                self._file.write(f"\n==== 启动 v{APP_VERSION} "
+                                 f"{time.strftime('%Y-%m-%d %H:%M:%S')} ====\n")
+                self._banner_written = True
+        except Exception:
+            # 日志写不了不能拖垮主程序：标记后本次运行不再尝试。
+            self._file_broken = True
+            self._file = None
+
+    def _rotate_if_needed(self, path: Path):
+        try:
+            if not path.exists() or path.stat().st_size < self.FILE_MAX_BYTES:
+                return
+        except OSError:
+            return
+        try:
+            oldest = path.with_name(f"{path.name}.{self.FILE_KEEP - 1}")
+            if oldest.exists():
+                oldest.unlink()
+            for i in range(self.FILE_KEEP - 2, 0, -1):
+                src = path.with_name(f"{path.name}.{i}")
+                if src.exists():
+                    os.replace(src, path.with_name(f"{path.name}.{i + 1}"))
+            os.replace(path, path.with_name(f"{path.name}.1"))
+        except OSError:
+            pass
+
+    def _write_file(self, timestamp, level, message):
+        if self._file_broken:
+            return
+        with self._file_lock:
+            if self._file is None:
+                self._open_log_file()
+                if self._file is None:
+                    return
+            try:
+                line = (f"[{time.strftime('%Y-%m-%d')} {timestamp}] "
+                        f"[{level}] {message}\n")
+                self._file.write(line)
+                self._file_bytes += len(line.encode("utf-8"))
+                if self._file_bytes >= self.FILE_MAX_BYTES:
+                    try:
+                        self._file.close()
+                    finally:
+                        self._file = None
+            except Exception:
+                self._file_broken = True
+                try:
+                    self._file.close()
+                except Exception:
+                    pass
+                self._file = None
 
     def _should_display(self, level, message):
         if self._filter_level != "ALL" and self._filter_level != level:
@@ -412,6 +498,19 @@ class Logger:
             self.log_text.configure(state="normal")
             self.log_text.delete("1.0", "end")
             self.log_text.configure(state="disabled")
+        # 用户点「清空」就是不想留，文件一起清掉；否则点开目录还看到一堆旧行会很困惑。
+        with self._file_lock:
+            try:
+                if self._file is not None:
+                    self._file.close()
+            except Exception:
+                pass
+            self._file = None
+            try:
+                self._file_path.write_text("", encoding="utf-8")
+                self._file_bytes = 0
+            except OSError:
+                pass
 
     def export(self, filepath):
         from datetime import datetime
@@ -1274,6 +1373,8 @@ class AppState:
     # 条数上限之外再给文本总量设一道闸：500 条 × 32 KB 最坏能到 16MB。库是逐行写入，
     # 单条插入本身不慢，但整片聊天区的渲染与轮询返回体积仍随文本量线性增长。
     CHAT_TEXT_BUDGET_CHARS = 4 * 1024 * 1024
+    # 网页端按轮询间隔反复访问，超过这个窗口没有任何请求就当它已经不在了。
+    ONLINE_WINDOW_SECONDS = 120
 
     def __init__(self):
         self.config = ConfigManager()
@@ -1284,6 +1385,8 @@ class AppState:
         self.on_chat_received = None
         self.on_device_profile_changed = None
         self._chat_lock = threading.Lock()
+        self._presence_lock = threading.Lock()
+        self._device_seen: dict[str, float] = {}
         self.chat_messages: list[dict] = []
         self.chat_revision = 0
         self.chat_state_revision = 0
@@ -1303,6 +1406,20 @@ class AppState:
     def save_directory(self, value: str):
         """设置工作目录时同步更新配置"""
         self.config.save_directory = value
+
+    def mark_device_seen(self, ip: str):
+        """只记录内存里的最近访问时间，不落盘、不鉴权：本实例只服务自己网段。"""
+        if not ip:
+            return
+        with self._presence_lock:
+            self._device_seen[ip] = time.time()
+
+    def online_device_count(self, window: float | None = None) -> int:
+        cutoff = time.time() - (window or self.ONLINE_WINDOW_SECONDS)
+        with self._presence_lock:
+            for ip in [k for k, ts in self._device_seen.items() if ts < cutoff]:
+                self._device_seen.pop(ip, None)
+            return len(self._device_seen)
 
     @property
     def max_file_size_bytes(self) -> int:
@@ -1783,9 +1900,10 @@ def _make_upload_middleware(app):
                         if current_mb >= 1 and (current_mb - last_log_mb[0] >= 50 or last_log_mb[0] == 0):
                             total_mb = total_size / (1024 * 1024) if total_size else 0
                             if total_mb:
-                                logger.append(f"接收中 {current_mb:.1f}MB / {total_mb:.1f}MB", "INFO")
+                                logger.append(f"接收中 {current_mb:.1f}MB / {total_mb:.1f}MB",
+                                              "INFO", ui=False)
                             else:
-                                logger.append(f"接收中 {current_mb:.1f}MB", "INFO")
+                                logger.append(f"接收中 {current_mb:.1f}MB", "INFO", ui=False)
                             last_log_mb[0] = current_mb
                     
                     if not message.get("more_body", False):
@@ -1879,6 +1997,21 @@ def _make_security_headers_middleware(app):
 
     return middleware
 
+def _make_presence_middleware(app):
+    """记录每个来源 IP 最近一次访问时间，供桌面端显示「在线设备」。
+
+    网页端每次轮询都会续期，所以「在线」约等于「网页开着」。只存在内存里：
+    重启即清零，不写 devices.json，也不参与任何鉴权判断。
+    """
+    async def middleware(scope, receive, send):
+        if scope["type"] == "http":
+            client = scope.get("client")
+            if client:
+                app_state.mark_device_seen(client[0])
+        await app(scope, receive, send)
+
+    return middleware
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     _cleanup_stale_parts(app_state.save_directory)
@@ -1913,6 +2046,9 @@ def _resolve_static_dir():
 
 STATIC_DIR = _resolve_static_dir()
 if STATIC_DIR:
+    # Windows 的 mimetypes 库里没有 .webmanifest，不注册会被当成 octet-stream 下发，
+    # 部分浏览器会因此忽略 manifest（主屏图标与全屏打开就失效了）。
+    mimetypes.add_type("application/manifest+json", ".webmanifest")
     app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
 
 # ============================================================
@@ -2268,26 +2404,103 @@ def _zip_compress_type(filename: str) -> int:
     """已压缩过的格式直接存储，避免白白消耗 CPU 且体积几乎不降"""
     return zipfile.ZIP_STORED if Path(filename).suffix.lower() in _ZIP_STORED_EXTS else zipfile.ZIP_DEFLATED
 
-def _build_zip(save_dir: str, filenames: list[str]) -> str:
-    """在独立线程中构建 ZIP，避免阻塞事件循环"""
-    zip_fd, zip_path = tempfile.mkstemp(suffix='.zip')
-    os.close(zip_fd)
-    try:
-        with zipfile.ZipFile(zip_path, 'w', zipfile.ZIP_DEFLATED, allowZip64=True) as zipf:
-            for filename in filenames:
-                filepath = os.path.join(save_dir, filename)
-                zipf.write(filepath, filename, compress_type=_zip_compress_type(filename))
-        return zip_path
-    except Exception:
-        if os.path.exists(zip_path):
+
+class _ZipQueueWriter(io.RawIOBase):
+    """把 zipfile 的写入切成块塞进队列，供 HTTP 响应边生成边下发。
+
+    缓存上限能到 GB 级，先落一个完整 zip 到系统 temp 再返回会让磁盘占用翻倍，
+    大包时可能把 C 盘 temp 塞满。队列有界，客户端慢时反压回压缩线程。
+    """
+
+    def __init__(self, q: "queue.Queue", stop: threading.Event, chunk: int = 256 * 1024):
+        self._q = q
+        self._stop = stop
+        self._chunk = chunk
+        self._buf = bytearray()
+        self._pos = 0
+
+    def writable(self) -> bool:
+        return True
+
+    def seekable(self) -> bool:
+        """必须返回 False：zipfile 只有认为不可 seek 时才会用 data descriptor 写本地头。
+        否则它要回头填压缩后的大小，流式输出就没意义了。"""
+        return False
+
+    def tell(self) -> int:
+        return self._pos
+
+    def write(self, data) -> int:
+        data = bytes(data)
+        self._buf += data
+        self._pos += len(data)
+        while len(self._buf) >= self._chunk:
+            self._emit(self._buf[:self._chunk])
+            del self._buf[:self._chunk]
+        return len(data)
+
+    def flush(self):
+        while self._buf:
+            chunk = self._buf[:self._chunk]
+            del self._buf[:self._chunk]
+            self._emit(chunk)
+
+    def _emit(self, chunk: bytes):
+        # bytearray 切片仍是 bytearray，而 StreamingResponse 只认 bytes。
+        chunk = bytes(chunk)
+        while not self._stop.is_set():
             try:
-                os.unlink(zip_path)
-            except OSError:
-                pass
-        raise
+                self._q.put(chunk, timeout=0.2)
+                return
+            except queue.Full:
+                continue
+
+
+_ZIP_STREAM_END = object()
+
+
+def _stream_zip(save_dir: str, filenames: list[str]):
+    """逐块产出 ZIP 字节流；压缩线程与响应协程通过有界队列解耦。"""
+    q: queue.Queue = queue.Queue(maxsize=4)
+    stop = threading.Event()
+    writer = _ZipQueueWriter(q, stop)
+    err: list[Exception] = []
+
+    def _worker():
+        try:
+            with zipfile.ZipFile(writer, "w", zipfile.ZIP_DEFLATED, allowZip64=True) as zf:
+                for filename in filenames:
+                    filepath = os.path.join(save_dir, filename)
+                    if os.path.isfile(filepath):
+                        zf.write(filepath, filename,
+                                 compress_type=_zip_compress_type(filename))
+            writer.flush()
+        except Exception as e:
+            err.append(e)
+        finally:
+            while not stop.is_set():
+                try:
+                    q.put(_ZIP_STREAM_END, timeout=0.2)
+                    break
+                except queue.Full:
+                    continue
+
+    threading.Thread(target=_worker, daemon=True).start()
+    try:
+        while True:
+            item = q.get()
+            if item is _ZIP_STREAM_END:
+                break
+            yield item
+    finally:
+        stop.set()
+
+    if err:
+        # 响应头已发出，改不了状态码，只能记日志；客户端会收到一个截断的包。
+        logger.append(f"流式打包失败: {err[0]}", "ERROR")
 
 @app.get("/download_all")
-async def download_all(background_tasks: BackgroundTasks, batch: str = ""):
+async def download_all(batch: str = ""):
     """batch 为空时打包工作目录全部文件（兼容旧调用）；给定批次号时只打包该批，
     避免「这次传的一堆」和之前没清理的老文件混在同一个压缩包里。"""
     save_dir = app_state.save_directory
@@ -2303,26 +2516,16 @@ async def download_all(background_tasks: BackgroundTasks, batch: str = ""):
         else:
             files_to_zip = [n for n in files_to_zip if batches.get(n) == batch]
     
+    # 打包期间文件可能被删，先按当前实际存在的过滤一遍，避免返回空压缩包。
+    files_to_zip = [n for n in files_to_zip if os.path.isfile(os.path.join(save_dir, n))]
     if not files_to_zip:
         raise HTTPException(status_code=404, detail="没有可下载的文件")
     
-    try:
-        zip_path = await run_in_threadpool(_build_zip, save_dir, files_to_zip)
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"打包失败: {str(e)}")
-    
     timestamp = datetime.now().strftime('%Y%m%d_%H%M%S')
-    
-    def cleanup_temp_file():
-        if os.path.exists(zip_path):
-            os.unlink(zip_path)
-    
-    background_tasks.add_task(cleanup_temp_file)
-    
-    return FileResponse(
-        zip_path,
-        filename=f"files_{timestamp}.zip",
-        media_type='application/zip'
+    return StreamingResponse(
+        _stream_zip(save_dir, files_to_zip),
+        media_type='application/zip',
+        headers={'Content-Disposition': f'attachment; filename="files_{timestamp}.zip"'},
     )
 
 @app.post("/shutdown")
@@ -4841,6 +5044,8 @@ class ServerUI:
             self._chat_heal_tick += 1
             if self._chat_heal_tick % 3 == 0:
                 self._heal_chat_async()
+            if self._chat_heal_tick % 2 == 0:
+                self._update_online_label()
             self._refresh_chat_ui()
         finally:
             self.root.after(1500, self._chat_tick)
@@ -7327,6 +7532,16 @@ class ServerUI:
         )
         export_btn.pack(side=tk.LEFT, padx=4, pady=8)
 
+        dir_btn = ctk.CTkButton(
+            toolbar, text="目录", width=58, height=32, corner_radius=4,
+            font=ctk.CTkFont(family="Segoe UI", size=12),
+            fg_color=("#f0f0f0", "#333333"), hover_color=("#e0e0e0", "#444444"),
+            text_color=self.TEXT_PRIMARY,
+            command=self._open_log_dir,
+        )
+        dir_btn.pack(side=tk.LEFT, padx=(4, 0), pady=8)
+        self._bind_tooltip(dir_btn, "打开日志文件所在目录")
+
         clear_btn = ctk.CTkButton(
             toolbar, text="清空", width=70, height=32, corner_radius=4,
             font=ctk.CTkFont(family="Segoe UI", size=12),
@@ -7372,6 +7587,16 @@ class ServerUI:
     def _clear_log(self):
         if messagebox.askyesno("清空日志", "确定要清空所有日志吗？"):
             logger.clear()
+
+    def _open_log_dir(self):
+        """只打开目录不打开文件：日志文件可能正在被本进程写入，
+        用系统默认程序打开容易触发占用/只读提示。"""
+        log_dir = logger.log_file_path.parent
+        try:
+            log_dir.mkdir(parents=True, exist_ok=True)
+            os.startfile(str(log_dir))
+        except Exception as e:
+            messagebox.showerror("打开失败", f"无法打开日志目录:\n{log_dir}\n{e}")
     
     def create_status_bar(self):
         status_frame = ctk.CTkFrame(self.root, height=28, corner_radius=0, fg_color=("#e5e5e5", "#1a1a1a"), border_width=1, border_color=("#d0d0d0", "#333333"))
@@ -7977,11 +8202,14 @@ class ServerUI:
             box_color = ("#ffffff", "#3a3a3a")
 
         text = entry.get("text") or ""
-        ctk.CTkLabel(
-            self._access_card, text="同一网络下扫码连接", anchor="center", height=14,
+        self._online_text = "同一网络下扫码连接"
+        self._online_label = ctk.CTkLabel(
+            self._access_card, text=self._online_text, anchor="center", height=14,
             font=ctk.CTkFont(family="Segoe UI", size=10),
             text_color=self.TEXT_SECONDARY,
-        ).pack(fill=tk.X, padx=8, pady=(2, 0))
+        )
+        self._online_label.pack(fill=tk.X, padx=8, pady=(2, 0))
+        self._bind_tooltip(self._online_label, "最近 2 分钟内打开过网页端的设备数")
 
         has_addr_row = bool(text) or total > 1
         qr_row = ctk.CTkFrame(self._access_card, fg_color="transparent")
@@ -8056,6 +8284,24 @@ class ServerUI:
             return
         self._access_page = max(0, min(total - 1, self._access_page + step))
         self._refresh_access_card()
+
+    def _update_online_label(self):
+        """只改标题文字，不重建卡片——重建会销毁二维码图片，每 3 秒做一次会很浪费。"""
+        lbl = getattr(self, "_online_label", None)
+        if lbl is None:
+            return
+        try:
+            n = app_state.online_device_count()
+        except Exception:
+            return
+        text = "同一网络下扫码连接" + (f" · 在线 {n} 台" if n else "")
+        if text == getattr(self, "_online_text", None):
+            return
+        self._online_text = text
+        try:
+            lbl.configure(text=text)
+        except Exception:
+            pass
 
     def _show_qr_placeholder(self):
         self._render_access_card([{"placeholder": "暂无\n可用地址"}])
@@ -9143,7 +9389,8 @@ class ServerUI:
         self.root.destroy()
 
 
-app = _make_security_headers_middleware(_make_upload_middleware(app))
+app = _make_presence_middleware(
+    _make_security_headers_middleware(_make_upload_middleware(app)))
 
 
 _SINGLE_INSTANCE_MUTEX = "Local\\ChuanZhiTiao_SingleInstance"

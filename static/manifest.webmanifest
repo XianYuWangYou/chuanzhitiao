@@ -1,0 +1,24 @@
+{
+    "name": "传纸条 · 局域网快传",
+    "short_name": "传纸条",
+    "description": "同一 Wi-Fi 下手机与电脑互传文件、发消息",
+    "start_url": "/",
+    "scope": "/",
+    "display": "standalone",
+    "background_color": "#f3f3f3",
+    "theme_color": "#0078d7",
+    "icons": [
+        {
+            "src": "/static/icon-192.png",
+            "sizes": "192x192",
+            "type": "image/png",
+            "purpose": "any"
+        },
+        {
+            "src": "/static/icon-512.png",
+            "sizes": "512x512",
+            "type": "image/png",
+            "purpose": "any"
+        }
+    ]
+}
