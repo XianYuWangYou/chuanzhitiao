@@ -18,6 +18,7 @@
   python tools\release.py --dry-run          # 只打印发布计划
   python tools\release.py --notes "修复若干问题" --skip-git
   python tools\release.py --keep 1           # 发布后只保留最新 N 个 Release（默认 1）
+  python tools\release.py --keep-exe         # 发布后保留本地安装包（默认删除）
   python tools\release.py --yes              # 跳过版本号确认（自动化场景）
 
 Token 获取顺序：--token 参数 → 环境变量 GITEE_TOKEN → 项目根目录 .gitee_token → 交互输入。
@@ -221,6 +222,29 @@ def cleanup_build_artifacts() -> None:
             spec.unlink()
         except OSError:
             pass
+
+
+def prune_output_dir(keep: Path | None = None) -> None:
+    """清理 output 目录里的历史安装包，keep 指定的文件保留。
+    安装包上传到 Release 后本地已无保留价值，留着只会白占磁盘。"""
+    if not OUTPUT_DIR.exists():
+        return
+    removed = 0
+    for f in sorted(OUTPUT_DIR.glob("chuanzhitiao-v*.exe")):
+        if keep is not None and f.resolve() == keep.resolve():
+            continue
+        try:
+            f.unlink()
+            removed += 1
+        except OSError as e:
+            print(f"[!] 删除 {f.name} 失败：{e}")
+    if removed:
+        print(f"[OK] 已清理 {removed} 个本地安装包")
+    try:
+        if not any(OUTPUT_DIR.iterdir()):
+            OUTPUT_DIR.rmdir()
+    except OSError:
+        pass
 
 
 def build_exe(version: str) -> int:
@@ -542,6 +566,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--notes-file", help="从文件读取发布说明")
     parser.add_argument("--token", help="Gitee 私人令牌")
     parser.add_argument("--keep", type=int, default=1, help="发布后保留最新的 Release 数量（默认 1）")
+    parser.add_argument("--keep-exe", action="store_true", help="发布成功后保留本地安装包（默认删除，避免 output 目录堆积）")
     parser.add_argument("--skip-git", action="store_true", help="不自动提交推送 version.txt / update.json")
     parser.add_argument("--dry-run", action="store_true", help="只打印发布计划，不实际发布")
     parser.add_argument("--yes", action="store_true", help="跳过发布前的版本号确认")
@@ -706,6 +731,7 @@ def main() -> int:
         return 0
 
     token = load_token(args.token)
+    verified = False
 
     try:
         user = verify_token(token)
@@ -722,7 +748,8 @@ def main() -> int:
         release_id = release.get("id")
 
         upload_asset(token, release_id, exe)
-        if verify_download(download_url, size):
+        verified = verify_download(download_url, size)
+        if verified:
             print("[OK] 下载地址校验通过")
         else:
             print("[!] 下载地址校验未通过（可能需等待 Gitee 缓存生效），请稍后手动确认")
@@ -755,6 +782,14 @@ def main() -> int:
     if not pushed:
         print(f"  待办: 提交并推送 {VERSION_FILE.name} 与 {MANIFEST_FILE.name}，客户端才能读到新清单")
     print("  客户端将在下次检查更新时（或手动点击检查）发现新版本")
+
+    if args.keep_exe:
+        prune_output_dir(keep=exe)
+    elif verified:
+        prune_output_dir()
+    else:
+        print(f"[!] 下载校验未通过，保留本地安装包以便重试: {exe}")
+        prune_output_dir(keep=exe)
     return 0
 
 
