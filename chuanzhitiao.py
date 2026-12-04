@@ -5821,6 +5821,29 @@ class ServerUI:
         self._peer_card_bound = True
         self.root.bind("<Button-1>", lambda e: self._hide_peer_card(), add="+")
         self.root.bind("<MouseWheel>", lambda e: self._hide_peer_card(), add="+")
+        # 点程序外部时 Tk 收不到 <Button-1>（事件进了别的进程），只有焦点离开能感知到。
+        self.root.bind("<FocusOut>", self._on_peer_card_focus_out, add="+")
+
+    def _on_peer_card_focus_out(self, event=None):
+        # 焦点刚切换时 focus_get 可能还没指向新窗口，延到下一轮事件再判断。
+        self.root.after(0, self._peer_card_focus_check)
+
+    def _peer_card_focus_check(self):
+        win = getattr(self, "_peer_card", None)
+        if win is None:
+            return
+        try:
+            focused = self.root.focus_get()
+        except Exception:
+            focused = None
+        if focused is not None:
+            try:
+                # 卡片是 overrideredirect 窗口，点它会把焦点抢过去，这不算离开。
+                if focused.winfo_toplevel() is win:
+                    return
+            except Exception:
+                pass
+        self._hide_peer_card()
 
     def _peer_card_row(self, parent, label: str, value: str):
         row = ctk.CTkFrame(parent, fg_color="transparent")
@@ -7103,6 +7126,9 @@ class ServerUI:
         self._resize_chat_input()
 
     def _focus_chat_input(self, event=None):
+        # 这里的 "break" 会截断 bindtags 后续的 "." 层，头像卡片的收起回调收不到，
+        # 所以必须在这里显式关一次。
+        self._hide_peer_card()
         try:
             self._chat_input.focus_set()
         except Exception:
