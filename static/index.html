@@ -1042,6 +1042,26 @@
             object-fit: cover;
             display: block;
         }
+        .chat-avatar.clickable { cursor: pointer; }
+        .chat-avatar.clickable:active { opacity: 0.75; }
+        .peer-avatar { cursor: default; }
+        .peer-name { font-size: 14px; font-weight: 600; margin-bottom: 4px; }
+        .peer-panel { max-width: 248px; padding: 12px; }
+        .peer-panel .profile-body { gap: 10px; }
+        .peer-panel .profile-avatar { width: 44px; height: 44px; font-size: 18px; }
+        .peer-panel .peer-name { font-size: 13px; }
+        .peer-rows { margin-top: 12px; }
+        .peer-row {
+            display: flex;
+            justify-content: space-between;
+            gap: 10px;
+            padding: 5px 0;
+            font-size: 12px;
+            border-bottom: 1px solid var(--border);
+        }
+        .peer-row:last-child { border-bottom: none; }
+        .peer-row span { color: var(--text-secondary); }
+        .peer-row b { font-weight: 500; word-break: break-all; text-align: right; }
         .chat-bubble {
             max-width: 100%;
             padding: 8px 12px;
@@ -1433,6 +1453,26 @@
                     <button type="button" id="profileClear" class="spacer">恢复默认</button>
                     <button type="button" id="profileCancel">取消</button>
                     <button type="button" id="profileSave" class="primary">保存</button>
+                </div>
+            </div>
+        </div>
+
+        <div class="profile-modal" id="peerModal">
+            <div class="profile-panel peer-panel">
+                <div class="profile-title" id="peerTitle">设备详情</div>
+                <div class="profile-body">
+                    <div class="profile-avatar peer-avatar" id="peerAvatar">?</div>
+                    <div class="profile-fields">
+                        <div class="peer-name" id="peerName"></div>
+                        <div class="profile-hint" id="peerStatus"></div>
+                    </div>
+                </div>
+                <div class="peer-rows">
+                    <div class="peer-row"><span>IP</span><b id="peerIp">—</b></div>
+                    <div class="peer-row"><span>消息</span><b id="peerMsgs">—</b></div>
+                </div>
+                <div class="profile-actions">
+                    <button type="button" id="peerClose">关闭</button>
                 </div>
             </div>
         </div>
@@ -2384,6 +2424,15 @@
         function createChatAvatar(m) {
             const wrap = document.createElement('div');
             wrap.className = 'chat-avatar';
+            const peerKey = m.direction === 'out' ? 'host' : (m.sender || '').trim();
+            if (peerKey) {
+                wrap.classList.add('clickable');
+                wrap.title = '查看设备详情';
+                wrap.addEventListener('click', function (e) {
+                    e.stopPropagation();
+                    openPeerCard(peerKey);
+                });
+            }
             let url = '';
             if (m.direction === 'out') {
                 if (HOST_PROFILE.avatar) url = HOST_PROFILE.avatar_url || '/api/host_avatar';
@@ -2429,6 +2478,62 @@
                 wrap.innerHTML = '';
                 wrap.textContent = letter;
             });
+        }
+
+        function peerActiveText(info) {
+            if (info.online) return '在线';
+            const last = Number(info.last_seen) || 0;
+            if (!last) return '离线';
+            const gap = Math.max(0, Math.floor(Date.now() / 1000 - last));
+            if (gap < 60) return '刚刚活跃';
+            if (gap < 3600) return Math.floor(gap / 60) + ' 分钟前活跃';
+            if (gap < 86400) return Math.floor(gap / 3600) + ' 小时前活跃';
+            return '离线';
+        }
+
+        function closePeerCard() {
+            document.getElementById('peerModal').classList.remove('active');
+        }
+
+        async function openPeerCard(key) {
+            const host = key === 'host';
+            const url = host ? '/api/host_info'
+                             : '/api/device_info/' + encodeURIComponent(key);
+            let info;
+            try {
+                const resp = await fetch(url);
+                if (!resp.ok) return;
+                info = await resp.json();
+            } catch (e) {
+                return;
+            }
+            const name = (info.name || '').trim() || (host ? '主机' : (key || '未知设备'));
+            const box = document.getElementById('peerAvatar');
+            const letter = name.slice(0, 1).toUpperCase() || '?';
+            document.getElementById('peerTitle').textContent = host ? '主机详情' : '设备详情';
+            document.getElementById('peerName').textContent = name;
+            document.getElementById('peerStatus').textContent = peerActiveText(info);
+            document.getElementById('peerIp').textContent = info.ip || '—';
+            document.getElementById('peerMsgs').textContent =
+                (info.messages === null || info.messages === undefined)
+                    ? '—' : info.messages + ' 条';
+            box.innerHTML = '';
+            box.style.background = info.default_avatar_bg || _avatarColorFor(key);
+            if (info.avatar && info.avatar_url) {
+                const img = document.createElement('img');
+                img.src = info.avatar_url;
+                img.alt = '';
+                img.onerror = function () { box.innerHTML = ''; box.textContent = letter; };
+                box.appendChild(img);
+            } else if (info.default_avatar) {
+                appendAvatarArt(box, info.default_avatar, function () {
+                    box.innerHTML = '';
+                    box.textContent = letter;
+                });
+            } else {
+                box.textContent = letter;
+            }
+            document.getElementById('peerModal').classList.add('active');
         }
 
         async function refreshHostProfile() {
@@ -2891,6 +2996,10 @@
         });
         document.getElementById('profileModal').addEventListener('click', function (e) {
             if (e.target === this) closeProfileModal();
+        });
+        document.getElementById('peerClose').addEventListener('click', closePeerCard);
+        document.getElementById('peerModal').addEventListener('click', function (e) {
+            if (e.target === this) closePeerCard();
         });
         document.getElementById('profileFile').addEventListener('change', function () {
             const f = this.files && this.files[0];

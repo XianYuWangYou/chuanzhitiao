@@ -1354,6 +1354,26 @@ class ChatStore:
                 logger.append(f"读取聊天库失败: {e}", "ERROR")
                 return None
 
+    def count_messages(self, sender: str | None = None,
+                       direction: str | None = None) -> int | None:
+        """按设备/方向统计条数，供详情卡片用；库不可用时返回 None，界面显示「—」。"""
+        sql = "SELECT COUNT(*) FROM messages WHERE 1=1"
+        params: list = []
+        if sender is not None:
+            sql += " AND sender = ?"
+            params.append(sender)
+        if direction is not None:
+            sql += " AND direction = ?"
+            params.append(direction)
+        with self._lock:
+            if self._conn is None:
+                return None
+            try:
+                return int(self._conn.execute(sql, tuple(params)).fetchone()[0])
+            except sqlite3.Error as e:
+                logger.append(f"统计聊天条数失败: {e}", "ERROR")
+                return None
+
     def load_recent(self, limit: int) -> list[dict]:
         with self._lock:
             if self._conn is None:
@@ -1466,6 +1486,8 @@ class AppState:
     CHAT_TEXT_BUDGET_CHARS = 4 * 1024 * 1024
     # 网页端按轮询间隔反复访问，超过这个窗口没有任何请求就当它已经不在了。
     ONLINE_WINDOW_SECONDS = 120
+    # 活跃记录比在线窗口留得久：详情卡片要显示「x 分钟前活跃」，2 分钟外就删会永远显示离线。
+    PRESENCE_RETENTION_SECONDS = 86400
 
     def __init__(self):
         self.config = ConfigManager()
@@ -1505,12 +1527,24 @@ class AppState:
         with self._presence_lock:
             self._device_seen[ip] = time.time()
 
+    def device_last_seen(self, ip: str) -> float:
+        """最近一次请求的时间戳，0 表示本次运行没见过它。保留期比在线窗口长，
+        详情卡片才能区分「在线」和「刚离线不久」。"""
+        with self._presence_lock:
+            return float(self._device_seen.get((ip or "").strip(), 0.0))
+
+    def device_online(self, ip: str, window: float | None = None) -> bool:
+        cutoff = time.time() - (window or self.ONLINE_WINDOW_SECONDS)
+        return self.device_last_seen(ip) >= cutoff
+
     def online_device_count(self, window: float | None = None) -> int:
         cutoff = time.time() - (window or self.ONLINE_WINDOW_SECONDS)
+        keep_cutoff = time.time() - self.PRESENCE_RETENTION_SECONDS
         with self._presence_lock:
-            for ip in [k for k, ts in self._device_seen.items() if ts < cutoff]:
+            # 只清理很久没出现的 IP：2 分钟窗口外就删掉，详情卡片会永远显示离线。
+            for ip in [k for k, ts in self._device_seen.items() if ts < keep_cutoff]:
                 self._device_seen.pop(ip, None)
-            return len(self._device_seen)
+            return sum(1 for ts in self._device_seen.values() if ts >= cutoff)
 
     @property
     def max_file_size_bytes(self) -> int:
@@ -2201,6 +2235,45 @@ def _device_profiles_payload(ip: str) -> dict:
     }
 
 
+def _device_info_payload(ip: str) -> dict:
+    """设备详情卡片：头像/昵称/IP/在线状态/消息条数。按需拉取，不进每轮轮询。"""
+    devices = app_state.devices.entries()
+    info = devices.get(ip) or {
+        "name": "", "avatar": False, "avatar_url": "",
+        "default_avatar": _default_avatar_url(ip),
+        "default_avatar_bg": _avatar_color(ip),
+        "preset": "", "bg": "",
+    }
+    return {
+        "kind": "device",
+        "ip": ip,
+        "name": info.get("name") or "",
+        "avatar": bool(info.get("avatar")),
+        "avatar_url": info.get("avatar_url") or "",
+        "default_avatar": info.get("default_avatar") or "",
+        "default_avatar_bg": info.get("default_avatar_bg") or "",
+        "online": app_state.device_online(ip),
+        "last_seen": app_state.device_last_seen(ip),
+        "messages": app_state.chat_store.count_messages(sender=ip, direction="in"),
+    }
+
+
+def _host_info_payload() -> dict:
+    base = _host_profile_payload()
+    return {
+        "kind": "host",
+        "ip": get_local_ip(),
+        "name": base.get("name") or "",
+        "avatar": bool(base.get("avatar")),
+        "avatar_url": base.get("avatar_url") or "",
+        "default_avatar": base.get("default_avatar") or "",
+        "default_avatar_bg": base.get("default_avatar_bg") or "",
+        "online": True,
+        "last_seen": 0.0,
+        "messages": app_state.chat_store.count_messages(direction="out"),
+    }
+
+
 def _notify_device_profile_changed():
     cb = app_state.on_device_profile_changed
     if cb is None:
@@ -2248,6 +2321,16 @@ async def set_device_profile(request: Request):
         app_state.devices.set_style(ip, style.get("preset"), style.get("bg"))
     _notify_device_profile_changed()
     return {"status": "ok", "profile": _device_profiles_payload(ip)}
+
+@app.get("/api/device_info/{ip}")
+async def device_info(ip: str):
+    return _device_info_payload(ip)
+
+
+@app.get("/api/host_info")
+async def host_info():
+    return _host_info_payload()
+
 
 @app.post("/api/device_avatar")
 async def upload_device_avatar(request: Request):
@@ -5623,8 +5706,12 @@ class ServerUI:
         让连续消息的气泡左/右边界对齐，不会因为没头像而顶到边上。"""
         if head:
             img = self._chat_avatar_image(m)
-            widget = ctk.CTkLabel(row, image=img, text="", fg_color="transparent")
+            widget = ctk.CTkLabel(row, image=img, text="", fg_color="transparent",
+                                  cursor="hand2")
             widget.image = img
+            peer = "" if out else (m.get("sender") or "").strip()
+            widget.bind("<Button-1>",
+                        lambda e, p=peer, h=out: self._show_peer_card(p, h))
         else:
             widget = _LayoutFrame(
                 row, self.CHAT_BG, width=_CHAT_AVATAR_SIZE, height=_CHAT_AVATAR_SIZE)
@@ -5635,8 +5722,137 @@ class ServerUI:
     def _clear_chat_avatar_cache(self):
         self._chat_avatar_cache.clear()
 
+    def _peer_card_avatar(self, ip: str, host: bool, name: str):
+        """卡片头像与聊天里那个头像同源：自定义图优先，其次预设/底色，最后 IP 哈希。"""
+        try:
+            if host:
+                path = app_state.config.host_avatar_path()
+                if path is not None:
+                    return _make_photo_avatar_pil(path, size=64)
+                return _make_default_avatar_pil(
+                    name or "我", "host", size=64,
+                    art_file=_host_default_avatar_file(),
+                    color=_host_default_avatar_color())
+            path = app_state.devices.avatar_path(ip)
+            if path is not None:
+                return _make_photo_avatar_pil(path, size=64)
+            art_file, color = app_state.devices.style(ip)
+            return _make_default_avatar_pil(
+                name or ip or "?", ip or "?", size=64, art_file=art_file, color=color)
+        except Exception:
+            return _make_default_avatar_pil(name or "?", ip or "?", size=64)
+
+    def _hide_peer_card(self, force: bool = False):
+        win = getattr(self, "_peer_card", None)
+        if win is None:
+            return
+        # 打开卡片的那次点击同样会走到窗口级绑定，给个短窗口挡一下，免得「点开即关」。
+        if not force and time.time() - getattr(self, "_peer_card_at", 0.0) < 0.25:
+            return
+        self._peer_card = None
+        try:
+            win.destroy()
+        except Exception:
+            pass
+
+    def _show_peer_card(self, ip: str = "", host: bool = False):
+        """点头像看这台设备是谁：昵称、IP、在线状态、聊过多少条。"""
+        self._hide_peer_card(force=True)
+        try:
+            info = _host_info_payload() if host else _device_info_payload(ip)
+        except Exception as e:
+            logger.append(f"读取设备详情失败: {e}", "WARN")
+            return
+        name = (info.get("name") or "").strip() or ("我" if host else (ip or "未知设备"))
+        win = tk.Toplevel(self.root)
+        win.wm_overrideredirect(True)
+        try:
+            win.attributes("-topmost", True)
+        except Exception:
+            pass
+        panel = ctk.CTkFrame(
+            win, fg_color=self.BG_CARD, corner_radius=6, border_width=1,
+            border_color=("#e5e5e5", "#404040"))
+        panel.pack()
+        body = ctk.CTkFrame(panel, fg_color="transparent")
+        body.pack(fill="x", padx=12, pady=(12, 8))
+        pil = self._peer_card_avatar(ip, host, name)
+        img = ctk.CTkImage(light_image=pil, dark_image=pil, size=(44, 44))
+        ctk.CTkLabel(body, image=img, text="").pack(side="left", padx=(0, 10))
+        texts = ctk.CTkFrame(body, fg_color="transparent")
+        texts.pack(side="left", fill="x", expand=True)
+        ctk.CTkLabel(
+            texts, text=name, anchor="w",
+            font=ctk.CTkFont(family="Segoe UI", size=13, weight="bold"),
+            text_color=self.TEXT_PRIMARY).pack(anchor="w")
+        ctk.CTkLabel(
+            texts, text=self._peer_status_text(info), anchor="w",
+            font=ctk.CTkFont(family="Segoe UI", size=10),
+            text_color=self.TEXT_SECONDARY).pack(anchor="w", pady=(2, 0))
+        rows = ctk.CTkFrame(panel, fg_color="transparent")
+        rows.pack(fill="x", padx=12, pady=(0, 10))
+        self._peer_card_row(rows, "IP", info.get("ip") or "—")
+        msgs = info.get("messages")
+        self._peer_card_row(rows, "消息", "—" if msgs is None else f"{msgs} 条")
+        win.update_idletasks()
+        try:
+            x = self.root.winfo_pointerx() + 14
+            y = self.root.winfo_pointery() + 14
+        except Exception:
+            x = y = 200
+        w, h = win.winfo_reqwidth(), win.winfo_reqheight()
+        sw, sh = self.root.winfo_screenwidth(), self.root.winfo_screenheight()
+        x = max(8, min(x, sw - w - 8))
+        y = max(8, min(y, sh - h - 8))
+        win.geometry(f"+{x}+{y}")
+        self._peer_card = win
+        self._peer_card_at = time.time()
+        self._bind_peer_card_dismiss()
+
+    def _bind_peer_card_dismiss(self):
+        """点主窗口里任意地方都收起卡片。
+
+        必须用 <Button-1> 并且绑在主窗口的窗口层（bindtags 里的 "."）：CustomTkinter
+        在 "all" 层注册过 <Button-1>（点一下给控件设焦点），同一层只跑最具体的那条
+        绑定，bind_all("<ButtonPress>") 因此被压掉，实测点了没反应。
+        """
+        if getattr(self, "_peer_card_bound", False):
+            return
+        self._peer_card_bound = True
+        self.root.bind("<Button-1>", lambda e: self._hide_peer_card(), add="+")
+        self.root.bind("<MouseWheel>", lambda e: self._hide_peer_card(), add="+")
+
+    def _peer_card_row(self, parent, label: str, value: str):
+        row = ctk.CTkFrame(parent, fg_color="transparent")
+        row.pack(fill="x", pady=1)
+        ctk.CTkLabel(
+            row, text=label, width=32, anchor="w",
+            font=ctk.CTkFont(family="Segoe UI", size=11),
+            text_color=self.TEXT_SECONDARY).pack(side="left")
+        ctk.CTkLabel(
+            row, text=value, anchor="w",
+            font=ctk.CTkFont(family="Segoe UI", size=11),
+            text_color=self.TEXT_PRIMARY).pack(side="left")
+
+    @staticmethod
+    def _peer_status_text(info: dict) -> str:
+        if info.get("online"):
+            return "在线"
+        last = float(info.get("last_seen") or 0)
+        if not last:
+            return "离线"
+        gap = max(0, int(time.time() - last))
+        if gap < 60:
+            return "刚刚活跃"
+        if gap < 3600:
+            return f"{gap // 60} 分钟前活跃"
+        if gap < 86400:
+            return f"{gap // 3600} 小时前活跃"
+        return "离线"
+
     def _force_rebuild_chat(self):
         """主机名字/头像变更后渲染项 key 不变，增量同步不会重建控件；这里清空全部重画。"""
+        self._hide_peer_card(force=True)
         for w in self._chat_widgets.values():
             try:
                 w.destroy()

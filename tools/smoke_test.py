@@ -387,6 +387,40 @@ class SmokeTest:
         status, payload, _ = self.jreq("POST", "/api/chat", {"text": "x" * (33 * 1024)})
         assert status == 413, f"超长纸条应返回 413，实际 {status}: {payload}"
 
+    def t_peer_info(self):
+        """头像详情卡片：设备/主机的 IP、在线状态、消息条数可查，两端字段一致"""
+        _, _, body = self.req("GET", "/")
+        page = body.decode("utf-8", "ignore")
+        for marker in ("peerModal", "openPeerCard", "/api/host_info"):
+            assert marker in page, f"首页缺少设备详情卡片实现: {marker}"
+
+        status, payload, _ = self.jreq("POST", "/api/chat", {"text": "peer smoke"})
+        assert status == 200, f"准备消息失败 {status}: {payload}"
+
+        status, payload, _ = self.jreq("GET", f"/api/device_info/{HOST}")
+        assert status == 200, f"设备详情返回 {status}: {payload}"
+        assert payload.get("kind") == "device" and payload.get("ip") == HOST, \
+            f"设备详情字段异常: {payload}"
+        assert payload.get("online") is True, f"当前请求方应显示在线: {payload}"
+        assert payload.get("last_seen", 0) > 0, f"未记录最近活跃时间: {payload}"
+        msgs = payload.get("messages")
+        assert isinstance(msgs, int) and msgs >= 1, f"消息条数异常: {payload}"
+        assert (payload.get("default_avatar") or "").startswith("/static/"), \
+            f"默认头像地址异常: {payload}"
+        assert payload.get("name") is not None, f"昵称字段缺失: {payload}"
+
+        status, payload, _ = self.jreq("GET", "/api/host_info")
+        assert status == 200, f"主机详情返回 {status}: {payload}"
+        assert payload.get("kind") == "host" and payload.get("ip"), \
+            f"主机详情字段异常: {payload}"
+        assert payload.get("online") is True, f"主机应恒为在线: {payload}"
+        assert isinstance(payload.get("messages"), int), f"主机消息条数异常: {payload}"
+
+        status, payload, _ = self.jreq("GET", "/api/device_info/10.9.9.9")
+        assert status == 200, f"陌生设备详情返回 {status}: {payload}"
+        assert payload.get("online") is False, f"陌生设备不应在线: {payload}"
+        assert payload.get("messages") == 0, f"陌生设备消息条数应为 0: {payload}"
+
     def t_delete(self):
         status, payload, _ = self.jreq("DELETE", "/files/notes.txt")
         assert status == 200, f"删除返回 {status}: {payload}"
@@ -1185,6 +1219,7 @@ class SmokeTest:
             self.check("非图片缩略图拒绝", self.t_thumbnail_non_image)
             self.check("视图模式读写", self.t_view_mode)
             self.check("纸条收发与落盘", self.t_chat)
+            self.check("设备详情卡片接口", self.t_peer_info)
             self.check("删除文件", self.t_delete)
             self.check("聊天附件消息", self.t_chat_file_message)
             self.check("聊天增量拉取", self.t_chat_incremental)
