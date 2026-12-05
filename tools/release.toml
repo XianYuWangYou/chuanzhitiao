@@ -1,0 +1,31 @@
+# 发布脚本的项目配置。通用逻辑在 tools/release.py（由 _shared/release/sync.py 生成），
+# 本文件只描述项目差异，改这里不需要动 release.py。
+
+branch = "main"
+
+[app]
+name = "传纸条"
+script = "chuanzhitiao.py"
+icon = "app_icon.ico"
+exe_name = "chuanzhitiao.exe"
+version_file = "version.txt"
+manifest_file = "update.json"
+readme_file = "README.md"
+pic_dir = "pic"
+default_version = "1.0.0"
+
+[gitee]
+owner = "xianyuwangyou"
+repo = "chuanzhitiao"
+
+[github]
+owner = "XianYuWangYou"
+repo = "chuanzhitiao"
+
+[package]
+min_exe_mb = 8
+max_exe_mb = 120
+# 打进 exe 的资源：文件落到打包根，目录整体落成同名子目录
+add_data = ["app_icon.ico", "version.txt", "static"]
+# 发布前必须存在（目录还需非空）的资源，缺失即中止，避免打出缺资源的包
+require_nonempty = ["static"]

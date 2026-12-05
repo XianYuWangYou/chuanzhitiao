@@ -1,4 +1,12 @@
-"""发布脚本：一键打包并发布新版本到 Gitee，并同步一份到 GitHub 镜像仓库。
+# ===== 本文件由同步脚本生成，请勿手改 =====
+# 通用逻辑: E:\typecode\_shared\release\core.py
+# 项目配置: tools/release.toml
+# 更新方式: 在 E:\typecode\_shared\release 执行  python sync.py
+# =====
+r"""发布脚本（通用核心）：一键打包并发布新版本到 Gitee，并镜像到 GitHub。
+
+> 通用核心。项目差异全部在 tools/release.toml，本文件不含任何项目名。
+> 本文件由 _shared/release/sync.py 同步到各项目的 tools/release.py，请勿手改项目里的副本。
 
 流程：自动判定版本号 → 构建 → 上传安装包到新的 Gitee Release → 删除旧 Release（节省仓库空间）
 → 生成 update.json 清单 → 自动截图更新 pic/ 并同步 README 预览图 → 提交并推送清单到仓库
@@ -32,7 +40,7 @@ GitHub 只是备用下载渠道：客户端更新清单（update.json）始终�
 Gitee Token 获取顺序：--token 参数 → 环境变量 GITEE_TOKEN → 项目根目录 .gitee_token → 交互输入。
 Token 在 Gitee「设置 → 私人令牌」生成，勾选 projects 权限即可。
 GitHub Token 获取顺序：--github-token 参数 → 环境变量 GITHUB_TOKEN → 项目根目录 .github_token，
-缺失时只跳过 GitHub 同步，不阻断发布。
+缺失时只跳过 GitHub 同步，不阻断发布。配置里没有 [github] 段时同样跳过。
 """
 import argparse
 import base64
@@ -50,33 +58,70 @@ from pathlib import Path
 import requests
 
 ROOT = Path(__file__).resolve().parent.parent
-SCRIPT = ROOT / "chuanzhitiao.py"
-ICON = ROOT / "app_icon.ico"
-VERSION_FILE = ROOT / "version.txt"
-STATIC_DIR = ROOT / "static"
-MANIFEST_FILE = ROOT / "update.json"
-README_FILE = ROOT / "README.md"
-PIC_DIR = ROOT / "pic"
+CONFIG_FILE = ROOT / "tools" / "release.toml"
+
+
+def _load_config() -> dict:
+    try:
+        import tomllib
+    except ImportError:
+        raise SystemExit(
+            "[X] 需要 Python 3.11+ 才能读取 release.toml\n"
+            "    请用仓库内的 .venv 运行: .\\.venv\\Scripts\\python.exe tools\\release.py"
+        )
+    if not CONFIG_FILE.exists():
+        raise SystemExit(
+            f"[X] 找不到项目配置: {CONFIG_FILE}\n"
+            "    请在该项目 tools/ 下创建 release.toml（模板见 _shared/release/release.toml.example）"
+        )
+    try:
+        with open(CONFIG_FILE, "rb") as f:
+            return tomllib.load(f)
+    except tomllib.TOMLDecodeError as e:
+        raise SystemExit(f"[X] release.toml 格式有误: {e}")
+
+
+CFG = _load_config()
+
+APP_NAME = str(CFG["app"]["name"])
+SCRIPT = ROOT / str(CFG["app"]["script"])
+EXE_NAME = str(CFG["app"]["exe_name"])
+VERSION_FILE = ROOT / str(CFG["app"].get("version_file", "version.txt"))
+MANIFEST_FILE = ROOT / str(CFG["app"].get("manifest_file", "update.json"))
+README_FILE = ROOT / str(CFG["app"].get("readme_file", "README.md"))
+PIC_DIR = ROOT / str(CFG["app"].get("pic_dir", "pic"))
+DEFAULT_VERSION = str(CFG["app"].get("default_version", "1.0.0"))
+_icon_rel = str(CFG["app"].get("icon") or "")
+ICON = ROOT / _icon_rel if _icon_rel else None
+
 OUTPUT_DIR = ROOT / "output"
 BUILD_DIR = ROOT / "build"
 TOKEN_FILE = ROOT / ".gitee_token"
 GITHUB_TOKEN_FILE = ROOT / ".github_token"
 
-DEFAULT_VERSION = "1.0.0"
-
-GITEE_OWNER = "xianyuwangyou"
-GITEE_REPO = "chuanzhitiao"
-GITEE_BRANCH = "main"
+GITEE_OWNER = str(CFG["gitee"]["owner"])
+GITEE_REPO = str(CFG["gitee"]["repo"])
+GITEE_BRANCH = str(CFG.get("branch", "main"))
 API_BASE = f"https://gitee.com/api/v5/repos/{GITEE_OWNER}/{GITEE_REPO}"
 RELEASE_PAGE = f"https://gitee.com/{GITEE_OWNER}/{GITEE_REPO}/releases"
 
-GITHUB_OWNER = "XianYuWangYou"
-GITHUB_REPO = "chuanzhitiao"
-GITHUB_API = f"https://api.github.com/repos/{GITHUB_OWNER}/{GITHUB_REPO}"
-GITHUB_UPLOAD_API = f"https://uploads.github.com/repos/{GITHUB_OWNER}/{GITHUB_REPO}"
-GITHUB_RELEASE_PAGE = f"https://github.com/{GITHUB_OWNER}/{GITHUB_REPO}/releases"
-GITHUB_REMOTE_URL = f"https://github.com/{GITHUB_OWNER}/{GITHUB_REPO}.git"
+GH = CFG.get("github") or {}
+GITHUB_OWNER = str(GH.get("owner") or "")
+GITHUB_REPO = str(GH.get("repo") or "")
+GITHUB_ENABLED = bool(GITHUB_OWNER and GITHUB_REPO)
+GH_API_BASE = f"https://api.github.com/repos/{GITHUB_OWNER}/{GITHUB_REPO}"
+GH_UPLOAD_BASE = f"https://uploads.github.com/repos/{GITHUB_OWNER}/{GITHUB_REPO}"
+GH_REMOTE_URL = f"https://github.com/{GITHUB_OWNER}/{GITHUB_REPO}.git"
+GH_RELEASE_PAGE = f"https://github.com/{GITHUB_OWNER}/{GITHUB_REPO}/releases"
 GITHUB_SYNC_WAIT_SECONDS = 180
+
+PKG = CFG.get("package") or {}
+MIN_EXE_MB = int(PKG.get("min_exe_mb", 8))
+MAX_EXE_MB = int(PKG.get("max_exe_mb", 120))
+ADD_DATA = [str(x) for x in (PKG.get("add_data") or [])]
+REQUIRE_NONEMPTY = [str(x) for x in (PKG.get("require_nonempty") or [])]
+
+PREVIEW_LABELS = {str(k).lower(): str(v) for k, v in (CFG.get("preview_labels") or {}).items()}
 
 _BREAKING_RE = re.compile(
     r"breaking[\s-]?change|不兼容|破坏性|里程碑|\[major\]|^[a-z]+(?:\([^)]*\))?!",
@@ -134,17 +179,19 @@ def sha256_of(path: Path) -> str:
     return digest.hexdigest()
 
 
-MIN_EXE_MB = 8
-MAX_EXE_MB = 120
 SIZE_DRIFT_WARN_RATIO = 0.25
 
 
 def validate_package(exe: Path) -> list:
-    """校验安装包是否完整：体积落在合理区间、静态资源存在、与上一版体积无异常跳变。
+    """校验安装包是否完整：体积落在合理区间、必需资源存在、与上一版体积无异常跳变。
     返回问题列表，空列表表示通过（体积跳变只提示，不算失败）。"""
     problems = []
-    if not STATIC_DIR.exists() or not any(STATIC_DIR.iterdir()):
-        problems.append(f"前端静态资源目录为空: {STATIC_DIR}")
+    for rel in REQUIRE_NONEMPTY:
+        path = ROOT / rel
+        if not path.exists():
+            problems.append(f"缺少必需资源: {path}")
+        elif path.is_dir() and not any(path.iterdir()):
+            problems.append(f"资源目录为空: {path}")
 
     size = exe.stat().st_size
     mb = size / 1024 / 1024
@@ -170,21 +217,18 @@ def validate_package(exe: Path) -> list:
             word = "增大" if drift > 0 else "缩小"
             print(
                 f"[!] 安装包体积较上一版{word} {abs(drift) * 100:.0f}%"
-                f"（{prev_size / 1024 / 1024:.1f} MB → {mb:.1f} MB），请确认 static/ 资源是否完整"
+                f"（{prev_size / 1024 / 1024:.1f} MB → {mb:.1f} MB），请确认资源是否完整"
             )
     return problems
 
 
-EXE_NAME = "chuanzhitiao.exe"
-
-
-def exe_path_of(version: str) -> Path:
-    """安装包固定名，不带版本号。替换逻辑沿用用户手里的旧文件名，
-    带版本号会让升级后文件名长期与实际版本不符。版本信息只在 tag 与 update.json 里。"""
+def exe_path_of() -> Path:
+    """安装包固定名，不带版本号。带版本号会让升级后文件名长期与实际版本不符，
+    版本信息只在 tag 与 update.json 里。"""
     return OUTPUT_DIR / EXE_NAME
 
 
-_PREVIEW_LINE_RE = re.compile(r"^!\[预览\]\(pic/[^)]*\)$", re.IGNORECASE | re.MULTILINE)
+_PREVIEW_LINE_RE = re.compile(r"^!\[[^\]]*\]\(pic/[^)]*\)$", re.IGNORECASE | re.MULTILINE)
 _PREVIEW_START = "<!-- preview:start -->"
 _PREVIEW_END = "<!-- preview:end -->"
 _IMAGE_SUFFIXES = {".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp"}
@@ -195,7 +239,7 @@ def _natural_key(name: str):
     return [int(part) if part.isdigit() else part.lower() for part in re.split(r"(\d+)", name)]
 
 
-def collect_preview_images() -> list[str]:
+def collect_preview_images() -> list:
     if not PIC_DIR.exists():
         return []
     images = [p for p in PIC_DIR.iterdir() if p.is_file() and p.suffix.lower() in _IMAGE_SUFFIXES]
@@ -203,7 +247,12 @@ def collect_preview_images() -> list[str]:
     return [p.name for p in images]
 
 
-def sync_readme_previews() -> tuple[bool, str]:
+def _preview_line(name: str) -> str:
+    label = PREVIEW_LABELS.get(name.lower(), "预览")
+    return f"![{label}](pic/{name})"
+
+
+def sync_readme_previews() -> tuple:
     """把 README 的预览图列表同步为 pic/ 目录里的实际图片，返回 (是否有改动, 说明)。"""
     if not README_FILE.exists():
         return False, f"未找到 {README_FILE.name}，跳过预览图同步"
@@ -211,7 +260,7 @@ def sync_readme_previews() -> tuple[bool, str]:
     if not names:
         return False, f"{PIC_DIR.name}/ 中没有图片，跳过预览图同步"
 
-    block = "\n".join(f"![预览](pic/{name})" for name in names)
+    block = "\n".join(_preview_line(name) for name in names)
     text = README_FILE.read_text(encoding="utf-8")
 
     if _PREVIEW_START in text and _PREVIEW_END in text:
@@ -231,10 +280,11 @@ def sync_readme_previews() -> tuple[bool, str]:
 
 
 def capture_previews() -> int:
-    """调用 tools/capture_previews.py 自动截图，覆盖 pic/ 下的预览图，返回进程返回码。"""
+    """调用 tools/capture_previews.py 自动截图，覆盖 pic/ 下的预览图，返回进程返回码。
+    项目没有该脚本时返回非 0，调用方只警告、沿用现有图片，不阻断发布。"""
     script = ROOT / "tools" / "capture_previews.py"
     if not script.exists():
-        print(f"[X] 找不到截图脚本: {script}")
+        print(f"[!] 未找到截图脚本 {script.name}，跳过自动截图")
         return 1
     print("[*] 自动截取预览图...")
     return subprocess.run([sys.executable, str(script)], cwd=str(ROOT)).returncode
@@ -286,7 +336,7 @@ def prune_output_dir(keep: Path | None = None) -> None:
     if not OUTPUT_DIR.exists():
         return
     removed = 0
-    for f in sorted(OUTPUT_DIR.glob("chuanzhitiao*.exe")):
+    for f in sorted(OUTPUT_DIR.glob("*.exe")):
         if keep is not None and f.resolve() == keep.resolve():
             continue
         try:
@@ -303,26 +353,40 @@ def prune_output_dir(keep: Path | None = None) -> None:
         pass
 
 
+def _add_data_args() -> list:
+    """把配置里的 add_data 展开成 PyInstaller 参数：文件落到打包根，目录整体落成同名子目录。"""
+    args = []
+    for rel in ADD_DATA:
+        path = ROOT / rel
+        if not path.exists():
+            print(f"[!] add_data 源不存在，已跳过: {path}")
+            continue
+        dest = "." if path.is_file() else path.name
+        args += ["--add-data", f"{path};{dest}"]
+    return args
+
+
 def build_exe(version: str) -> int:
-    """用 PyInstaller 打包出 output/chuanzhitiao.exe，返回进程返回码。"""
+    """用 PyInstaller 打包出 output/<exe_name>，返回进程返回码。"""
     if not SCRIPT.exists():
         print(f"[X] 找不到源文件: {SCRIPT}")
         return 1
-    if not ICON.exists():
+    if ICON is not None and not ICON.exists():
         print(f"[X] 找不到图标文件: {ICON}")
         return 1
 
-    name = EXE_NAME[:-4]
+    name = EXE_NAME[:-4] if EXE_NAME.lower().endswith(".exe") else EXE_NAME
     cmd = [
         sys.executable, "-m", "PyInstaller",
         "--noconfirm",
         "--clean",
         "--onefile",
         "--windowed",
-        "--icon", str(ICON),
-        "--add-data", f"{ICON};.",
-        "--add-data", f"{VERSION_FILE};.",
-        "--add-data", f"{STATIC_DIR};static",
+    ]
+    if ICON is not None:
+        cmd += ["--icon", str(ICON)]
+    cmd += _add_data_args()
+    cmd += [
         "--name", name,
         "--distpath", str(OUTPUT_DIR),
         "--workpath", str(BUILD_DIR),
@@ -544,8 +608,8 @@ def github_request(method: str, path: str, token: str, timeout=60, **kwargs):
     headers = kwargs.pop("headers", {})
     headers.setdefault("Authorization", f"Bearer {token}")
     headers.setdefault("Accept", "application/vnd.github+json")
-    headers.setdefault("User-Agent", "chuanzhitiao-release")
-    return requests.request(method, f"{GITHUB_API}{path}", headers=headers, timeout=timeout, **kwargs)
+    headers.setdefault("User-Agent", f"{GITHUB_REPO}-release")
+    return requests.request(method, f"{GH_API_BASE}{path}", headers=headers, timeout=timeout, **kwargs)
 
 
 def github_ensure_ok(resp, action: str) -> None:
@@ -646,13 +710,13 @@ def push_refs_to_github(token: str, version: str, tag_sha: str) -> bool:
         auth = base64.b64encode(f"x-access-token:{token}".encode()).decode()
         return run_git([
             "-c", f"http.extraheader=Authorization: Basic {auth}",
-            "push", GITHUB_REMOTE_URL, *refs,
+            "push", GH_REMOTE_URL, *refs,
         ])
 
     result = do_push()
     if result.returncode != 0 and "already exists" in (result.stderr or "").lower():
         # 远端 tag 已存在：指向同一提交就视为成功；否则删掉 ref 再推一次。
-        remote = run_git(["ls-remote", GITHUB_REMOTE_URL, tag_ref])
+        remote = run_git(["ls-remote", GH_REMOTE_URL, tag_ref])
         remote_sha = remote.stdout.split()[0] if remote.returncode == 0 and remote.stdout.strip() else ""
         if remote_sha and remote_sha in (tag_sha, local_tag.stdout.strip()):
             print(f"[OK] GitHub 已有 {tag}（指向同一提交），无需重推")
@@ -695,12 +759,12 @@ def upload_github_asset(token: str, release_id, exe: Path) -> dict:
     print(f"[*] 正在上传 {exe.name} 到 GitHub（{exe.stat().st_size / 1024 / 1024:.1f} MB）...")
     with open(exe, "rb") as f:
         resp = requests.post(
-            f"{GITHUB_UPLOAD_API}/releases/{release_id}/assets",
+            f"{GH_UPLOAD_BASE}/releases/{release_id}/assets",
             params={"name": exe.name},
             headers={
                 "Authorization": f"Bearer {token}",
                 "Accept": "application/vnd.github+json",
-                "User-Agent": "chuanzhitiao-release",
+                "User-Agent": f"{GITHUB_REPO}-release",
                 "Content-Type": "application/octet-stream",
             },
             data=f,
@@ -729,6 +793,9 @@ def github_publish(token: str, version: str, notes: str, exe: Path, target_sha: 
                    keep: int, prune: bool = True) -> bool:
     """把安装包同步到 GitHub 镜像仓库。GitHub 只是备用下载渠道，
     任何失败都只警告、不阻断 Gitee 发布。"""
+    if not GITHUB_ENABLED:
+        print("[!] release.toml 未配置 [github]，跳过 GitHub 同步")
+        return False
     if not token:
         print(f"[!] 未检测到 GitHub Token，跳过 GitHub 同步（{GITHUB_TOKEN_FILE.name} 或环境变量 GITHUB_TOKEN）")
         return False
@@ -753,7 +820,7 @@ def github_publish(token: str, version: str, notes: str, exe: Path, target_sha: 
         retry_network("上传 GitHub 安装包",
                       lambda: upload_github_asset(token, release.get("id"), exe))
 
-        url = f"{GITHUB_RELEASE_PAGE}/download/{tag}/{exe.name}"
+        url = f"{GH_RELEASE_PAGE}/download/{tag}/{exe.name}"
         verified = False
         for _ in range(3):
             if verify_download(url, exe.stat().st_size):
@@ -816,6 +883,9 @@ def download_file(url: str, dest: Path) -> bool:
 def run_github_only(args) -> int:
     """只把 update.json 描述的版本补发到 GitHub：补历史版本、或 GitHub 同步失败后重试。
     不碰 Gitee、不碰 Git，也不清理 GitHub 上的其他 Release。"""
+    if not GITHUB_ENABLED:
+        print("[X] release.toml 未配置 [github]，--github-only 无意义")
+        return 1
     if not MANIFEST_FILE.exists():
         print(f"[X] 找不到 {MANIFEST_FILE.name}")
         return 1
@@ -844,7 +914,7 @@ def run_github_only(args) -> int:
     target = gitee_tag_sha(tag)
     if not github_publish(token, version, notes, exe, target, args.keep, prune=False):
         return 1
-    print(f"[OK] GitHub Release 已就绪: {GITHUB_RELEASE_PAGE}/tag/{tag}")
+    print(f"[OK] GitHub Release 已就绪: {GH_RELEASE_PAGE}/tag/{tag}")
     return 0
 
 
@@ -987,7 +1057,7 @@ def git_publish(version: str, skip_git: bool) -> bool:
 
 
 def parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="发布 传纸条 新版本到 Gitee（版本号自动递增）")
+    parser = argparse.ArgumentParser(description=f"发布 {APP_NAME} 新版本到 Gitee（版本号自动递增）")
     parser.add_argument("--bump", choices=["major", "minor", "patch"], help="强制指定递增类型（默认自动判定）")
     parser.add_argument("--version", help="强制指定版本号（如 1.2.0，仅特殊场景使用）")
     parser.add_argument("--no-build", action="store_true", help="跳过打包，直接发布 output 目录中已有的 exe")
@@ -996,7 +1066,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--notes-file", help="从文件读取发布说明")
     parser.add_argument("--token", help="Gitee 私人令牌")
     parser.add_argument("--github-token", help="GitHub 私人令牌（默认读 .github_token / GITHUB_TOKEN）")
-    parser.add_argument("--no-github", action="store_true", help="只发 Gitee，不同步 GitHub 镜像")
+    parser.add_argument("--no-github", "--skip-github", dest="no_github", action="store_true",
+                        help="只发 Gitee，不同步 GitHub 镜像")
     parser.add_argument("--github-only", action="store_true",
                         help="按 update.json 把当前版本补发到 GitHub（补历史版本或同步失败后重试）")
     parser.add_argument("--keep", type=int, default=1, help="发布后保留最新的 Release 与 tag 数量（默认 1）")
@@ -1044,7 +1115,7 @@ def resolve_version(args) -> tuple:
     return version, f"版本递增 {base} → {version}（{part}：{reason}）", alt
 
 
-def confirm_version(version: str, alt: tuple = None) -> tuple:
+def confirm_version(version: str, alt: tuple | None = None) -> tuple:
     """发布前确认版本号，直接回车即确认当前版本。返回 (是否继续, 最终版本号)。
     有备选 minor 时输入 m 改按 minor，回车仍是 patch。"""
     if alt:
@@ -1075,7 +1146,7 @@ def main() -> int:
         return run_github_only(args)
 
     version, version_reason, alt = resolve_version(args)
-    exe = exe_path_of(version)
+    exe = exe_path_of()
 
     print(f"[*] {version_reason}")
 
@@ -1087,7 +1158,7 @@ def main() -> int:
             return 1
         if chosen != version:
             version = chosen
-            exe = exe_path_of(version)
+            exe = exe_path_of()
             print(f"[*] 改按 minor 递增，版本号 v{version}")
 
     if args.dry_run:
@@ -1097,7 +1168,10 @@ def main() -> int:
         print(f"  安装包: {exe.name}（{'已存在' if exe.exists() else '待构建'}）")
         print(f"  Tag:    v{version}")
         print(f"  保留:   最新 {args.keep} 个 Release 与 tag")
-        print(f"  GitHub: {'跳过（--no-github）' if args.no_github else '同步同名 Release 与安装包'}")
+        if GITHUB_ENABLED:
+            print(f"  GitHub: {'跳过（--no-github）' if args.no_github else '同步同名 Release 与安装包'}")
+        else:
+            print("  GitHub: 未配置（release.toml 无 [github] 段）")
         if alt:
             print(f"  提示:   「{alt[1]}」疑似新功能，如需按 minor 发布请用 --bump minor")
         print("[*] --dry-run 模式，不执行任何网络与 Git 操作")
@@ -1107,7 +1181,7 @@ def main() -> int:
         old_version = read_version()
         if version != old_version:
             write_version(version)
-        rc = build_exe(version)
+        rc = build_exe()
         if rc != 0:
             if version != old_version:
                 write_version(old_version)
@@ -1121,7 +1195,7 @@ def main() -> int:
 
     if not exe.exists():
         print(f"[X] 找不到安装包: {exe}")
-        print(f"    请去掉 --no-build 让脚本自动打包，或先执行: python release.py --pack-only")
+        print(f"    请去掉 --no-build 让脚本自动打包，或先执行: python tools\\release.py --pack-only")
         return 1
 
     problems = validate_package(exe)
@@ -1161,15 +1235,12 @@ def main() -> int:
     print(f"  Tag:    {tag}")
     print(f"  下载:   {download_url}")
     print(f"  保留:   最新 {args.keep} 个 Release 与 tag")
-    print(f"  GitHub: {'跳过（--no-github）' if args.no_github else GITHUB_RELEASE_PAGE}")
+    if GITHUB_ENABLED:
+        print(f"  GitHub: {'跳过（--no-github）' if args.no_github else GH_RELEASE_PAGE}")
     print()
 
-    if args.dry_run:
-        print("[*] --dry-run 模式，不执行任何网络与 Git 操作")
-        return 0
-
     token = load_token(args.token)
-    gh_token = "" if args.no_github else load_github_token(args.github_token)
+    gh_token = "" if (args.no_github or not GITHUB_ENABLED) else load_github_token(args.github_token)
     verified = False
 
     try:
@@ -1224,16 +1295,16 @@ def main() -> int:
         sync_local_tags()
 
     github_ok = False
-    if not args.no_github:
+    if not args.no_github and GITHUB_ENABLED:
         github_ok = github_publish(gh_token, version, notes, exe, release_sha, args.keep)
 
     print()
     print(f"[OK] 发布完成: v{version}")
     print(f"  发布页: {manifest['release_url']}")
     if github_ok:
-        print(f"  GitHub: {GITHUB_RELEASE_PAGE}/tag/{tag}")
-    elif not args.no_github:
-        print("  GitHub: 未同步（可稍后用 --no-build --skip-git 重试）")
+        print(f"  GitHub: {GH_RELEASE_PAGE}/tag/{tag}")
+    elif not args.no_github and GITHUB_ENABLED:
+        print("  GitHub: 未同步（可稍后用 --github-only 重试）")
     if not pushed:
         print(f"  待办: 提交并推送 {VERSION_FILE.name} 与 {MANIFEST_FILE.name}，客户端才能读到新清单")
     print("  客户端将在下次检查更新时（或手动点击检查）发现新版本")
@@ -1242,7 +1313,7 @@ def main() -> int:
         if not verified:
             print(f"[!] 下载校验未通过，保留本地安装包以便重试: {exe}")
         prune_output_dir(keep=exe)
-    elif not args.no_github and not github_ok:
+    elif not args.no_github and GITHUB_ENABLED and not github_ok:
         print(f"[!] GitHub 同步未完成，保留本地安装包以便重试: {exe}")
         prune_output_dir(keep=exe)
     else:
