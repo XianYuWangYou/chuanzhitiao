@@ -764,6 +764,12 @@ class SmokeTest:
         os.environ["CZT_CONFIG_DIR"] = str(d)
         try:
             czt = self.czt
+            assert czt._update_version_token({"name": "chuanzhitiao.exe"}, {"tag_name": "v9.9.9"}) == "v9.9.9", \
+                "安装包名不含版本号时应回退到发布 tag"
+            assert czt._update_version_token({"name": "chuanzhitiao-v9.9.9.exe"}, {"tag_name": "v1.0.0"}) == "chuanzhitiao-v9.9.9.exe", \
+                "安装包名自带版本号时应优先用文件名"
+            assert czt._update_version_token({"name": "chuanzhitiao.exe"}) == "", \
+                "文件名与发布信息都无法解析版本时应返回空串"
             assert czt._save_pending_update(str(new_exe), new_exe.name, "", 66), "写入待应用标记失败"
             pending = czt._load_pending_update()
             assert pending and pending["exe"] == str(new_exe), f"读取标记不符: {pending}"

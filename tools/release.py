@@ -172,8 +172,13 @@ def validate_package(exe: Path) -> list:
     return problems
 
 
+EXE_NAME = "chuanzhitiao.exe"
+
+
 def exe_path_of(version: str) -> Path:
-    return OUTPUT_DIR / f"chuanzhitiao-v{version}.exe"
+    """安装包固定名，不带版本号。替换逻辑沿用用户手里的旧文件名，
+    带版本号会让升级后文件名长期与实际版本不符。版本信息只在 tag 与 update.json 里。"""
+    return OUTPUT_DIR / EXE_NAME
 
 
 _PREVIEW_LINE_RE = re.compile(r"^!\[预览\]\(pic/[^)]*\)$", re.IGNORECASE | re.MULTILINE)
@@ -248,7 +253,7 @@ def prune_output_dir(keep: Path | None = None) -> None:
     if not OUTPUT_DIR.exists():
         return
     removed = 0
-    for f in sorted(OUTPUT_DIR.glob("chuanzhitiao-v*.exe")):
+    for f in sorted(OUTPUT_DIR.glob("chuanzhitiao*.exe")):
         if keep is not None and f.resolve() == keep.resolve():
             continue
         try:
@@ -266,7 +271,7 @@ def prune_output_dir(keep: Path | None = None) -> None:
 
 
 def build_exe(version: str) -> int:
-    """用 PyInstaller 打包出 output/chuanzhitiao-v<version>.exe，返回进程返回码。"""
+    """用 PyInstaller 打包出 output/chuanzhitiao.exe，返回进程返回码。"""
     if not SCRIPT.exists():
         print(f"[X] 找不到源文件: {SCRIPT}")
         return 1
@@ -274,7 +279,7 @@ def build_exe(version: str) -> int:
         print(f"[X] 找不到图标文件: {ICON}")
         return 1
 
-    name = f"chuanzhitiao-v{version}"
+    name = EXE_NAME[:-4]
     cmd = [
         sys.executable, "-m", "PyInstaller",
         "--noconfirm",
@@ -669,7 +674,7 @@ def run_github_only(args) -> int:
         print(f"[X] 读取清单失败：{e}")
         return 1
 
-    exe = OUTPUT_DIR / (manifest.get("file") or f"chuanzhitiao-v{version}.exe")
+    exe = OUTPUT_DIR / (manifest.get("file") or EXE_NAME)
     if not exe.exists():
         print(f"[*] 本地无安装包，从 Gitee 下载：{manifest.get('url')}")
         if not download_file(str(manifest.get("url") or ""), exe):

@@ -9611,7 +9611,7 @@ class ServerUI:
                 else:
                     logger.append(f"发现新版本 {remote_ver_str}，可在设置页检查更新", "SUCCESS")
                     self.root.after(0, lambda: self._show_update_hint(remote_ver_str))
-                    self.root.after(0, lambda: self._maybe_silent_update(exe_asset, asset_type, remote_ver_str))
+                    self.root.after(0, lambda: self._maybe_silent_update(exe_asset, asset_type, remote_ver_str, data))
             elif manual:
                 self.root.after(0, lambda: messagebox.showinfo(
                     "检查更新",
@@ -9645,18 +9645,19 @@ class ServerUI:
         message += "是否立即下载更新？"
         result = messagebox.askyesno("发现新版本", message, icon="info")
         if result:
-            self._do_update(exe_asset, asset_type)
+            self._do_update(exe_asset, asset_type, data)
         else:
-            self._maybe_silent_update(exe_asset, asset_type, remote_ver_str)
+            self._maybe_silent_update(exe_asset, asset_type, remote_ver_str, data)
     
-    def _do_update(self, exe_asset, asset_type="exe"):
+    def _do_update(self, exe_asset, asset_type="exe", data=None):
         try:
             download_url = exe_asset.get("browser_download_url", "")
             file_name = exe_asset.get("name", f"{APP_ID}.exe")
             if not download_url:
                 messagebox.showerror("下载失败", "获取下载链接失败")
                 return
-            remote_version = _parse_version(file_name)
+            version_token = _update_version_token(exe_asset, data)
+            remote_version = _parse_version(version_token or file_name)
             remote_label = _format_version(remote_version) if remote_version else file_name
             expected_sha256 = (exe_asset.get("sha256") or "").strip().lower()
             try:
@@ -9664,7 +9665,7 @@ class ServerUI:
             except (TypeError, ValueError):
                 expected_size = 0
             self._download_and_replace(download_url, file_name, remote_label, asset_type,
-                                       expected_sha256, expected_size)
+                                       expected_sha256, expected_size, version_token)
         except Exception as e:
             messagebox.showerror("更新失败", f"更新过程中出错:\n{e}")
     
@@ -9740,7 +9741,7 @@ class ServerUI:
             return extracted
         return download_path
 
-    def _download_and_replace(self, download_url, file_name, remote_label, asset_type="exe", expected_sha256="", expected_size=0):
+    def _download_and_replace(self, download_url, file_name, remote_label, asset_type="exe", expected_sha256="", expected_size=0, version_token=""):
         current_exe, target_dir, can_auto_replace = self._update_target_dir()
 
         download_window = ctk.CTkToplevel(self.root)
@@ -9773,7 +9774,7 @@ class ServerUI:
                     return
                 if current_exe and can_auto_replace:
                     self.root.after(0, lambda: self._schedule_replace(
-                        current_exe, final_exe_path, file_name, expected_sha256, expected_size))
+                        current_exe, final_exe_path, version_token or file_name, expected_sha256, expected_size))
                 else:
                     msg = "下载完成，但无法自动替换程序文件。\n\n"
                     msg += f"新版本已保存到:\n{final_exe_path}\n\n"
@@ -9793,7 +9794,7 @@ class ServerUI:
         
         threading.Thread(target=download_worker, daemon=True).start()
 
-    def _maybe_silent_update(self, exe_asset, asset_type, remote_ver_str):
+    def _maybe_silent_update(self, exe_asset, asset_type, remote_ver_str, data=None):
         """发现新版本时按设置决定是否后台静默下载。只在打包运行、程序目录可写、
         且没有同版本的待应用包时启动，避免重复下载几十 MB。
         只认「后台下载」开关：自动检查关掉后手动检查拒绝下载，也应该走静默路径。"""
@@ -9803,8 +9804,12 @@ class ServerUI:
             return
         if getattr(self, "_silent_update_busy", False):
             return
+        token = _update_version_token(exe_asset, data)
+        if not token:
+            logger.append("无法从安装包文件名识别版本号，跳过后台下载", "WARN")
+            return
         pending = _load_pending_update()
-        if pending and _parse_version(pending.get("version")) == _parse_version(_update_version_token(exe_asset)):
+        if pending and _parse_version(pending.get("version")) == _parse_version(token):
             self.root.after(0, lambda: self._set_status_text("新版本已下载，重启后生效"))
             return
         current_exe, _, can_auto_replace = self._update_target_dir()
@@ -9812,13 +9817,10 @@ class ServerUI:
             return
         if not (exe_asset.get("browser_download_url") or ""):
             return
-        if not _update_version_token(exe_asset):
-            logger.append("无法从安装包文件名识别版本号，跳过后台下载", "WARN")
-            return
         self._silent_update_busy = True
         threading.Thread(
             target=self._silent_update_worker,
-            args=(exe_asset, asset_type, remote_ver_str),
+            args=(exe_asset, asset_type, remote_ver_str, data),
             daemon=True,
         ).start()
 
@@ -9837,7 +9839,7 @@ class ServerUI:
 
         return cb
 
-    def _silent_update_worker(self, exe_asset, asset_type, remote_ver_str):
+    def _silent_update_worker(self, exe_asset, asset_type, remote_ver_str, data=None):
         try:
             expected_sha256 = (exe_asset.get("sha256") or "").strip().lower()
             try:
@@ -9863,7 +9865,7 @@ class ServerUI:
         if final_exe_path is None:
             return
         _clear_pending_update()
-        if not _save_pending_update(final_exe_path, _update_version_token(exe_asset),
+        if not _save_pending_update(final_exe_path, _update_version_token(exe_asset, data),
                                     expected_sha256, expected_size):
             logger.append("保存待应用更新标记失败，本次不自动更新", "WARN")
             return
@@ -10122,12 +10124,21 @@ def _pending_update_path() -> Path:
     return _config_dir() / _PENDING_UPDATE_FILE
 
 
-def _update_version_token(asset_or_name):
+def _update_version_token(asset_or_name, release_data=None):
     """取一个能被 _parse_version 解析的版本字符串（通常是资源文件名）。
     不能存 _format_version 的结果：日期版本格式化后带 '-'，_parse_version 认不出来，
-    标记文件写进去，下次启动就会被当成无效标记连新包一起丢掉。"""
+    标记文件写进去，下次启动就会被当成无效标记连新包一起丢掉。
+    安装包固定名 chuanzhitiao.exe 本身不含版本，必须回退到发布 tag / 标题，
+    否则 token 为空会让整条静默更新路径被跳过。"""
     text = asset_or_name.get("name", "") if isinstance(asset_or_name, dict) else str(asset_or_name or "")
-    return text if _parse_version(text) is not None else ""
+    if _parse_version(text) is not None:
+        return text
+    if isinstance(release_data, dict):
+        for key in ("tag_name", "name"):
+            value = str(release_data.get(key) or "")
+            if value and _parse_version(value) is not None:
+                return value
+    return ""
 
 
 def _pending_version_label(pending):
