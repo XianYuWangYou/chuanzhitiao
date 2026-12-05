@@ -1,12 +1,12 @@
 {
-  "version": "1.12.3",
-  "tag": "v1.12.3",
-  "title": "v1.12.3",
-  "file": "chuanzhitiao-v1.12.3.exe",
-  "url": "https://gitee.com/xianyuwangyou/chuanzhitiao/releases/download/v1.12.3/chuanzhitiao-v1.12.3.exe",
-  "size": 28674262,
-  "sha256": "baa77b26a7c0848a2caecf27d18a5753f48ddc80be32aa2d1182af4ac8675f2b",
-  "notes": "- fix: 重新截取预览图，与最新 UI 一致\n- style: 桌面端与网页端 UI 细节统一\n- feat: 后台静默下载更新，重启后自动应用\n- fix: 头像卡片在发送框与程序外点击时也能收起\n- fix: 重新截取预览图，v1.12.2 发布时网页端两张误截为空页面",
-  "published_at": "2026-12-04",
-  "release_url": "https://gitee.com/xianyuwangyou/chuanzhitiao/releases/tag/v1.12.3"
+  "version": "1.12.4",
+  "tag": "v1.12.4",
+  "title": "v1.12.4",
+  "file": "chuanzhitiao.exe",
+  "url": "https://gitee.com/xianyuwangyou/chuanzhitiao/releases/download/v1.12.4/chuanzhitiao.exe",
+  "size": 28676037,
+  "sha256": "396b00753d538dfbc656c4ad56a68929713c3f7f9c660a352c3622946d1115e2",
+  "notes": "- refactor(release): 安装包改用固定文件名 chuanzhitiao.exe\n- feat(release): 发布时同步 GitHub 镜像 Release 与安装包\n- fix(release): 发布成功后自动清理本地安装包，避免 output 目录堆积\n- fix(release): tag 删除失败不再静默忽略，避免旧标签在远端堆积",
+  "published_at": "2026-12-05",
+  "release_url": "https://gitee.com/xianyuwangyou/chuanzhitiao/releases/tag/v1.12.4"
 }
