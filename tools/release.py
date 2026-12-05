@@ -1,12 +1,12 @@
 # ===== 本文件由同步脚本生成，请勿手改 =====
-# 通用逻辑: _shared/release/core.py（与项目仓库同级的 _shared 目录）
+# 通用逻辑: 同级共享仓库的 release/core.py（目录名不限，与项目仓库同级）
 # 项目配置: tools/release.toml
-# 更新方式: 在 _shared/release 目录执行  python sync.py
+# 更新方式: 在共享仓库的 release 目录执行  python sync.py
 # =====
 r"""发布脚本（通用核心）：一键打包并发布新版本到 Gitee，并镜像到 GitHub。
 
 > 通用核心。项目差异全部在 tools/release.toml，本文件不含任何项目名。
-> 本文件由 _shared/release/sync.py 同步到各项目的 tools/release.py，请勿手改项目里的副本。
+> 本文件由同级共享仓库的 release/sync.py 同步到各项目的 tools/release.py，请勿手改项目里的副本。
 
 流程：自动判定版本号 → 构建 → 上传安装包到新的 Gitee Release → 删除旧 Release（节省仓库空间）
 → 生成 update.json 清单 → 自动截图更新 pic/ 并同步 README 预览图 → 提交并推送清单到仓库
@@ -72,7 +72,7 @@ def _load_config() -> dict:
     if not CONFIG_FILE.exists():
         raise SystemExit(
             f"[X] 找不到项目配置: {CONFIG_FILE}\n"
-            "    请在该项目 tools/ 下创建 release.toml（模板见 _shared/release/release.toml.example）"
+            "    请在该项目 tools/ 下创建 release.toml（模板见共享仓库 release/release.toml.example）"
         )
     try:
         with open(CONFIG_FILE, "rb") as f:
