@@ -1,7 +1,7 @@
 # ===== 本文件由同步脚本生成，请勿手改 =====
-# 通用逻辑: E:\typecode\_shared\release\core.py
+# 通用逻辑: _shared/release/core.py（与项目仓库同级的 _shared 目录）
 # 项目配置: tools/release.toml
-# 更新方式: 在 E:\typecode\_shared\release 执行  python sync.py
+# 更新方式: 在 _shared/release 目录执行  python sync.py
 # =====
 r"""发布脚本（通用核心）：一键打包并发布新版本到 Gitee，并镜像到 GitHub。
 

@@ -1,7 +1,7 @@
 # 传纸条 · 项目规则（给 AI 的护栏）
 
 > 通用方法论（协作流程、注释、依赖、日志、发布语义、验证流程）见个人规则 User Rules；
-> 本文件只写项目专属事实。若 User Rules 尚未配置，源文件在 `E:\typecode\_shared\rules\user_rules.md`。
+> 本文件只写项目专属事实。若 User Rules 尚未配置，源文件在项目同级的 `_shared/rules/user_rules.md`（即 `../_shared/rules/user_rules.md`）。
 
 ## 项目定位
 
@@ -204,8 +204,8 @@ output/  build/        打包产物与中间缓存，gitignore，可随时删
 
 ### 发版脚本怎么维护（通用核心 + 项目配置）
 
-- `tools/release.py` 是**生成产物，不要手改**：通用逻辑唯一一份在 `E:\typecode\_shared\release\core.py`，项目差异全在 `tools/release.toml`（应用名 / 入口脚本 / 图标 / 产物名 / Gitee 与 GitHub 仓库 / 打包资源 / 体积上下限 / 预览图文案）。
-- **改发版流程**：改 `core.py` → 在 `E:\typecode\_shared\release` 执行 `python sync.py`（`--only chuanzhitiao` 只同步本项目，`--check` 只检查是否落后、不写文件）→ 同步后跑 `tools\release.py --dry-run` 确认版本与计划。
+- `tools/release.py` 是**生成产物，不要手改**：通用逻辑唯一一份在项目同级的 `_shared/release/core.py`（`../_shared/release/core.py`），项目差异全在 `tools/release.toml`（应用名 / 入口脚本 / 图标 / 产物名 / Gitee 与 GitHub 仓库 / 打包资源 / 体积上下限 / 预览图文案）。
+- **改发版流程**：改 `core.py` → 在项目同级的 `_shared/release` 目录（`../_shared/release`）执行 `python sync.py`（`--only chuanzhitiao` 只同步本项目，`--check` 只检查是否落后、不写文件）→ 同步后跑 `tools\release.py --dry-run` 确认版本与计划。
 - **只改本项目配置**（换图标、换仓库名、加打包资源）：只改 `tools/release.toml`，不用碰 `release.py`。
 - **新项目接入**：`projects.txt` 加一行目录名 → 按 `release.toml.example` 写 `tools/release.toml` → `python sync.py --only <名字>`。
 - `release.py` 与 `sync.py` 只用标准库，需要 Python 3.11+（`tomllib` 读 toml）。
