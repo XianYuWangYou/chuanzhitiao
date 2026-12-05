@@ -30,6 +30,8 @@ Thumbs.db
 # Release
 .gitee_token
 gitee_token
+.github_token
+github_token
 
 # Build
 build/

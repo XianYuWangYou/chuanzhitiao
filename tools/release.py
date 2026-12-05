@@ -1,7 +1,12 @@
-"""发布脚本：一键打包并发布新版本到 Gitee。
+"""发布脚本：一键打包并发布新版本到 Gitee，并同步一份到 GitHub 镜像仓库。
 
-流程：自动判定版本号 → 构建 → 上传安装包到新的 Release → 删除旧 Release（节省仓库空间）
-→ 生成 update.json 清单 → 自动截图更新 pic/ 并同步 README 预览图 → 提交并推送清单到仓库。
+流程：自动判定版本号 → 构建 → 上传安装包到新的 Gitee Release → 删除旧 Release（节省仓库空间）
+→ 生成 update.json 清单 → 自动截图更新 pic/ 并同步 README 预览图 → 提交并推送清单到仓库
+→ 在 GitHub 建同名 Release 并上传同一个安装包（失败只警告，不影响 Gitee 发布）。
+
+GitHub 只是备用下载渠道：客户端更新清单（update.json）始终指向 Gitee。Gitee 的仓库镜像
+只同步 commit 与 tag，Release 附件（exe）不在 Git 里，所以必须由本脚本单独调 GitHub API 上传。
+GitHub Release 的 tag 必须落在与 Gitee 相同的提交上，否则镜像随后推同名 tag 会因指向不同被拒。
 
 版本号由脚本自动决定，无需手动指定：读取 version.txt 的当前版本，再根据上次发布以来的
 提交记录判定递增类型。major 只认不兼容变更与架构里程碑，minor 只认标注 [minor] 或明确的
@@ -20,9 +25,13 @@
   python tools\release.py --keep 1           # 发布后只保留最新 N 个 Release（默认 1）
   python tools\release.py --keep-exe         # 发布后保留本地安装包（默认删除）
   python tools\release.py --yes              # 跳过版本号确认（自动化场景）
+  python tools\release.py --no-github        # 只发 Gitee，不同步 GitHub 镜像
+  python tools\release.py --github-only      # 只补发 GitHub（按 update.json，不打包不改 Git）
 
-Token 获取顺序：--token 参数 → 环境变量 GITEE_TOKEN → 项目根目录 .gitee_token → 交互输入。
+Gitee Token 获取顺序：--token 参数 → 环境变量 GITEE_TOKEN → 项目根目录 .gitee_token → 交互输入。
 Token 在 Gitee「设置 → 私人令牌」生成，勾选 projects 权限即可。
+GitHub Token 获取顺序：--github-token 参数 → 环境变量 GITHUB_TOKEN → 项目根目录 .github_token，
+缺失时只跳过 GitHub 同步，不阻断发布。
 """
 import argparse
 import hashlib
@@ -32,6 +41,7 @@ import re
 import shutil
 import subprocess
 import sys
+import time
 from datetime import datetime
 from pathlib import Path
 
@@ -48,6 +58,7 @@ PIC_DIR = ROOT / "pic"
 OUTPUT_DIR = ROOT / "output"
 BUILD_DIR = ROOT / "build"
 TOKEN_FILE = ROOT / ".gitee_token"
+GITHUB_TOKEN_FILE = ROOT / ".github_token"
 
 DEFAULT_VERSION = "1.0.0"
 
@@ -56,6 +67,13 @@ GITEE_REPO = "chuanzhitiao"
 GITEE_BRANCH = "main"
 API_BASE = f"https://gitee.com/api/v5/repos/{GITEE_OWNER}/{GITEE_REPO}"
 RELEASE_PAGE = f"https://gitee.com/{GITEE_OWNER}/{GITEE_REPO}/releases"
+
+GITHUB_OWNER = "XianYuWangYou"
+GITHUB_REPO = "chuanzhitiao"
+GITHUB_API = f"https://api.github.com/repos/{GITHUB_OWNER}/{GITHUB_REPO}"
+GITHUB_UPLOAD_API = f"https://uploads.github.com/repos/{GITHUB_OWNER}/{GITHUB_REPO}"
+GITHUB_RELEASE_PAGE = f"https://github.com/{GITHUB_OWNER}/{GITHUB_REPO}/releases"
+GITHUB_SYNC_WAIT_SECONDS = 180
 
 _BREAKING_RE = re.compile(
     r"breaking[\s-]?change|不兼容|破坏性|里程碑|\[major\]|^[a-z]+(?:\([^)]*\))?!",
@@ -418,6 +436,264 @@ def verify_download(url: str, expected_size: int) -> bool:
         return False
 
 
+def load_github_token(cli_token: str) -> str:
+    token = (cli_token or "").strip()
+    if not token:
+        token = (os.environ.get("GITHUB_TOKEN") or "").strip()
+    if not token and GITHUB_TOKEN_FILE.exists():
+        token = GITHUB_TOKEN_FILE.read_text(encoding="utf-8").strip()
+    return token
+
+
+def gitee_branch_sha(token: str) -> str:
+    """取 Gitee 目标分支当前指向的提交。Gitee Release 的 tag 就打在这个提交上，
+    GitHub 的 Release tag 必须落在同一个提交，否则镜像推同名 tag 时会因指向不同被拒。"""
+    try:
+        resp = api_request("GET", f"/branches/{GITEE_BRANCH}", token, timeout=20)
+        if resp.status_code == 200:
+            sha = ((resp.json() or {}).get("commit") or {}).get("sha") or ""
+            if sha:
+                return sha
+    except Exception:
+        pass
+    local = run_git(["rev-parse", "HEAD"])
+    return local.stdout.strip() if local.returncode == 0 else ""
+
+
+def github_request(method: str, path: str, token: str, timeout=60, **kwargs):
+    headers = kwargs.pop("headers", {})
+    headers.setdefault("Authorization", f"Bearer {token}")
+    headers.setdefault("Accept", "application/vnd.github+json")
+    headers.setdefault("User-Agent", "chuanzhitiao-release")
+    return requests.request(method, f"{GITHUB_API}{path}", headers=headers, timeout=timeout, **kwargs)
+
+
+def github_ensure_ok(resp, action: str) -> None:
+    if resp.status_code in (200, 201, 204):
+        return
+    detail = ""
+    try:
+        detail = (resp.json() or {}).get("message") or ""
+    except Exception:
+        detail = (resp.text or "").strip()[:300]
+    raise RuntimeError(f"{action} 失败（HTTP {resp.status_code}）：{detail}")
+
+
+def wait_github_commit(token: str, sha: str, timeout: int) -> bool:
+    """Gitee 镜像有延迟，GitHub 上还没有该提交时建 Release 会直接 422。"""
+    if not sha:
+        return True
+    deadline = time.time() + timeout
+    while True:
+        try:
+            resp = github_request("GET", f"/commits/{sha}", token, timeout=20)
+            if resp.status_code == 200:
+                return True
+        except Exception:
+            pass
+        if time.time() >= deadline:
+            return False
+        time.sleep(5)
+
+
+def list_github_releases(token: str) -> list:
+    releases = []
+    page = 1
+    while page <= 10:
+        resp = github_request("GET", "/releases", token, params={"per_page": 100, "page": page})
+        github_ensure_ok(resp, "获取 GitHub 发布列表")
+        data = resp.json()
+        if not isinstance(data, list) or not data:
+            break
+        releases.extend(data)
+        if len(data) < 100:
+            break
+        page += 1
+    return releases
+
+
+def delete_github_release(token: str, release: dict) -> None:
+    rel_id = release.get("id")
+    tag = release.get("tag_name") or ""
+    resp = github_request("DELETE", f"/releases/{rel_id}", token)
+    if resp.status_code not in (200, 204, 404):
+        github_ensure_ok(resp, f"删除 GitHub 发布 {tag}")
+    if tag:
+        # 先删 Release 再删 tag ref，顺序反过来会留下指向空 Release 的 tag。
+        try:
+            resp = github_request("DELETE", f"/git/refs/tags/{tag}", token)
+            if resp.status_code not in (200, 204, 404, 422):
+                print(f"[!] 删除 GitHub tag {tag} 失败（HTTP {resp.status_code}）")
+        except Exception as e:
+            print(f"[!] 删除 GitHub tag {tag} 失败：{e}")
+
+
+def create_github_release(token: str, version: str, notes: str, target_sha: str) -> dict:
+    payload = {
+        "tag_name": f"v{version}",
+        "name": f"v{version}",
+        "body": notes,
+        "draft": False,
+        "prerelease": False,
+    }
+    if target_sha:
+        payload["target_commitish"] = target_sha
+    resp = github_request("POST", "/releases", token, json=payload)
+    github_ensure_ok(resp, "创建 GitHub 发布")
+    data = resp.json()
+    if not isinstance(data, dict) or not data.get("id"):
+        raise RuntimeError(f"创建 GitHub 发布返回数据异常：{data}")
+    return data
+
+
+def upload_github_asset(token: str, release_id, exe: Path) -> dict:
+    print(f"[*] 正在上传 {exe.name} 到 GitHub（{exe.stat().st_size / 1024 / 1024:.1f} MB）...")
+    with open(exe, "rb") as f:
+        resp = requests.post(
+            f"{GITHUB_UPLOAD_API}/releases/{release_id}/assets",
+            params={"name": exe.name},
+            headers={
+                "Authorization": f"Bearer {token}",
+                "Accept": "application/vnd.github+json",
+                "User-Agent": "chuanzhitiao-release",
+                "Content-Type": "application/octet-stream",
+            },
+            data=f,
+            timeout=(30, 900),
+        )
+    github_ensure_ok(resp, "上传 GitHub 安装包")
+    return resp.json() if resp.text else {}
+
+
+def prune_github_releases(token: str, keep: int) -> None:
+    releases = list_github_releases(token)
+    releases.sort(key=lambda r: (r.get("created_at") or ""), reverse=True)
+    kept = 0
+    for rel in releases:
+        kept += 1
+        if kept <= keep:
+            continue
+        print(f"[*] 清理 GitHub 旧发布 {rel.get('tag_name')}（id={rel.get('id')}）")
+        try:
+            delete_github_release(token, rel)
+        except Exception as e:
+            print(f"[!] GitHub 清理失败：{e}")
+
+
+def github_publish(token: str, version: str, notes: str, exe: Path, target_sha: str,
+                   keep: int, prune: bool = True) -> bool:
+    """把安装包同步到 GitHub 镜像仓库。GitHub 只是备用下载渠道，
+    任何失败都只警告、不阻断 Gitee 发布。"""
+    if not token:
+        print(f"[!] 未检测到 GitHub Token，跳过 GitHub 同步（{GITHUB_TOKEN_FILE.name} 或环境变量 GITHUB_TOKEN）")
+        return False
+    try:
+        if not wait_github_commit(token, target_sha, GITHUB_SYNC_WAIT_SECONDS):
+            print(f"[!] GitHub 尚未镜像到提交 {target_sha[:8]}，跳过 GitHub Release")
+            print("    镜像同步后执行: python tools\\release.py --github-only")
+            return False
+
+        tag = f"v{version}"
+        for rel in list_github_releases(token):
+            if rel.get("tag_name") == tag:
+                print(f"[*] 删除 GitHub 同 Tag 的旧发布（id={rel.get('id')}）")
+                delete_github_release(token, rel)
+
+        release = create_github_release(token, version, notes, target_sha)
+        upload_github_asset(token, release.get("id"), exe)
+
+        url = f"{GITHUB_RELEASE_PAGE}/download/{tag}/{exe.name}"
+        if verify_download(url, exe.stat().st_size):
+            print("[OK] GitHub 下载地址校验通过")
+        else:
+            print("[!] GitHub 下载地址校验未通过（CDN 可能尚未生效），请稍后手动确认")
+
+        if prune:
+            prune_github_releases(token, keep)
+        return True
+    except (RuntimeError, requests.exceptions.RequestException) as e:
+        print(f"[!] GitHub 同步失败：{e}")
+        print("    可稍后执行: python tools\\release.py --github-only")
+        return False
+
+
+def sync_local_tags() -> None:
+    """远端旧 Release 与其 tag 已按 --keep 清理，本地 tag 用 --prune-tags 对齐，避免本地累积。"""
+    result = run_git(["fetch", "--tags", "--prune", "--prune-tags", "origin"])
+    if result.returncode != 0:
+        print(f"[!] 同步远端 tag 失败：{result.stderr.strip()}")
+
+
+def gitee_tag_sha(tag: str) -> str:
+    """从 Gitee 公开标签列表里取 tag 指向的提交，补发 GitHub Release 时用来对齐 tag。"""
+    try:
+        resp = requests.get(f"{API_BASE}/tags", params={"per_page": 100}, timeout=20)
+        if resp.status_code == 200:
+            for item in resp.json() or []:
+                if item.get("name") == tag:
+                    return (item.get("commit") or {}).get("sha") or ""
+    except Exception:
+        pass
+    return ""
+
+
+def download_file(url: str, dest: Path) -> bool:
+    try:
+        with requests.get(url, stream=True, timeout=(30, 600)) as resp:
+            if resp.status_code != 200:
+                print(f"[X] 下载失败（HTTP {resp.status_code}）：{url}")
+                return False
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            tmp = dest.with_suffix(dest.suffix + ".part")
+            with open(tmp, "wb") as f:
+                for chunk in resp.iter_content(1024 * 256):
+                    if chunk:
+                        f.write(chunk)
+            os.replace(tmp, dest)
+        return True
+    except Exception as e:
+        print(f"[X] 下载失败：{e}")
+        return False
+
+
+def run_github_only(args) -> int:
+    """只把 update.json 描述的版本补发到 GitHub：补历史版本、或 GitHub 同步失败后重试。
+    不碰 Gitee、不碰 Git，也不清理 GitHub 上的其他 Release。"""
+    if not MANIFEST_FILE.exists():
+        print(f"[X] 找不到 {MANIFEST_FILE.name}")
+        return 1
+    try:
+        manifest = json.loads(MANIFEST_FILE.read_text(encoding="utf-8"))
+        version = normalize_version(str(manifest.get("version") or ""))
+    except (OSError, ValueError) as e:
+        print(f"[X] 读取清单失败：{e}")
+        return 1
+
+    exe = OUTPUT_DIR / (manifest.get("file") or f"chuanzhitiao-v{version}.exe")
+    if not exe.exists():
+        print(f"[*] 本地无安装包，从 Gitee 下载：{manifest.get('url')}")
+        if not download_file(str(manifest.get("url") or ""), exe):
+            return 1
+
+    expected = (manifest.get("sha256") or "").strip().lower()
+    if expected and sha256_of(exe).lower() != expected:
+        print("[X] 安装包 SHA256 与清单不一致，已中止（删掉该文件后重试）")
+        return 1
+    print(f"[OK] 安装包校验通过: {exe.name}（{exe.stat().st_size / 1024 / 1024:.1f} MB）")
+
+    token = load_github_token(args.github_token)
+    notes = (args.notes or "").strip() or (manifest.get("notes") or "")
+    tag = f"v{version}"
+    target = gitee_tag_sha(tag)
+    if target and not wait_github_commit(token, target, GITHUB_SYNC_WAIT_SECONDS):
+        print(f"[X] GitHub 尚未镜像到提交 {target[:8]}，等镜像同步后重试")
+        return 1
+    if not github_publish(token, version, notes, exe, target, args.keep, prune=False):
+        return 1
+    print(f"[OK] GitHub Release 已就绪: {GITHUB_RELEASE_PAGE}/tag/{tag}")
+    return 0
+
+
 def write_manifest(version: str, exe: Path, download_url: str, notes: str) -> dict:
     manifest = {
         "version": version,
@@ -565,6 +841,10 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--notes", help="发布说明（默认取上次发布以来的提交记录）")
     parser.add_argument("--notes-file", help="从文件读取发布说明")
     parser.add_argument("--token", help="Gitee 私人令牌")
+    parser.add_argument("--github-token", help="GitHub 私人令牌（默认读 .github_token / GITHUB_TOKEN）")
+    parser.add_argument("--no-github", action="store_true", help="只发 Gitee，不同步 GitHub 镜像")
+    parser.add_argument("--github-only", action="store_true",
+                        help="按 update.json 把当前版本补发到 GitHub（补历史版本或同步失败后重试）")
     parser.add_argument("--keep", type=int, default=1, help="发布后保留最新的 Release 数量（默认 1）")
     parser.add_argument("--keep-exe", action="store_true", help="发布成功后保留本地安装包（默认删除，避免 output 目录堆积）")
     parser.add_argument("--skip-git", action="store_true", help="不自动提交推送 version.txt / update.json")
@@ -637,6 +917,8 @@ def main() -> int:
     if args.pack_only and args.no_build:
         print("[X] --pack-only 与 --no-build 不能同时使用")
         return 1
+    if args.github_only:
+        return run_github_only(args)
 
     version, version_reason, alt = resolve_version(args)
     exe = exe_path_of(version)
@@ -661,6 +943,7 @@ def main() -> int:
         print(f"  安装包: {exe.name}（{'已存在' if exe.exists() else '待构建'}）")
         print(f"  Tag:    v{version}")
         print(f"  保留:   最新 {args.keep} 个 Release")
+        print(f"  GitHub: {'跳过（--no-github）' if args.no_github else '同步同名 Release 与安装包'}")
         if alt:
             print(f"  提示:   「{alt[1]}」疑似新功能，如需按 minor 发布请用 --bump minor")
         print("[*] --dry-run 模式，不执行任何网络与 Git 操作")
@@ -724,6 +1007,7 @@ def main() -> int:
     print(f"  Tag:    {tag}")
     print(f"  下载:   {download_url}")
     print(f"  保留:   最新 {args.keep} 个 Release")
+    print(f"  GitHub: {'跳过（--no-github）' if args.no_github else GITHUB_RELEASE_PAGE}")
     print()
 
     if args.dry_run:
@@ -731,12 +1015,16 @@ def main() -> int:
         return 0
 
     token = load_token(args.token)
+    gh_token = "" if args.no_github else load_github_token(args.github_token)
     verified = False
 
     try:
         user = verify_token(token)
         if user:
             print(f"[OK] Token 校验通过（{user}）")
+
+        # tag 会打在分支当前提交上，先记下这个 SHA 供 GitHub 复用，保证两边 tag 指向一致。
+        release_sha = gitee_branch_sha(token)
 
         existing = [r for r in list_releases(token) if r.get("tag_name") == tag]
         for rel in existing:
@@ -775,21 +1063,33 @@ def main() -> int:
     print(f"[OK] 已生成 {MANIFEST_FILE.name}（版本 {manifest['version']}）")
 
     pushed = git_publish(version, args.skip_git)
+    if pushed:
+        sync_local_tags()
+
+    github_ok = False
+    if not args.no_github:
+        github_ok = github_publish(gh_token, version, notes, exe, release_sha, args.keep)
 
     print()
     print(f"[OK] 发布完成: v{version}")
     print(f"  发布页: {manifest['release_url']}")
+    if github_ok:
+        print(f"  GitHub: {GITHUB_RELEASE_PAGE}/tag/{tag}")
+    elif not args.no_github:
+        print("  GitHub: 未同步（可稍后用 --no-build --skip-git 重试）")
     if not pushed:
         print(f"  待办: 提交并推送 {VERSION_FILE.name} 与 {MANIFEST_FILE.name}，客户端才能读到新清单")
     print("  客户端将在下次检查更新时（或手动点击检查）发现新版本")
 
-    if args.keep_exe:
+    if args.keep_exe or not verified:
+        if not verified:
+            print(f"[!] 下载校验未通过，保留本地安装包以便重试: {exe}")
         prune_output_dir(keep=exe)
-    elif verified:
-        prune_output_dir()
+    elif not args.no_github and not github_ok:
+        print(f"[!] GitHub 同步未完成，保留本地安装包以便重试: {exe}")
+        prune_output_dir(keep=exe)
     else:
-        print(f"[!] 下载校验未通过，保留本地安装包以便重试: {exe}")
-        prune_output_dir(keep=exe)
+        prune_output_dir()
     return 0
 
 

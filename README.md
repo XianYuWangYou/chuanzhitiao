@@ -15,6 +15,7 @@
 ## 下载与运行
 
 - **直接使用**：下载 [Releases](https://gitee.com/xianyuwangyou/chuanzhitiao/releases) 中的 exe，双击即用，仅支持 Windows 10/11，无需安装 Python
+- **GitHub 镜像**：[GitHub Releases](https://github.com/XianYuWangYou/chuanzhitiao/releases) 与 Gitee 同步，Gitee 打不开时可用（国内速度较慢）
 - **源码运行**：需 Python 3.10+
 
 ```bash
