@@ -6,7 +6,8 @@
 
 GitHub 只是备用下载渠道：客户端更新清单（update.json）始终指向 Gitee。Gitee 的仓库镜像
 只同步 commit 与 tag，Release 附件（exe）不在 Git 里，所以必须由本脚本单独调 GitHub API 上传。
-GitHub Release 的 tag 必须落在与 Gitee 相同的提交上，否则镜像随后推同名 tag 会因指向不同被拒。
+镜像同步有延迟且不可控，因此分支与版本 tag 由脚本用 token 直推 GitHub，再建 Release；
+直推失败才退回等镜像，避免整个 GitHub 段被延迟拖死。
 
 版本号由脚本自动决定，无需手动指定：读取 version.txt 的当前版本，再根据上次发布以来的
 提交记录判定递增类型。major 只认不兼容变更与架构里程碑，minor 只认标注 [minor] 或明确的
@@ -34,6 +35,7 @@ GitHub Token 获取顺序：--github-token 参数 → 环境变量 GITHUB_TOKEN 
 缺失时只跳过 GitHub 同步，不阻断发布。
 """
 import argparse
+import base64
 import hashlib
 import json
 import os
@@ -73,6 +75,7 @@ GITHUB_REPO = "chuanzhitiao"
 GITHUB_API = f"https://api.github.com/repos/{GITHUB_OWNER}/{GITHUB_REPO}"
 GITHUB_UPLOAD_API = f"https://uploads.github.com/repos/{GITHUB_OWNER}/{GITHUB_REPO}"
 GITHUB_RELEASE_PAGE = f"https://github.com/{GITHUB_OWNER}/{GITHUB_REPO}/releases"
+GITHUB_REMOTE_URL = f"https://github.com/{GITHUB_OWNER}/{GITHUB_REPO}.git"
 GITHUB_SYNC_WAIT_SECONDS = 180
 
 _BREAKING_RE = re.compile(
@@ -247,6 +250,36 @@ def cleanup_build_artifacts() -> None:
             pass
 
 
+def acquire_build_lock(timeout: int = 600) -> bool:
+    """同一台机器并行跑两次发布时 PyInstaller 共用 build/：先完成的那个清理掉整个目录，
+    后启动的那个在 Analysis 阶段就 FileNotFoundError（报 base_library.zip 缺失），
+    看起来像打包坏了。用独占创建锁文件串行化，让第二个进程老实等着。"""
+    BUILD_DIR.mkdir(parents=True, exist_ok=True)
+    lock = BUILD_DIR / ".lock"
+    deadline = time.time() + timeout
+    waited = False
+    while True:
+        try:
+            fd = os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+            os.close(fd)
+            return True
+        except FileExistsError:
+            if not waited:
+                print("[*] 检测到另一个发布进程正在打包，等待锁 ...")
+                waited = True
+            if time.time() >= deadline:
+                print(f"[!] 等待打包锁超时：{lock}（确认无其他发布进程后可手动删除该文件）")
+                return False
+            time.sleep(2)
+
+
+def release_build_lock() -> None:
+    try:
+        (BUILD_DIR / ".lock").unlink()
+    except OSError:
+        pass
+
+
 def prune_output_dir(keep: Path | None = None) -> None:
     """清理 output 目录里的历史安装包，keep 指定的文件保留。
     安装包上传到 Release 后本地已无保留价值，留着只会白占磁盘。"""
@@ -297,9 +330,15 @@ def build_exe(version: str) -> int:
         str(SCRIPT),
     ]
     print("[*] 执行:", " ".join(f'"{c}"' if " " in c else c for c in cmd))
-    rc = subprocess.run(cmd).returncode
-    if rc == 0:
-        cleanup_build_artifacts()
+    if not acquire_build_lock():
+        return 1
+    try:
+        rc = subprocess.run(cmd).returncode
+        if rc == 0:
+            # 清理必须在锁内完成：先放锁再删 build/，下一个进程可能刚建好目录就被删。
+            cleanup_build_artifacts()
+    finally:
+        release_build_lock()
     return rc
 
 
@@ -379,6 +418,29 @@ def list_releases(token: str) -> list:
     return releases
 
 
+def _drop_local_tag(tag: str) -> None:
+    run_git(["tag", "-d", tag])
+
+
+def delete_gitee_tag(token: str, tag: str) -> bool:
+    """删远端 tag：先走 API，接口不可靠时退回删远端 ref。
+    只调 API 时 Gitee 偶发 404 而 tag 实际仍在，旧 tag 就这样一路累积。"""
+    try:
+        resp = api_request("DELETE", f"/tags/{tag}", token)
+        if resp.status_code in (200, 201, 204):
+            _drop_local_tag(tag)
+            return True
+    except Exception:
+        pass
+    result = run_git(["push", "origin", "--delete", tag])
+    combined = (result.stdout + result.stderr).lower()
+    if result.returncode == 0 or "remote ref does not exist" in combined or "不存在" in combined:
+        _drop_local_tag(tag)
+        return True
+    print(f"[!] 删除 tag {tag} 失败：{(result.stderr or result.stdout).strip()}，可手动执行: git push origin --delete {tag}")
+    return False
+
+
 def delete_release(token: str, release: dict) -> None:
     rel_id = release.get("id")
     tag = release.get("tag_name") or ""
@@ -386,14 +448,27 @@ def delete_release(token: str, release: dict) -> None:
     if resp.status_code not in (200, 201, 204, 404):
         ensure_ok(resp, f"删除发布 {tag}")
     if tag:
-        # Gitee 的 tag 删除接口偶尔返回 4xx（如已随 Release 一并删除），不能静默忽略：
-        # 之前这里 except 吞掉异常，旧 tag 在远端一路累积却没有任何提示。
-        try:
-            resp = api_request("DELETE", f"/tags/{tag}", token)
-            if resp.status_code not in (200, 201, 204, 404):
-                print(f"[!] 删除 tag {tag} 失败（HTTP {resp.status_code}），可手动执行: git push origin --delete {tag}")
-        except Exception as e:
-            print(f"[!] 删除 tag {tag} 失败：{e}，可手动执行: git push origin --delete {tag}")
+        delete_gitee_tag(token, tag)
+
+
+def prune_gitee_tags(token: str, keep_tags: set) -> None:
+    """删除保留集合之外的 v* tag。Release 附件删了、tag 还留着的话，
+    tag 会随每次发版无限累积，也让本地 fetch 越来越慢。"""
+    try:
+        resp = api_request("GET", "/tags", token, params={"per_page": 100})
+        if resp.status_code != 200:
+            return
+        items = resp.json()
+    except Exception:
+        return
+    if not isinstance(items, list):
+        return
+    for item in items:
+        name = (item or {}).get("name") or ""
+        if not name or name in keep_tags or not re.match(r"v\d", name):
+            continue
+        print(f"[*] 清理多余 tag {name}")
+        delete_gitee_tag(token, name)
 
 
 def create_release(token: str, version: str, notes: str) -> dict:
@@ -533,17 +608,82 @@ def delete_github_release(token: str, release: dict) -> None:
             print(f"[!] 删除 GitHub tag {tag} 失败：{e}")
 
 
-def create_github_release(token: str, version: str, notes: str, target_sha: str) -> dict:
+def retry_network(action: str, fn, attempts: int = 3, delay: int = 5):
+    """网络抖动（连接重置、超时）重试几次，避免一次失败就要人工 --github-only 补救。
+    只包住幂等或可安全重入的调用，不做通用兜底。"""
+    last_error = None
+    for index in range(1, attempts + 1):
+        try:
+            return fn()
+        except (requests.exceptions.RequestException, RuntimeError) as e:
+            last_error = e
+            if index < attempts:
+                print(f"[!] {action}失败（第 {index}/{attempts} 次）：{e}，{delay}s 后重试")
+                time.sleep(delay)
+    raise last_error
+
+
+def push_refs_to_github(token: str, version: str, tag_sha: str) -> bool:
+    """直接把分支与版本 tag 推到 GitHub，不等 Gitee 的异步镜像。
+    镜像延迟不可控（实测曾超过 180 秒的等待上限），等不到就只能跳过，发布链路因此断掉。"""
+    if not token:
+        return False
+    branch = run_git(["rev-parse", "--abbrev-ref", "HEAD"]).stdout.strip()
+    if not branch or branch == "HEAD":
+        branch = GITEE_BRANCH
+    tag = f"v{version}"
+    tag_ref = f"refs/tags/{tag}"
+    refs = [f"HEAD:refs/heads/{branch}"]
+    local_tag = run_git(["rev-parse", tag_ref])
+    if local_tag.returncode == 0 and local_tag.stdout.strip():
+        # 优先推本地 tag ref：Gitee 上是 annotated tag，只有推同一个对象两边 ref 才完全一致。
+        refs.append(f"{tag_ref}:{tag_ref}")
+    elif tag_sha:
+        # 本地没有该 tag 时用提交号直推，--github-only 场景下可保持本地仓库只读。
+        refs.append(f"{tag_sha}:{tag_ref}")
+
+    def do_push():
+        auth = base64.b64encode(f"x-access-token:{token}".encode()).decode()
+        return run_git([
+            "-c", f"http.extraheader=Authorization: Basic {auth}",
+            "push", GITHUB_REMOTE_URL, *refs,
+        ])
+
+    result = do_push()
+    if result.returncode != 0 and "already exists" in (result.stderr or "").lower():
+        # 远端 tag 已存在：指向同一提交就视为成功；否则删掉 ref 再推一次。
+        remote = run_git(["ls-remote", GITHUB_REMOTE_URL, tag_ref])
+        remote_sha = remote.stdout.split()[0] if remote.returncode == 0 and remote.stdout.strip() else ""
+        if remote_sha and remote_sha in (tag_sha, local_tag.stdout.strip()):
+            print(f"[OK] GitHub 已有 {tag}（指向同一提交），无需重推")
+            return True
+        resp = github_request("DELETE", f"/git/refs/tags/{tag}", token)
+        if resp.status_code in (200, 204, 404):
+            result = do_push()
+    if result.returncode != 0:
+        print(f"[!] 推送 GitHub 失败：{(result.stderr or result.stdout).strip()}")
+        return False
+    print(f"[OK] 已推送 {branch} 与 {tag} 到 GitHub")
+    return True
+
+
+def create_github_release(token: str, version: str, notes: str) -> dict:
+    """tag 由 push_refs_to_github 先行推上去，这里不再传 target_commitish：
+    tag 已存在时再给该参数，GitHub 会返回 HTTP 500。"""
+    tag = f"v{version}"
     payload = {
-        "tag_name": f"v{version}",
-        "name": f"v{version}",
+        "tag_name": tag,
+        "name": tag,
         "body": notes,
         "draft": False,
         "prerelease": False,
     }
-    if target_sha:
-        payload["target_commitish"] = target_sha
     resp = github_request("POST", "/releases", token, json=payload)
+    if resp.status_code == 422:
+        # 重试或补发时该 tag 上可能已有 Release，复用而不是让整条链路断掉。
+        for rel in list_github_releases(token):
+            if rel.get("tag_name") == tag:
+                return rel
     github_ensure_ok(resp, "创建 GitHub 发布")
     data = resp.json()
     if not isinstance(data, dict) or not data.get("id"):
@@ -592,23 +732,35 @@ def github_publish(token: str, version: str, notes: str, exe: Path, target_sha: 
     if not token:
         print(f"[!] 未检测到 GitHub Token，跳过 GitHub 同步（{GITHUB_TOKEN_FILE.name} 或环境变量 GITHUB_TOKEN）")
         return False
+    tag = f"v{version}"
     try:
-        if not wait_github_commit(token, target_sha, GITHUB_SYNC_WAIT_SECONDS):
-            print(f"[!] GitHub 尚未镜像到提交 {target_sha[:8]}，跳过 GitHub Release")
-            print("    镜像同步后执行: python tools\\release.py --github-only")
-            return False
-
-        tag = f"v{version}"
+        # 先删同 tag 旧发布（连带删掉 tag ref），否则直推 tag 会因远端已存在被拒。
         for rel in list_github_releases(token):
             if rel.get("tag_name") == tag:
                 print(f"[*] 删除 GitHub 同 Tag 的旧发布（id={rel.get('id')}）")
                 delete_github_release(token, rel)
 
-        release = create_github_release(token, version, notes, target_sha)
-        upload_github_asset(token, release.get("id"), exe)
+        if not push_refs_to_github(token, version, target_sha):
+            # 直推失败多半是历史分叉或网络问题，退回等 Gitee 镜像，别让整条链路断掉。
+            print("[*] 改用等待 Gitee 镜像同步 ...")
+            if not wait_github_commit(token, target_sha, GITHUB_SYNC_WAIT_SECONDS):
+                print(f"[!] GitHub 尚未镜像到提交 {target_sha[:8]}，跳过 GitHub Release")
+                print("    镜像同步后执行: python tools\\release.py --github-only")
+                return False
+
+        release = retry_network("创建 GitHub 发布",
+                                lambda: create_github_release(token, version, notes))
+        retry_network("上传 GitHub 安装包",
+                      lambda: upload_github_asset(token, release.get("id"), exe))
 
         url = f"{GITHUB_RELEASE_PAGE}/download/{tag}/{exe.name}"
-        if verify_download(url, exe.stat().st_size):
+        verified = False
+        for _ in range(3):
+            if verify_download(url, exe.stat().st_size):
+                verified = True
+                break
+            time.sleep(5)
+        if verified:
             print("[OK] GitHub 下载地址校验通过")
         else:
             print("[!] GitHub 下载地址校验未通过（CDN 可能尚未生效），请稍后手动确认")
@@ -690,9 +842,6 @@ def run_github_only(args) -> int:
     notes = (args.notes or "").strip() or (manifest.get("notes") or "")
     tag = f"v{version}"
     target = gitee_tag_sha(tag)
-    if target and not wait_github_commit(token, target, GITHUB_SYNC_WAIT_SECONDS):
-        print(f"[X] GitHub 尚未镜像到提交 {target[:8]}，等镜像同步后重试")
-        return 1
     if not github_publish(token, version, notes, exe, target, args.keep, prune=False):
         return 1
     print(f"[OK] GitHub Release 已就绪: {GITHUB_RELEASE_PAGE}/tag/{tag}")
@@ -850,7 +999,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--no-github", action="store_true", help="只发 Gitee，不同步 GitHub 镜像")
     parser.add_argument("--github-only", action="store_true",
                         help="按 update.json 把当前版本补发到 GitHub（补历史版本或同步失败后重试）")
-    parser.add_argument("--keep", type=int, default=1, help="发布后保留最新的 Release 数量（默认 1）")
+    parser.add_argument("--keep", type=int, default=1, help="发布后保留最新的 Release 与 tag 数量（默认 1）")
     parser.add_argument("--keep-exe", action="store_true", help="发布成功后保留本地安装包（默认删除，避免 output 目录堆积）")
     parser.add_argument("--skip-git", action="store_true", help="不自动提交推送 version.txt / update.json")
     parser.add_argument("--dry-run", action="store_true", help="只打印发布计划，不实际发布")
@@ -947,7 +1096,7 @@ def main() -> int:
         print(f"  版本:   {version}")
         print(f"  安装包: {exe.name}（{'已存在' if exe.exists() else '待构建'}）")
         print(f"  Tag:    v{version}")
-        print(f"  保留:   最新 {args.keep} 个 Release")
+        print(f"  保留:   最新 {args.keep} 个 Release 与 tag")
         print(f"  GitHub: {'跳过（--no-github）' if args.no_github else '同步同名 Release 与安装包'}")
         if alt:
             print(f"  提示:   「{alt[1]}」疑似新功能，如需按 minor 发布请用 --bump minor")
@@ -1011,7 +1160,7 @@ def main() -> int:
     print(f"  SHA256: {digest}")
     print(f"  Tag:    {tag}")
     print(f"  下载:   {download_url}")
-    print(f"  保留:   最新 {args.keep} 个 Release")
+    print(f"  保留:   最新 {args.keep} 个 Release 与 tag")
     print(f"  GitHub: {'跳过（--no-github）' if args.no_github else GITHUB_RELEASE_PAGE}")
     print()
 
@@ -1053,16 +1202,19 @@ def main() -> int:
         return 1
 
     releases.sort(key=lambda r: (r.get("created_at") or ""), reverse=True)
+    keep_tags = {tag}
     kept = 0
     for rel in releases:
         kept += 1
         if kept <= args.keep:
+            keep_tags.add(rel.get("tag_name") or "")
             continue
         print(f"[*] 清理旧发布 {rel.get('tag_name')}（id={rel.get('id')}）")
         try:
             delete_release(token, rel)
         except Exception as e:
             print(f"[!] 清理失败：{e}")
+    prune_gitee_tags(token, keep_tags)
 
     manifest = write_manifest(version, exe, download_url, notes)
     print(f"[OK] 已生成 {MANIFEST_FILE.name}（版本 {manifest['version']}）")
