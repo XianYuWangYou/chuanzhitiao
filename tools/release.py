@@ -552,14 +552,43 @@ def create_release(token: str, version: str, notes: str) -> dict:
     return data
 
 
+def _curl_upload(url: str, token: str, exe: Path) -> bool:
+    """Gitee 大文件 multipart 偶发 SSLEOFError（服务端提前断连），退回 curl 重传一次。"""
+    curl = shutil.which("curl")
+    if not curl:
+        print("[!] 未找到 curl，无法自动重传，请手动上传安装包")
+        return False
+    cmd = [
+        curl, "-sS", "-X", "POST", f"{url}?access_token={token}",
+        "-F", f"file=@{exe};type=application/octet-stream",
+    ]
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=1800)
+    except Exception as e:
+        print(f"[!] curl 重传异常：{e}")
+        return False
+    if proc.returncode == 0:
+        print("[OK] curl 重传完成")
+        return True
+    print(f"[!] curl 重传失败（返回码 {proc.returncode}）：{(proc.stderr or proc.stdout).strip()[:300]}")
+    return False
+
+
 def upload_asset(token: str, release_id, exe: Path) -> dict:
     print(f"[*] 正在上传 {exe.name}（{exe.stat().st_size / 1024 / 1024:.1f} MB）...")
-    with open(exe, "rb") as f:
-        resp = api_request(
-            "POST", f"/releases/{release_id}/attach_files", token,
-            timeout=(30, 900),
-            files={"file": (exe.name, f, "application/octet-stream")},
-        )
+    path = f"/releases/{release_id}/attach_files"
+    try:
+        with open(exe, "rb") as f:
+            resp = api_request(
+                "POST", path, token,
+                timeout=(30, 900),
+                files={"file": (exe.name, f, "application/octet-stream")},
+            )
+    except requests.exceptions.RequestException as e:
+        print(f"[!] 上传中断（{e}）")
+        if not _curl_upload(f"{API_BASE}{path}", token, exe):
+            raise RuntimeError(f"上传安装包失败：{e}")
+        return {}
     try:
         ensure_ok(resp, "上传安装包")
     except RuntimeError as e:
