@@ -366,7 +366,7 @@ def _add_data_args() -> list:
     return args
 
 
-def build_exe(version: str) -> int:
+def build_exe() -> int:
     """用 PyInstaller 打包出 output/<exe_name>，返回进程返回码。"""
     if not SCRIPT.exists():
         print(f"[X] 找不到源文件: {SCRIPT}")
