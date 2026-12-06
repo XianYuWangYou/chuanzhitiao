@@ -1503,6 +1503,12 @@
                 img.addEventListener('click', function () {
                     previewFile(name, '/preview/' + encodeURIComponent(name));
                 });
+                // 图片解码是异步的，加载完内容会变高；此前停在底部就跟着补滚一次，
+                // 否则打开聊天页会停在新内容上方的旧底部，得手动再拉一下才到底。
+                img.addEventListener('load', function () {
+                    const box = document.getElementById('chatBox');
+                    if (box && _chatStick) box.scrollTop = box.scrollHeight;
+                });
                 col.appendChild(img);
             } else {
                 const bubble = document.createElement('div');
@@ -1811,6 +1817,8 @@
         }
 
         let _chatPinCount = 0;
+        // 是否还贴着底部。图片、缩略图这类异步长高的内容回填后要靠它判断该不该补滚。
+        let _chatStick = true;
 
         function setChatPin(n) {
             _chatPinCount = Math.max(0, n);
@@ -1895,6 +1903,7 @@
                 return;
             }
             const stick = chatNearBottom(box);
+            _chatStick = stick;
             const emptyEl = box.querySelector('.chat-empty');
             if (emptyEl) emptyEl.remove();
 
@@ -2768,8 +2777,9 @@
         // 滚到顶自动补渲染更早的消息，顶部的「加载更早」按钮作为兜底保留
         chatBoxEl.addEventListener('scroll', () => {
             if (chatBoxEl.scrollTop <= 40) loadOlderChat();
+            _chatStick = chatNearBottom(chatBoxEl);
             // 手动滚回底部就算已读到最新，浮标收起
-            if (_chatPinCount && chatNearBottom(chatBoxEl)) setChatPin(0);
+            if (_chatPinCount && _chatStick) setChatPin(0);
         });
 
         async function handleFiles(files, retryId) {

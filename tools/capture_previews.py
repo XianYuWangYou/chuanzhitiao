@@ -12,6 +12,7 @@ import ctypes
 import http.server
 import io
 import os
+import random
 import re
 import shutil
 import subprocess
@@ -19,10 +20,12 @@ import sys
 import tempfile
 import threading
 import time
+import zipfile
 from ctypes import wintypes
 from pathlib import Path
+from xml.sax.saxutils import escape
 
-from PIL import Image, ImageDraw, ImageGrab
+from PIL import Image, ImageDraw, ImageFilter, ImageFont, ImageGrab
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO_ROOT))
@@ -411,6 +414,238 @@ class _CaptureJob:
         print(f"[OK] pic/{name} {label} {size[0]}x{size[1]}")
 
 
+_PHOTO_SIZE = (800, 600)
+
+
+def _mix(c1, c2, t: float):
+    return tuple(int(c1[i] + (c2[i] - c1[i]) * t) for i in range(3))
+
+
+def _gradient(size: tuple[int, int], stops: list[tuple[float, tuple[int, int, int]]]):
+    """按 [(位置 0~1, 颜色), ...] 逐行填色，避免纯色块的塑料感。"""
+    w, h = size
+    img = Image.new("RGB", size)
+    draw = ImageDraw.Draw(img)
+    for y in range(h):
+        t = y / max(h - 1, 1)
+        color = stops[-1][1]
+        for i in range(len(stops) - 1):
+            p0, c0 = stops[i]
+            p1, c1 = stops[i + 1]
+            if t <= p1 or i == len(stops) - 2:
+                k = 0.0 if p1 <= p0 else min(1.0, max(0.0, (t - p0) / (p1 - p0)))
+                color = _mix(c0, c1, k)
+                break
+        draw.line([(0, y), (w, y)], fill=color)
+    return img
+
+
+def _glow(img: Image.Image, center: tuple[int, int], radius: int,
+          color: tuple[int, int, int], blur: int = 26, strength: int = 190) -> None:
+    mask = Image.new("L", img.size, 0)
+    ImageDraw.Draw(mask).ellipse(
+        [center[0] - radius, center[1] - radius,
+         center[0] + radius, center[1] + radius], fill=strength)
+    mask = mask.filter(ImageFilter.GaussianBlur(blur))
+    img.paste(Image.new("RGB", img.size, color), (0, 0), mask)
+
+
+def _photo_sea(path: Path) -> None:
+    """海边日落：天空渐变 + 太阳辉光 + 海面倒影，缩略图尺寸下像一张真照片。"""
+    w, h = _PHOTO_SIZE
+    horizon = int(h * 0.56)
+    img = Image.new("RGB", (w, h))
+    sky = _gradient((w, horizon), [(0.0, (26, 34, 80)), (0.5, (188, 92, 104)),
+                                   (0.84, (244, 146, 78)), (1.0, (255, 202, 132))])
+    _glow(sky, (int(w * 0.66), horizon - 30), 52, (255, 238, 186), blur=28)
+    img.paste(sky, (0, 0))
+    sea = _gradient((w, h - horizon), [(0.0, (248, 176, 122)), (0.14, (156, 106, 96)),
+                                       (0.55, (46, 58, 82)), (1.0, (16, 24, 44))])
+    img.paste(sea, (0, horizon))
+    draw = ImageDraw.Draw(img)
+    rnd = random.Random(7)
+    for i in range(30):
+        y = horizon + 4 + i * 3
+        half = int(36 - i * 1.15)
+        if half < 2:
+            break
+        x = int(w * 0.66) + rnd.randint(-12, 12)
+        draw.line([(x - half, y), (x + half, y)], fill=(255, 208, 154), width=2)
+    img.save(path, "JPEG", quality=86, optimize=True)
+
+
+def _photo_mountain(path: Path) -> None:
+    """山间清晨：三层山脊按远近压深，天空加一层薄雾。"""
+    w, h = _PHOTO_SIZE
+    img = _gradient((w, h), [(0.0, (62, 96, 146)), (0.42, (146, 182, 220)),
+                             (0.78, (228, 228, 212)), (1.0, (250, 240, 210))])
+    _glow(img, (int(w * 0.28), int(h * 0.3)), 44, (255, 250, 218), blur=24)
+    draw = ImageDraw.Draw(img)
+    layers = (
+        (0.52, (112, 138, 164)),
+        (0.64, (84, 108, 136)),
+        (0.78, (52, 72, 96)),
+    )
+    peaks = (
+        [(0, int(h * 0.62)), (int(w * 0.2), int(h * 0.36)), (int(w * 0.42), int(h * 0.6)),
+         (int(w * 0.62), int(h * 0.32)), (int(w * 0.84), int(h * 0.58)), (w, int(h * 0.44))],
+        [(0, int(h * 0.72)), (int(w * 0.16), int(h * 0.52)), (int(w * 0.38), int(h * 0.7)),
+         (int(w * 0.58), int(h * 0.5)), (int(w * 0.8), int(h * 0.68)), (w, int(h * 0.56))],
+        [(0, int(h * 0.84)), (int(w * 0.24), int(h * 0.66)), (int(w * 0.5), int(h * 0.82)),
+         (int(w * 0.72), int(h * 0.62)), (w, int(h * 0.78))],
+    )
+    for (base, color), pts in zip(layers, peaks):
+        draw.polygon(pts + [(w, h), (0, h)], fill=color)
+    img.save(path, "PNG", optimize=True)
+
+
+def _photo_city(path: Path) -> None:
+    """城市夜景：楼宇剪影 + 零星窗灯 + 虚化光斑。"""
+    w, h = _PHOTO_SIZE
+    img = _gradient((w, h), [(0.0, (10, 12, 34)), (0.55, (28, 26, 62)), (1.0, (56, 34, 72))])
+    rnd = random.Random(11)
+    draw = ImageDraw.Draw(img)
+    x = -20
+    while x < w:
+        bw = rnd.randint(44, 96)
+        bh = rnd.randint(int(h * 0.28), int(h * 0.62))
+        top = h - bh
+        draw.rectangle([x, top, x + bw, h], fill=(13, 15, 30))
+        for wy in range(top + 10, h - 8, 22):
+            for wx in range(x + 8, x + bw - 10, 18):
+                if rnd.random() < 0.55:
+                    draw.rectangle([wx, wy, wx + 6, wy + 8],
+                                   fill=(255, rnd.randint(198, 236), rnd.randint(130, 178)))
+        x += bw + rnd.randint(2, 12)
+    for _ in range(16):
+        cx, cy = rnd.randint(0, w), rnd.randint(0, int(h * 0.7))
+        r = rnd.randint(10, 34)
+        color = rnd.choice([(255, 176, 96), (140, 190, 255), (255, 214, 150), (190, 140, 255)])
+        _glow(img, (cx, cy), r, color, blur=18, strength=rnd.randint(60, 110))
+    img.save(path, "JPEG", quality=86, optimize=True)
+
+
+def _font(size: int, bold: bool = False):
+    """文档页要像真文档：优先用系统里的微软雅黑，取不到就退回位图字体。"""
+    root = Path(os.environ.get("WINDIR", r"C:\Windows")) / "Fonts"
+    names = ("msyhbd.ttc", "msyh.ttc") if bold else ("msyh.ttc", "msyhbd.ttc")
+    for name in names:
+        try:
+            return ImageFont.truetype(str(root / name), size)
+        except Exception:
+            continue
+    try:
+        return ImageFont.load_default(size)
+    except TypeError:
+        return ImageFont.load_default()
+
+
+def _doc_page(title: str, subtitle: str, lines: list[str],
+              accent: tuple[int, int, int]) -> Image.Image:
+    """一页白底文档：标题、正文与表格线，缩略图里一眼能认出是 PDF。"""
+    size = (880, 1244)
+    w, h = size
+    img = Image.new("RGB", size, (255, 255, 255))
+    draw = ImageDraw.Draw(img)
+    draw.rectangle([0, 0, w, 16], fill=accent)
+    draw.text((72, 96), title, font=_font(48, bold=True), fill=(28, 34, 46))
+    draw.text((72, 168), subtitle, font=_font(24), fill=(122, 130, 142))
+    draw.line([72, 214, w - 72, 214], fill=(224, 229, 236), width=2)
+    y = 252
+    for line in lines:
+        draw.text((72, y), line, font=_font(25), fill=(58, 66, 78))
+        y += 54
+    y += 26
+    for row in range(6):
+        top = y + row * 58
+        if row == 0:
+            draw.rectangle([72, top, w - 72, top + 58], fill=(240, 244, 250))
+        draw.rectangle([72, top, w - 72, top + 58], outline=(214, 220, 228), width=1)
+        for cx in (300, 560):
+            draw.line([cx, top, cx, top + 58], fill=(214, 220, 228), width=1)
+        if row:
+            for cx in (84, 312, 572):
+                draw.rectangle([cx, top + 24, cx + 150, top + 34], fill=(206, 212, 220))
+    return img
+
+
+def _write_pdf(path: Path) -> None:
+    pages = [
+        _doc_page("露营行程安排", "2026 年 5 月 · 青龙峡营地", [
+            "第一天  14:00 集合出发，16:30 到达营地扎营",
+            "第二天  08:30 环湖徒步，全程约 9 公里",
+            "第三天  10:00 收营返程，途中农家午餐",
+        ], (43, 87, 154)),
+        _doc_page("装备与费用清单", "共 8 人 · 预算 2400 元", [
+            "公用装备：天幕、炊具、照明与急救包",
+            "个人装备：睡袋、防潮垫、头灯、雨衣",
+            "费用按人头均摊，多退少补",
+        ], (43, 87, 154)),
+    ]
+    pages[0].save(path, "PDF", resolution=110.0, save_all=True,
+                  append_images=pages[1:], quality=88)
+
+
+def _write_docx(path: Path) -> None:
+    """最小可用 docx：预览只取图标与文件名，不要求 Word 打开完全合规。"""
+    body = "".join(
+        f"<w:p><w:r><w:t>{escape(line)}</w:t></w:r></w:p>"
+        for line in ("帐篷 × 2", "折叠椅 × 4", "卡式炉 × 1", "保温箱 × 1", "垃圾袋 × 2")
+    )
+    document = (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        '<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">'
+        '<w:body><w:p><w:r><w:rPr><w:b/><w:sz w:val="36"/></w:rPr>'
+        "<w:t>露营装备清单</w:t></w:r></w:p>"
+        f"{body}</w:body></w:document>"
+    )
+    content_types = (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">'
+        '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>'
+        '<Default Extension="xml" ContentType="application/xml"/>'
+        '<Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>'
+        "</Types>"
+    )
+    rels = (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+        '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/>'
+        "</Relationships>"
+    )
+    with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("[Content_Types].xml", content_types)
+        zf.writestr("_rels/.rels", rels)
+        zf.writestr("word/document.xml", document)
+
+
+def _write_zip(path: Path, photos: list[Path]) -> None:
+    with zipfile.ZipFile(path, "w", zipfile.ZIP_STORED) as zf:
+        for photo in photos:
+            zf.write(photo, f"露营照片/{photo.name}")
+
+
+def _seed_demo_files(work_dir: Path) -> tuple[list[dict], list[dict]]:
+    """预览图里放真实照片 + 常见文档类型：缩略图、类型色块、文件列表都比纯色块耐看。"""
+    photos = [work_dir / "海边日落.jpg", work_dir / "山间清晨.png", work_dir / "城市夜景.jpg"]
+    _photo_sea(photos[0])
+    _photo_mountain(photos[1])
+    _photo_city(photos[2])
+
+    pdf = work_dir / "露营行程安排.pdf"
+    docx = work_dir / "露营装备清单.docx"
+    bundle = work_dir / "露营资料包.zip"
+    _write_pdf(pdf)
+    _write_docx(docx)
+    _write_zip(bundle, photos)
+
+    def info(path: Path, batch: str) -> dict:
+        return {"name": path.name, "size": path.stat().st_size, "batch": batch}
+
+    return ([info(p, "preview-photos") for p in photos],
+            [info(p, "preview-docs") for p in (pdf, docx, bundle)])
+
+
 def _seed_web_device() -> None:
     """网页端顶栏的昵称与头像读自 devices.json；不种一份预览图里就只有裸 IP + 默认图案。"""
     ip = "127.0.0.1"
@@ -438,29 +673,28 @@ def main() -> int:
         app.app_state.config = config
         _seed_web_device()
 
-        batch = "preview-batch"
-        demo_files = []
-        for name, color in (("旅行照片.jpg", (64, 128, 200)),
-                            ("夜景.png", (24, 24, 64)),
-                            ("海边.jpg", (32, 160, 170))):
-            img = Image.new("RGB", (96, 72), color)
-            ImageDraw.Draw(img).rectangle([8, 8, 88, 64], outline=(255, 255, 255), width=2)
-            img.save(work_dir / name)
-            demo_files.append({"name": name, "size": (work_dir / name).stat().st_size,
-                               "batch": batch})
+        photo_files, doc_files = _seed_demo_files(work_dir)
 
         base = time.time()
+        # 照片必须一条一条发：网页端把 180 秒内连续的同向文件合并成一张卡片，
+        # 合并后就只剩小缩略图，看不到内联大图了。中间夹一条对方的消息才能拆开。
         demo = [
-            ("in", "在吗？刚才拍的照片发我一份", None, -180),
-            ("out", "", demo_files[0], -120),
-            ("out", "", demo_files[1], -119),
-            ("out", "", demo_files[2], -118),
-            ("in", "收到了，谢谢！", None, -60),
+            ("in", "在吗？把露营的行程表和资料包发我一下", None, -330),
+            ("out", "", doc_files[0], -300),
+            ("out", "", doc_files[1], -299),
+            ("out", "", doc_files[2], -298),
+            ("in", "收到！上次露营拍的照片也发我几张吧", None, -240),
+            ("out", "", photo_files[0], -200),
+            ("in", "这张真好看，还有吗", None, -150),
+            ("out", "", photo_files[1], -120),
+            ("out", "夜景那张也一起发你", None, -115),
+            ("out", "", photo_files[2], -110),
         ]
         app.app_state.chat_messages = [
             {
                 "id": i + 1,
                 "direction": direction,
+                "sender": "127.0.0.1" if direction == "in" else "",
                 "text": text,
                 "time": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(base + offset)),
                 **({"file": file_info} if file_info else {}),

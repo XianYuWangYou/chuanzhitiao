@@ -4959,6 +4959,8 @@ class ServerUI:
             for _ in range(12):
                 self.root.update_idletasks()
                 if canvas.winfo_height() > 1:
+                    self._chat_pinned = True
+                    canvas.configure(scrollregion=canvas.bbox("all"))
                     canvas.yview_moveto(1.0)
                     self._chat_initial_scrolled = True
                     break
@@ -5253,6 +5255,13 @@ class ServerUI:
         self._chat_scroll = ctk.CTkScrollableFrame(wrap, fg_color="transparent", corner_radius=0)
         self._chat_scroll.pack(fill=tk.BOTH, expand=True, padx=8, pady=8)
         self._chat_scroll._parent_canvas.bind("<Configure>", self._chat_scroll_to_bottom, add="+")
+        # 贴底是状态，不是一次动作：scrollregion 由 CTkScrollableFrame 自己的
+        # <Configure> 异步刷新，启动/图片回填/窗口缩放时内容高度都是「后到」的，
+        # 一次 yview_moveto(1.0) 只能落在旧 region 的「假底部」。盯着内容自身的
+        # <Configure>，只要还贴底就补滚一次，视口才会和滚动条对齐。
+        self._chat_pinned = True
+        self._chat_origin_px = None
+        self._chat_scroll.bind("<Configure>", self._chat_on_content_configure, add="+")
         # 滚轮、拖滚动条、yview_moveto 都会经过 yscrollcommand，包一层才能统一同步
         # 「N 条新消息」浮标的显隐，而不是只在收到消息那一刻判断一次。
         self._chat_scroll._parent_canvas.configure(yscrollcommand=self._chat_on_yscroll)
@@ -5497,6 +5506,8 @@ class ServerUI:
                     self.root.after(50, self._chat_scroll_to_bottom)
                 return
             self._chat_scroll_retry = 0
+            self._chat_pinned = True
+            canvas.configure(scrollregion=canvas.bbox("all"))
             canvas.yview_moveto(1.0)
             self._chat_initial_scrolled = True
         except Exception:
@@ -5508,10 +5519,41 @@ class ServerUI:
         except Exception:
             pass
         try:
+            self._chat_track_pin(first, last)
             # 贴底时清掉计数：用户手动滚到底，或点浮标跳转，都走这里统一收口。
             if float(last) >= 0.999 and self._chat_pin_count:
                 self._chat_pin_count = 0
             self._chat_update_pin()
+        except Exception:
+            pass
+
+    def _chat_track_pin(self, first, last):
+        """贴底是状态，不是一次动作。内容变高时 canvas 会拿新总高重算比例，last 立刻
+        小于 1，但那不是用户上翻；只有视口顶端的绝对像素真的移动了才算用户滚动，
+        否则一次图片回填就会把「贴底」关掉，后面再变高就没人补滚，视口停在假底部。"""
+        try:
+            region = str(self._chat_scroll._parent_canvas.cget("scrollregion")).split()
+            total = float(region[3]) - float(region[1]) if len(region) == 4 else 0.0
+        except Exception:
+            total = 0.0
+        origin = float(first) * total
+        prev = getattr(self, "_chat_origin_px", None)
+        self._chat_origin_px = origin
+        if prev is None or abs(origin - prev) > 0.5:
+            self._chat_pinned = float(last) >= 0.999
+
+    def _chat_on_content_configure(self, event=None):
+        """内容高度一变就补滚。scrollregion 由 CTkScrollableFrame 自己的 <Configure>
+        回调刷新，而 Tk 的 Configure 要等事件循环投递：启动时（alpha=0 期间）标签还没
+        画出真实高度，yview_moveto(1.0) 只能落在旧 region 的「假底部」；等 region 变大，
+        滚动条滑块滑到接近底部，视口却停在上面，最后几条被裁掉，只能手动上下拉一次。
+        图片回填、窗口缩放同理。贴底时每次高度变化都补滚，才和滚动条对齐。"""
+        if not getattr(self, "_chat_pinned", False):
+            return
+        try:
+            canvas = self._chat_scroll._parent_canvas
+            canvas.configure(scrollregion=canvas.bbox("all"))
+            canvas.yview_moveto(1.0)
         except Exception:
             pass
 
@@ -5545,8 +5587,11 @@ class ServerUI:
             pass
 
     def _chat_jump_latest(self):
+        self._chat_pinned = True
         try:
-            self._chat_scroll._parent_canvas.yview_moveto(1.0)
+            canvas = self._chat_scroll._parent_canvas
+            self._chat_sync_scrollregion(canvas)
+            canvas.yview_moveto(1.0)
         except Exception:
             pass
         self._chat_pin_count = 0
@@ -6848,9 +6893,11 @@ class ServerUI:
             self.root.after_idle(self._chat_stick_to_bottom)
 
     def _chat_stick_to_bottom(self):
+        self._chat_pinned = True
         try:
             canvas = self._chat_scroll._parent_canvas
             canvas.update_idletasks()
+            canvas.configure(scrollregion=canvas.bbox("all"))
             canvas.yview_moveto(1.0)
         except Exception:
             pass
