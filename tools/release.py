@@ -54,6 +54,7 @@ import sys
 import time
 from datetime import datetime
 from pathlib import Path
+from urllib.parse import quote
 
 import requests
 
@@ -784,21 +785,54 @@ def create_github_release(token: str, version: str, notes: str) -> dict:
     return data
 
 
+def _curl_upload_github(url: str, token: str, exe: Path) -> bool:
+    """与 Gitee 同样的 SSLEOFError 在 GitHub 上传时也会出现，退回 curl 重传一次。"""
+    curl = shutil.which("curl")
+    if not curl:
+        print("[!] 未找到 curl，无法自动重传，请手动上传安装包")
+        return False
+    cmd = [
+        curl, "-sS", "-X", "POST", url,
+        "-H", f"Authorization: Bearer {token}",
+        "-H", "Accept: application/vnd.github+json",
+        "-H", f"User-Agent: {GITHUB_REPO}-release",
+        "-H", "Content-Type: application/octet-stream",
+        "--data-binary", f"@{exe}",
+    ]
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=1800)
+    except Exception as e:
+        print(f"[!] curl 重传异常：{e}")
+        return False
+    if proc.returncode == 0:
+        print("[OK] curl 重传完成")
+        return True
+    print(f"[!] curl 重传失败（返回码 {proc.returncode}）：{(proc.stderr or proc.stdout).strip()[:300]}")
+    return False
+
+
 def upload_github_asset(token: str, release_id, exe: Path) -> dict:
     print(f"[*] 正在上传 {exe.name} 到 GitHub（{exe.stat().st_size / 1024 / 1024:.1f} MB）...")
-    with open(exe, "rb") as f:
-        resp = requests.post(
-            f"{GH_UPLOAD_BASE}/releases/{release_id}/assets",
-            params={"name": exe.name},
-            headers={
-                "Authorization": f"Bearer {token}",
-                "Accept": "application/vnd.github+json",
-                "User-Agent": f"{GITHUB_REPO}-release",
-                "Content-Type": "application/octet-stream",
-            },
-            data=f,
-            timeout=(30, 900),
-        )
+    url = f"{GH_UPLOAD_BASE}/releases/{release_id}/assets?name={quote(exe.name)}"
+    try:
+        with open(exe, "rb") as f:
+            resp = requests.post(
+                f"{GH_UPLOAD_BASE}/releases/{release_id}/assets",
+                params={"name": exe.name},
+                headers={
+                    "Authorization": f"Bearer {token}",
+                    "Accept": "application/vnd.github+json",
+                    "User-Agent": f"{GITHUB_REPO}-release",
+                    "Content-Type": "application/octet-stream",
+                },
+                data=f,
+                timeout=(30, 900),
+            )
+    except requests.exceptions.RequestException as e:
+        print(f"[!] 上传中断（{e}）")
+        if not _curl_upload_github(url, token, exe):
+            raise RuntimeError(f"上传 GitHub 安装包失败：{e}")
+        return {}
     github_ensure_ok(resp, "上传 GitHub 安装包")
     return resp.json() if resp.text else {}
 
