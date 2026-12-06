@@ -38,8 +38,9 @@ import chuanzhitiao as app
 PIC_DIR = REPO_ROOT / "pic"
 _WEB_VIEW = (430, 900)
 _WEB_SHOTS = (
-    ("pic4.PNG", "聊天页", ""),
-    ("pic5.PNG", "文件列表页", "#files"),
+    ("pic5.PNG", "聊天页·单文件卡片", "", "single", False),
+    ("pic6.PNG", "聊天页·多文件卡片", "", "batch", True),
+    ("pic7.PNG", "文件列表页", "#files", None, False),
 )
 _BROWSER_CANDIDATES = (
     r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
@@ -222,12 +223,17 @@ def _serve_wrapper(html: str) -> tuple[http.server.ThreadingHTTPServer, int]:
     return server, server.server_address[1]
 
 
-def _capture_web_page(url: str, target: Path, viewport: tuple[int, int]) -> tuple[int, int]:
+def _capture_web_page(url: str, target: Path, viewport: tuple[int, int],
+                      expand_batch: bool = False) -> tuple[int, int]:
     """用无头浏览器截网页端；virtual-time-budget 让页面把消息和缩略图都拉完再拍。
 
     Windows 上新无头窗口有最小宽度（约 500px）：--window-size 小于它时页面按最小宽度排版、
     截图却按请求尺寸裁，右侧头像和昵称会被切掉。所以套一层固定宽度的 iframe——iframe 的
     视口就是请求尺寸，媒体查询跟着它走，截图后再按 iframe 尺寸裁回来。
+
+    多文件卡片超过 3 个文件时默认折叠，只留一行标题；要拍到展开后的文件行，得先点标题。
+    外壳页与内页端口不同属于跨站，外壳页读不到 iframe 的 DOM，所以额外放开
+    --disable-web-security，由外壳页轮询到标题节点后触发 click。
     """
     browser = _find_browser()
     if not browser:
@@ -235,12 +241,23 @@ def _capture_web_page(url: str, target: Path, viewport: tuple[int, int]) -> tupl
     target.parent.mkdir(parents=True, exist_ok=True)
     width, height = viewport
     stage = TMP_DIR / ("web_" + target.stem + ".png")
+    click_script = ""
+    if expand_batch:
+        click_script = (
+            "<script>(function(){var n=0;var t=setInterval(function(){"
+            "if(++n>100){clearInterval(t);return;}"
+            "var f=document.querySelector('iframe');var d=null;"
+            "try{d=f&&f.contentWindow&&f.contentWindow.document;}catch(e){return;}"
+            "var h=d&&d.querySelector('.chat-batch-head');"
+            "if(!h){return;}clearInterval(t);h.click();},40);})();</script>"
+        )
     html = (
         "<!doctype html><html><head><meta charset='utf-8'>"
         "<style>html,body{margin:0;padding:0;background:#fff;overflow:hidden}</style>"
         "</head><body>"
         f"<iframe src='{url}' style='border:0;display:block;"
         f"width:{width}px;height:{height}px'></iframe>"
+        f"{click_script}"
         "</body></html>"
     )
     server, wrapper_port = _serve_wrapper(html)
@@ -257,9 +274,11 @@ def _capture_web_page(url: str, target: Path, viewport: tuple[int, int]) -> tupl
         f"--user-data-dir={profile}",
         f"--window-size={width + 60},{height + 60}",
         "--virtual-time-budget=5000",
-        f"--screenshot={stage}",
-        f"http://127.0.0.1:{wrapper_port}/",
     ]
+    if expand_batch:
+        args.append("--disable-web-security")
+    args.append(f"--screenshot={stage}")
+    args.append(f"http://127.0.0.1:{wrapper_port}/")
     try:
         subprocess.run(
             args, timeout=90, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
@@ -277,6 +296,34 @@ def _capture_web_page(url: str, target: Path, viewport: tuple[int, int]) -> tupl
         raise RuntimeError("截图内容为空")
     shot.save(target, "PNG", optimize=True)
     return shot.size
+
+
+_DEMO_MESSAGES: dict[str, list[dict]] = {}
+
+
+def _apply_scene(scene: str, ui=None) -> None:
+    """桌面端与网页端共用三套演示消息：换场景就是把 chat_messages 整段替换掉。
+
+    桌面端还有运行时态：展开过的批次、上一次渲染的 key。换场景要一并复位，
+    否则多文件卡片会沿用上一轮留下的折叠状态，或者新内容压根不重绘。
+    """
+    messages = _DEMO_MESSAGES.get(scene)
+    if not messages:
+        raise RuntimeError(f"预览场景 {scene} 未准备好")
+    app.app_state.chat_messages = list(messages)
+    app.app_state._next_chat_id = len(messages) + 1
+    if ui is None:
+        return
+    ui._expanded_batches.clear()
+    if scene == "batch":
+        # 4 个文件超过自动展开阈值，默认只露 3 行；预览要拍到完整的 4 行
+        for m in messages:
+            batch = (m.get("file") or {}).get("batch")
+            if batch:
+                ui._expanded_batches.add(batch)
+                break
+    ui._chat_last_key = None
+    ui._refresh_chat_ui()
 
 
 def _capture_web(stage: Path) -> list[tuple[str, tuple[int, int]]]:
@@ -310,10 +357,16 @@ def _capture_web(stage: Path) -> list[tuple[str, tuple[int, int]]]:
             time.sleep(0.05)
         else:
             raise RuntimeError("uvicorn 启动超时")
-        for name, label, anchor in _WEB_SHOTS:
+        for name, label, anchor, scene, expand in _WEB_SHOTS:
+            if scene:
+                try:
+                    _apply_scene(scene)
+                except Exception as e:
+                    print(f"[!] 网页端{label}场景准备失败，跳过: {e}")
+                    continue
             url = f"http://127.0.0.1:{port}/{anchor}"
             try:
-                size = _capture_web_page(url, stage / name, _WEB_VIEW)
+                size = _capture_web_page(url, stage / name, _WEB_VIEW, expand)
             except Exception as e:
                 print(f"[!] 网页端{label}截图失败，跳过: {e}")
                 continue
@@ -345,7 +398,7 @@ class _CaptureJob:
 
     必须用 mainloop 而不是 update()：uvicorn 线程里的 logger.append 会走 root.after，
     主线程不在 mainloop 时 Tk 会抛 "main thread is not in main loop"，服务根本起不来。
-    四张图先写到暂存目录，全部成功后才覆盖 pic/，失败时旧图原样保留。
+    所有图先写到暂存目录，全部成功后才覆盖 pic/，失败时旧图原样保留。
     """
 
     def __init__(self, ui, stage: Path):
@@ -382,25 +435,31 @@ class _CaptureJob:
         if not self.ui.server_running:
             print("[!] 服务未能启动，侧栏二维码将显示占位提示")
         self.ui._show_page("chat")
-        self._later(600, self._shot_chat)
+        _apply_scene("desk_single", self.ui)
+        self._later(1200, self._shot_chat_single)
 
-    def _shot_chat(self) -> None:
-        self._save("pic1.PNG", "纸条页")
+    def _shot_chat_single(self) -> None:
+        self._save("pic1.PNG", "纸条页·单文件卡片")
+        _apply_scene("batch", self.ui)
+        self._later(900, self._shot_chat_batch)
+
+    def _shot_chat_batch(self) -> None:
+        self._save("pic2.PNG", "纸条页·多文件卡片")
         self.ui._show_page("settings")
         self._later(400, self._shot_settings)
 
     def _shot_settings(self) -> None:
-        self._save("pic2.PNG", "设置页")
+        self._save("pic3.PNG", "设置页")
         self.ui._show_page("log")
         self._later(400, self._shot_log_final)
 
     def _shot_log_final(self) -> None:
-        self._save("pic3.PNG", "日志页")
+        self._save("pic4.PNG", "日志页")
         PIC_DIR.mkdir(parents=True, exist_ok=True)
         for name in self.sizes:
             shutil.move(str(self.stage / name), str(PIC_DIR / name))
         keep = set(self.sizes)
-        for name, _label, _anchor in _WEB_SHOTS:
+        for name, _label, _anchor, _scene, _expand in _WEB_SHOTS:
             if name not in keep and (PIC_DIR / name).is_file():
                 keep.add(name)
         removed = _remove_stale_previews(keep)
@@ -619,13 +678,217 @@ def _write_docx(path: Path) -> None:
         zf.writestr("word/document.xml", document)
 
 
+def _write_xlsx(path: Path) -> None:
+    """最小可用的 xlsx：一张预算表 + 内联字符串，Excel/WPS 都能直接打开。"""
+    head = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+    rows = (
+        ("项目", "预算", "实际"),
+        ("场地费", 200, 180),
+        ("食材饮料", 320, 356),
+        ("往返交通", 150, 148),
+        ("装备租赁", 0, 268),
+        ("合计", 670, 952),
+    )
+
+    def cell(ref: str, value) -> str:
+        if isinstance(value, int):
+            return f'<c r="{ref}"><v>{value}</v></c>'
+        return f'<c r="{ref}" t="inlineStr"><is><t>{escape(str(value))}</t></is></c>'
+
+    sheet_rows = "".join(
+        f'<row r="{i}">' + "".join(
+            cell(f"{col}{i}", value) for col, value in zip("ABC", row)
+        ) + "</row>"
+        for i, row in enumerate(rows, start=1)
+    )
+    sheet = (
+        f'{head}<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
+        f"<sheetData>{sheet_rows}</sheetData></worksheet>"
+    )
+    content_types = (
+        f'{head}<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">'
+        '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>'
+        '<Default Extension="xml" ContentType="application/xml"/>'
+        '<Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>'
+        '<Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>'
+        "</Types>"
+    )
+    rels = (
+        f'{head}<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+        '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/>'
+        "</Relationships>"
+    )
+    workbook = (
+        f'{head}<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" '
+        'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">'
+        '<sheets><sheet name="费用预算" sheetId="1" r:id="rId1"/></sheets></workbook>'
+    )
+    workbook_rels = (
+        f'{head}<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+        '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/>'
+        "</Relationships>"
+    )
+    with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("[Content_Types].xml", content_types)
+        zf.writestr("_rels/.rels", rels)
+        zf.writestr("xl/workbook.xml", workbook)
+        zf.writestr("xl/_rels/workbook.xml.rels", workbook_rels)
+        zf.writestr("xl/worksheets/sheet1.xml", sheet)
+
+
+def _write_pptx(path: Path) -> None:
+    """最小可用的 pptx：封面 + 行程两页，PowerPoint 能打开，预览图里占一个 PPT 类型。"""
+    head = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+    ns_p = (
+        'xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" '
+        'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" '
+        'xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"'
+    )
+    tree_head = (
+        '<p:nvGrpSpPr><p:cNvPr id="1" name=""/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr>'
+        '<p:grpSpPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="0" cy="0"/>'
+        '<a:chOff x="0" y="0"/><a:chExt cx="0" cy="0"/></a:xfrm></p:grpSpPr>'
+    )
+
+    def box(shape_id: int, name: str, x: int, y: int, cx: int, cy: int,
+            lines: list[str], size: int, bold: bool = False) -> str:
+        paras = "".join(
+            f'<a:p><a:r><a:rPr lang="zh-CN" sz="{size}" b="{1 if bold else 0}" dirty="0"/>'
+            f"<a:t>{escape(line)}</a:t></a:r></a:p>"
+            for line in lines
+        )
+        return (
+            f'<p:sp><p:nvSpPr><p:cNvPr id="{shape_id}" name="{name}"/>'
+            '<p:cNvSpPr txBox="1"/><p:nvPr/></p:nvSpPr>'
+            f'<p:spPr><a:xfrm><a:off x="{x}" y="{y}"/><a:ext cx="{cx}" cy="{cy}"/></a:xfrm>'
+            '<a:prstGeom prst="rect"><a:avLst/></a:prstGeom></p:spPr>'
+            f'<p:txBody><a:bodyPr wrap="square"/><a:lstStyle/>{paras}</p:txBody></p:sp>'
+        )
+
+    def slide(title: str, lines: list[str]) -> str:
+        shapes = box(2, "标题", 838200, 762000, 7239000, 1143000, [title], 4000, True)
+        shapes += box(3, "正文", 838200, 2286000, 7239000, 3048000, lines, 2000)
+        return (
+            f'{head}<p:sld {ns_p}><p:cSld><p:spTree>{tree_head}{shapes}</p:spTree></p:cSld>'
+            "<p:clrMapOvr><a:masterClrMapping/></p:clrMapOvr></p:sld>"
+        )
+
+    slides = (
+        slide("露营路线规划", ["出发：周六 08:00 东门集合", "营地：松林湖西岸", "返程：周日 16:00"]),
+        slide("行程安排", ["上午：扎营 + 湖边徒步", "下午：烧烤并拍摄日落", "晚上：篝火与星空"]),
+    )
+    layout = (
+        f'{head}<p:sldLayout {ns_p} type="blank" preserve="1">'
+        '<p:cSld name="空白"><p:spTree>' + tree_head + "</p:spTree></p:cSld>"
+        "<p:clrMapOvr><a:masterClrMapping/></p:clrMapOvr></p:sldLayout>"
+    )
+    master = (
+        f'{head}<p:sldMaster {ns_p}><p:cSld><p:spTree>' + tree_head + "</p:spTree></p:cSld>"
+        '<p:clrMap bg1="lt1" tx1="dk1" bg2="lt2" tx2="dk2" accent1="accent1" accent2="accent2"'
+        ' accent3="accent3" accent4="accent4" accent5="accent5" accent6="accent6"'
+        ' hlink="hlink" folHlink="folHlink"/>'
+        '<p:sldLayoutIdLst><p:sldLayoutId id="2147483649" r:id="rId1"/></p:sldLayoutIdLst>'
+        "</p:sldMaster>"
+    )
+    theme = (
+        f'{head}<a:theme xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" name="Office">'
+        '<a:themeElements><a:clrScheme name="Office">'
+        '<a:dk1><a:srgbClr val="000000"/></a:dk1><a:lt1><a:srgbClr val="FFFFFF"/></a:lt1>'
+        '<a:dk2><a:srgbClr val="44546A"/></a:dk2><a:lt2><a:srgbClr val="E7E6E6"/></a:lt2>'
+        '<a:accent1><a:srgbClr val="4472C4"/></a:accent1><a:accent2><a:srgbClr val="ED7D31"/></a:accent2>'
+        '<a:accent3><a:srgbClr val="A5A5A5"/></a:accent3><a:accent4><a:srgbClr val="FFC000"/></a:accent4>'
+        '<a:accent5><a:srgbClr val="5B9BD5"/></a:accent5><a:accent6><a:srgbClr val="70AD47"/></a:accent6>'
+        '<a:hlink><a:srgbClr val="0563C1"/></a:hlink><a:folHlink><a:srgbClr val="954F72"/></a:folHlink>'
+        '</a:clrScheme><a:fontScheme name="Office">'
+        '<a:majorFont><a:latin typeface="Calibri Light"/><a:ea typeface=""/><a:cs typeface=""/></a:majorFont>'
+        '<a:minorFont><a:latin typeface="Calibri"/><a:ea typeface=""/><a:cs typeface=""/></a:minorFont>'
+        '</a:fontScheme><a:fmtScheme name="Office"><a:fillStyleLst>'
+        '<a:solidFill><a:schemeClr val="phClr"/></a:solidFill>'
+        '<a:solidFill><a:schemeClr val="phClr"><a:tint val="50000"/></a:schemeClr></a:solidFill>'
+        '<a:solidFill><a:schemeClr val="phClr"><a:shade val="50000"/></a:schemeClr></a:solidFill>'
+        '</a:fillStyleLst><a:lnStyleLst>'
+        '<a:ln w="6350" cap="flat" cmpd="sng" algn="ctr"><a:solidFill><a:schemeClr val="phClr"/></a:solidFill><a:prstDash val="solid"/></a:ln>'
+        '<a:ln w="12700" cap="flat" cmpd="sng" algn="ctr"><a:solidFill><a:schemeClr val="phClr"/></a:solidFill><a:prstDash val="solid"/></a:ln>'
+        '<a:ln w="19050" cap="flat" cmpd="sng" algn="ctr"><a:solidFill><a:schemeClr val="phClr"/></a:solidFill><a:prstDash val="solid"/></a:ln>'
+        '</a:lnStyleLst><a:effectStyleLst>'
+        '<a:effectStyle><a:effectLst/></a:effectStyle><a:effectStyle><a:effectLst/></a:effectStyle>'
+        '<a:effectStyle><a:effectLst/></a:effectStyle></a:effectStyleLst><a:bgFillStyleLst>'
+        '<a:solidFill><a:schemeClr val="phClr"/></a:solidFill>'
+        '<a:solidFill><a:schemeClr val="phClr"><a:tint val="95000"/></a:schemeClr></a:solidFill>'
+        '<a:solidFill><a:schemeClr val="phClr"><a:shade val="90000"/></a:schemeClr></a:solidFill>'
+        "</a:bgFillStyleLst></a:fmtScheme></a:themeElements></a:theme>"
+    )
+    presentation = (
+        f'{head}<p:presentation {ns_p}>'
+        '<p:sldMasterIdLst><p:sldMasterId id="2147483648" r:id="rId1"/></p:sldMasterIdLst>'
+        '<p:sldIdLst>'
+        + "".join(f'<p:sldId id="{256 + i}" r:id="rId{2 + i}"/>' for i in range(len(slides)))
+        + "</p:sldIdLst>"
+        '<p:sldSz cx="9144000" cy="6858000"/><p:notesSz cx="6858000" cy="9144000"/>'
+        "</p:presentation>"
+    )
+    content_types = (
+        f'{head}<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">'
+        '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>'
+        '<Default Extension="xml" ContentType="application/xml"/>'
+        '<Override PartName="/ppt/presentation.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.presentation.main+xml"/>'
+        '<Override PartName="/ppt/slideMasters/slideMaster1.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.slideMaster+xml"/>'
+        '<Override PartName="/ppt/slideLayouts/slideLayout1.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.slideLayout+xml"/>'
+        '<Override PartName="/ppt/slides/slide1.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.slide+xml"/>'
+        '<Override PartName="/ppt/slides/slide2.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.slide+xml"/>'
+        '<Override PartName="/ppt/theme/theme1.xml" ContentType="application/vnd.openxmlformats-officedocument.theme+xml"/>'
+        "</Types>"
+    )
+    root_rels = (
+        f'{head}<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+        '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="ppt/presentation.xml"/>'
+        "</Relationships>"
+    )
+    pres_rels = (
+        f'{head}<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+        '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slideMaster" Target="slideMasters/slideMaster1.xml"/>'
+        '<Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide" Target="slides/slide1.xml"/>'
+        '<Relationship Id="rId3" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide" Target="slides/slide2.xml"/>'
+        "</Relationships>"
+    )
+    master_rels = (
+        f'{head}<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+        '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slideLayout" Target="../slideLayouts/slideLayout1.xml"/>'
+        '<Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/theme" Target="../theme/theme1.xml"/>'
+        "</Relationships>"
+    )
+    layout_rels = (
+        f'{head}<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+        '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slideMaster" Target="../slideMasters/slideMaster1.xml"/>'
+        "</Relationships>"
+    )
+    slide_rels = (
+        f'{head}<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+        '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slideLayout" Target="../slideLayouts/slideLayout1.xml"/>'
+        "</Relationships>"
+    )
+    with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("[Content_Types].xml", content_types)
+        zf.writestr("_rels/.rels", root_rels)
+        zf.writestr("ppt/presentation.xml", presentation)
+        zf.writestr("ppt/_rels/presentation.xml.rels", pres_rels)
+        zf.writestr("ppt/slideMasters/slideMaster1.xml", master)
+        zf.writestr("ppt/slideMasters/_rels/slideMaster1.xml.rels", master_rels)
+        zf.writestr("ppt/slideLayouts/slideLayout1.xml", layout)
+        zf.writestr("ppt/slideLayouts/_rels/slideLayout1.xml.rels", layout_rels)
+        zf.writestr("ppt/theme/theme1.xml", theme)
+        for i, xml in enumerate(slides, start=1):
+            zf.writestr(f"ppt/slides/slide{i}.xml", xml)
+            zf.writestr(f"ppt/slides/_rels/slide{i}.xml.rels", slide_rels)
+
+
 def _write_zip(path: Path, photos: list[Path]) -> None:
     with zipfile.ZipFile(path, "w", zipfile.ZIP_STORED) as zf:
         for photo in photos:
             zf.write(photo, f"露营照片/{photo.name}")
 
 
-def _seed_demo_files(work_dir: Path) -> tuple[list[dict], list[dict]]:
+def _seed_demo_files(work_dir: Path) -> dict[str, dict]:
     """预览图里放真实照片 + 常见文档类型：缩略图、类型色块、文件列表都比纯色块耐看。"""
     photos = [work_dir / "海边日落.jpg", work_dir / "山间清晨.png", work_dir / "城市夜景.jpg"]
     _photo_sea(photos[0])
@@ -634,16 +897,86 @@ def _seed_demo_files(work_dir: Path) -> tuple[list[dict], list[dict]]:
 
     pdf = work_dir / "露营行程安排.pdf"
     docx = work_dir / "露营装备清单.docx"
+    xlsx = work_dir / "露营费用预算.xlsx"
+    pptx = work_dir / "露营路线图.pptx"
     bundle = work_dir / "露营资料包.zip"
     _write_pdf(pdf)
     _write_docx(docx)
+    _write_xlsx(xlsx)
+    _write_pptx(pptx)
     _write_zip(bundle, photos)
 
-    def info(path: Path, batch: str) -> dict:
-        return {"name": path.name, "size": path.stat().st_size, "batch": batch}
+    def info(path: Path) -> dict:
+        return {"name": path.name, "size": path.stat().st_size, "batch": ""}
 
-    return ([info(p, "preview-photos") for p in photos],
-            [info(p, "preview-docs") for p in (pdf, docx, bundle)])
+    return {
+        "sea": info(photos[0]),
+        "mountain": info(photos[1]),
+        "city": info(photos[2]),
+        "pdf": info(pdf),
+        "docx": info(docx),
+        "xlsx": info(xlsx),
+        "pptx": info(pptx),
+        "zip": info(bundle),
+    }
+
+
+def _messages(entries: list[tuple], base: float) -> list[dict]:
+    return [
+        {
+            "id": i + 1,
+            "direction": direction,
+            "sender": "127.0.0.1" if direction == "in" else "",
+            "text": text,
+            "time": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(base + offset)),
+            **({"file": file_info} if file_info else {}),
+        }
+        for i, (direction, text, file_info, offset) in enumerate(entries)
+    ]
+
+
+def _build_demo_messages(files: dict[str, dict], base: float) -> dict[str, list[dict]]:
+    """三套演示消息：网页端单文件卡片页、桌面端单文件卡片页、两端共用的多文件卡片页。
+
+    两端分组规则一致：180 秒内同发送方、同 batch 的连续文件会并成一张多文件卡片。
+    所以单文件卡片页靠时间差拆开（每张间隔 200 秒，又不跨 300 秒的时间分隔条），
+    多文件卡片页反过来把四个文件塞进同一个 batch。
+
+    单文件页两端条数不同是聊天区高度决定的：网页端是 430x900 的手机视口，六张卡片
+    刚好填满；桌面端 760x680 的聊天区只有 566px，内联大图（240x180）一张就占 238px，
+    六张卡片会撑到 703px 把顶部卡片切掉。桌面端因此只放三张卡片 + 一张内联照片，
+    照片也正好保留「图片内联展示」这个卖点。
+    """
+    def pick(key: str, batch: str) -> dict:
+        return {**files[key], "batch": batch}
+
+    single = [
+        ("out", "", pick("pdf", "single-pdf"), -1000),
+        ("out", "", pick("docx", "single-docx"), -800),
+        ("out", "", pick("xlsx", "single-xlsx"), -600),
+        ("out", "", pick("sea", "single-sea"), -400),
+        ("out", "", pick("zip", "single-zip"), -200),
+        ("out", "", pick("pptx", "single-pptx"), 0),
+    ]
+    desk_single = [
+        ("out", "", pick("pdf", "single-pdf"), -800),
+        ("out", "", pick("docx", "single-docx"), -600),
+        ("out", "", pick("xlsx", "single-xlsx"), -400),
+        ("out", "", pick("sea", "single-sea"), -200),
+    ]
+    batch = [
+        ("in", "露营要用的资料整理好了，一起发你", None, -70),
+        ("out", "", pick("pdf", "batch-all"), -62),
+        ("out", "", pick("docx", "batch-all"), -60),
+        ("out", "", pick("sea", "batch-all"), -58),
+        ("out", "", pick("pptx", "batch-all"), -56),
+        ("out", "收到，晚上碰头", None, -40),
+    ]
+    return {
+        "single": _messages(single, base),
+        "desk_single": _messages(desk_single, base),
+        "batch": _messages(batch, base),
+    }
 
 
 def _seed_web_device() -> None:
@@ -673,40 +1006,14 @@ def main() -> int:
         app.app_state.config = config
         _seed_web_device()
 
-        photo_files, doc_files = _seed_demo_files(work_dir)
-
-        base = time.time()
-        # 照片必须一条一条发：网页端把 180 秒内连续的同向文件合并成一张卡片，
-        # 合并后就只剩小缩略图，看不到内联大图了。中间夹一条对方的消息才能拆开。
-        demo = [
-            ("in", "在吗？把露营的行程表和资料包发我一下", None, -330),
-            ("out", "", doc_files[0], -300),
-            ("out", "", doc_files[1], -299),
-            ("out", "", doc_files[2], -298),
-            ("in", "收到！上次露营拍的照片也发我几张吧", None, -240),
-            ("out", "", photo_files[0], -200),
-            ("in", "这张真好看，还有吗", None, -150),
-            ("out", "", photo_files[1], -120),
-            ("out", "夜景那张也一起发你", None, -115),
-            ("out", "", photo_files[2], -110),
-        ]
-        app.app_state.chat_messages = [
-            {
-                "id": i + 1,
-                "direction": direction,
-                "sender": "127.0.0.1" if direction == "in" else "",
-                "text": text,
-                "time": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(base + offset)),
-                **({"file": file_info} if file_info else {}),
-            }
-            for i, (direction, text, file_info, offset) in enumerate(demo)
-        ]
-        app.app_state._next_chat_id = len(app.app_state.chat_messages) + 1
+        demo_files = _seed_demo_files(work_dir)
+        _DEMO_MESSAGES.update(_build_demo_messages(demo_files, time.time()))
 
         stage = tmp_dir / "shots"
         stage.mkdir()
         web_shots = _capture_web(stage)
 
+        _apply_scene("desk_single")
         ui = app.ServerUI()
         ui.root.geometry("760x680")
         job = _CaptureJob(ui, stage)

@@ -10,6 +10,8 @@
 ![预览](pic/pic3.PNG)
 ![预览](pic/pic4.PNG)
 ![预览](pic/pic5.PNG)
+![预览](pic/pic6.PNG)
+![预览](pic/pic7.PNG)
 <!-- preview:end -->
 
 ## 下载与运行
