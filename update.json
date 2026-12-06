@@ -1,12 +1,12 @@
 {
-  "version": "1.12.4",
-  "tag": "v1.12.4",
-  "title": "v1.12.4",
+  "version": "1.12.5",
+  "tag": "v1.12.5",
+  "title": "v1.12.5",
   "file": "chuanzhitiao.exe",
-  "url": "https://gitee.com/xianyuwangyou/chuanzhitiao/releases/download/v1.12.4/chuanzhitiao.exe",
-  "size": 28676037,
-  "sha256": "396b00753d538dfbc656c4ad56a68929713c3f7f9c660a352c3622946d1115e2",
-  "notes": "- refactor(release): 安装包改用固定文件名 chuanzhitiao.exe\n- feat(release): 发布时同步 GitHub 镜像 Release 与安装包\n- fix(release): 发布成功后自动清理本地安装包，避免 output 目录堆积\n- fix(release): tag 删除失败不再静默忽略，避免旧标签在远端堆积",
-  "published_at": "2026-12-05",
-  "release_url": "https://gitee.com/xianyuwangyou/chuanzhitiao/releases/tag/v1.12.4"
+  "url": "https://gitee.com/xianyuwangyou/chuanzhitiao/releases/download/v1.12.5/chuanzhitiao.exe",
+  "size": 28676650,
+  "sha256": "8f4db541f139360c10058ef7a8c9287a5a4113d4e1a0091f04c5490c48140b47",
+  "notes": "- fix(release): 上传安装包遇 SSLEOF 时自动退回 curl 重传\n- fix(release): 同步共享核心，修正 build_exe 调用与签名不一致导致的打包崩溃\n- fix(chat): 聊天区改为贴底状态，内容异步长高后自动补滚；预览图改用真实照片与多类型文件\n- chore: 移除误提交的临时文件\n- docs(rules): 共享资产路径改为相对引用，适配多设备\n- refactor(release): 发版脚本抽离为通用核心 + 项目配置\n- feat(release): GitHub 改为直推 refs，并补齐旧 tag 清理与打包锁",
+  "published_at": "2026-12-06",
+  "release_url": "https://gitee.com/xianyuwangyou/chuanzhitiao/releases/tag/v1.12.5"
 }
